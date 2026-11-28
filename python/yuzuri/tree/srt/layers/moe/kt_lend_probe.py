@@ -50,7 +50,6 @@ def run(scheduler) -> None:
     from sglang.srt.layers.moe import kt_lend
     from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
     from sglang.srt.mem_cache.common import release_kv_cache
-    from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
     from sglang.srt.sampling.sampling_params import SamplingParams
     from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
@@ -114,7 +113,10 @@ def run(scheduler) -> None:
                     continue
                 rtp.write((idx, slice(0, P)), loc)
                 req.kv.set_row_len(P)
-                req.kv.set_evicted_seqlen(ComponentType.SWA, P - tail)
+                # the cursor of every window the tree retires by: what is behind the
+                # tail was never allocated, and a cursor left at 0 frees it
+                for name, _ in tree.window_lengths():
+                    req.kv.set_evicted_seqlen(name, P - tail)
             while True:
                 n = min(C, P_end + C - P)
                 req.prefix_len, req.extend_end = P, P + n
