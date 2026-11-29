@@ -1,0 +1,435 @@
+"""LLM-Fold12 (p12) 12-bit exact lossless BF16 weight runtime for Yuzuri.
+
+Each BF16 weight is stored losslessly as:
+  - sm:     uint8  [rows, cols]       sign (bit 7) + 7-bit mantissa (bits 0..6)
+  - ex:     uint8  [rows, cols // 2]  packed 4-bit exponent codes (base..base+14; 15 = escape)
+  - rowptr: int32  [rows + 1]         CSR row offsets for sparse escapes (~0.03% of weights)
+  - ecol:   int32  [n_esc]            escape column indices
+  - ev:     float32[n_esc]            exact FP32 values of escaped BF16 weights
+
+Decode (M <= 16) runs fused CUDA GEMV / MoE kernels that reconstruct exact BF16 in registers
+and accumulate in FP32, transferring 25% fewer weight bytes than BF16.
+Prefill (M > 16) unpacks to a bounded scratch buffer (inside kt_lend.scratch_region() when
+prefill-lend is active) and runs cuBLAS BF16 GEMM / batched matmul.
+"""
+import ctypes
+import os
+from typing import Dict, Optional, Tuple
+
+import torch
+import torch.nn.functional as F
+
+_LIB = None
+_LINEAR_SCRATCH: Dict[int, torch.Tensor] = {}
+_MOE_SCRATCH: Dict[int, Dict[str, Optional[torch.Tensor]]] = {}
+
+
+def _find_lib_path() -> str:
+    env_path = os.environ.get("YUZURI_P12_LIB")
+    if env_path and os.path.exists(env_path):
+        return env_path
+    here = os.path.dirname(os.path.abspath(__file__))
+    cand = os.path.join(here, "libyuzuri_p12.so")
+    if os.path.exists(cand):
+        return cand
+    raise FileNotFoundError(
+        f"yuzuri: libyuzuri_p12.so not found at {cand} (run ./setup.sh --package <venv> or set YUZURI_P12_LIB)"
+    )
+
+
+def _lib():
+    global _LIB
+    if _LIB is not None:
+        return _LIB
+    lib = ctypes.CDLL(_find_lib_path())
+
+    # Linear kernels
+    lib.unpack_bf16_u16.restype = None
+    lib.unpack_bf16_u16.argtypes = [
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_uint, ctypes.c_void_p,
+    ]
+    lib.unpack_h16.restype = None
+    lib.unpack_h16.argtypes = [
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_uint, ctypes.c_void_p,
+    ]
+    lib.gemv_p12_bf16.restype = None
+    lib.gemv_p12_bf16.argtypes = [
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        ctypes.c_uint, ctypes.c_void_p,
+    ]
+    lib.gemv_p12_h16.restype = None
+    lib.gemv_p12_h16.argtypes = [
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        ctypes.c_uint, ctypes.c_void_p,
+    ]
+
+    # MoE kernels
+    for name in ("p12_moe_fwd_bf16", "p12_moe_fwd_h16"):
+        fn = getattr(lib, name)
+        fn.restype = None
+        fn.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
+        ]
+    for name in ("p12_moe_unpack_range_bf16", "p12_moe_unpack_range_h16"):
+        fn = getattr(lib, name)
+        fn.restype = None
+        fn.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
+        ]
+
+    _LIB = lib
+    return _LIB
+
+
+def _ptr(t: torch.Tensor) -> ctypes.c_void_p:
+    return ctypes.c_void_p(t.data_ptr())
+
+
+def _stream(dev: torch.device) -> ctypes.c_void_p:
+    return ctypes.c_void_p(torch.cuda.current_stream(dev).cuda_stream)
+
+
+def _kt_lend_mod():
+    try:
+        from sglang.srt.layers.moe import kt_lend
+        return kt_lend if kt_lend.ENABLED else None
+    except ImportError:
+        return None
+
+
+def pack_linear_bf16_gpu(
+    w_2d: torch.Tensor,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int, int]:
+    """Bit-exact GPU p12 packing for a 2D [N, K] BF16 weight matrix (-0.0 -> +0.0)."""
+    assert w_2d.dim() == 2 and w_2d.dtype == torch.bfloat16, f"expected 2D bf16, got {w_2d.shape} {w_2d.dtype}"
+    rows, cols = w_2d.shape
+    assert cols % 2 == 0, f"cols must be even, got {cols}"
+    dev = w_2d.device
+    u = w_2d.contiguous().view(torch.int16).to(torch.int32) & 0xFFFF
+    exp = (u >> 7) & 0xFF
+    h = torch.bincount(exp.reshape(-1), minlength=256).double()
+    cs = torch.cat([torch.zeros(1, dtype=torch.float64, device=dev), h.cumsum(0)])
+    base = int((cs[15:] - cs[:-15]).argmax().item())
+
+    code = exp - base
+    esc = (code < 0) | (code > 14)
+    sm = (((u >> 8) & 0x80) | (u & 0x7F)).to(torch.uint8)
+    sm = torch.where(esc, torch.zeros_like(sm), sm).contiguous()
+    code_u8 = torch.where(esc, torch.full_like(code, 15), code).to(torch.uint8)
+    ex = (code_u8[:, 0::2] | (code_u8[:, 1::2] << 4)).contiguous()
+
+    nz = esc & (u != 0) & (u != 0x8000)
+    idx = nz.nonzero(as_tuple=False)
+    rowptr = torch.zeros(rows + 1, dtype=torch.int32, device=dev)
+    if idx.numel() > 0:
+        rows_nz, cols_nz = idx[:, 0], idx[:, 1]
+        row_counts = torch.bincount(rows_nz, minlength=rows).to(torch.int32)
+        rowptr[1:] = row_counts.cumsum(0).to(torch.int32)
+        ecol = cols_nz.to(torch.int32).contiguous()
+        ebits = u[rows_nz, cols_nz].to(torch.int16)
+        ev = ebits.view(torch.bfloat16).float().contiguous()
+    else:
+        ecol = torch.empty(0, dtype=torch.int32, device=dev)
+        ev = torch.empty(0, dtype=torch.float32, device=dev)
+    n_esc = int(esc.sum().item())
+    return sm, ex, rowptr, ecol, ev, base, n_esc
+
+
+def unpack_linear_bf16(
+    sm: torch.Tensor,
+    ex: torch.Tensor,
+    rowptr: torch.Tensor,
+    ecol: torch.Tensor,
+    ev: torch.Tensor,
+    base: int,
+    rows: int,
+    cols: int,
+    out: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Bit-exact CUDA unpack from p12 planes back to [rows, cols] bfloat16."""
+    if out is None:
+        out = torch.empty((rows, cols), dtype=torch.bfloat16, device=sm.device)
+    _lib().unpack_bf16_u16(
+        _ptr(sm), _ptr(ex), _ptr(rowptr), _ptr(ecol), _ptr(ev),
+        _ptr(out), rows, cols, int(base), _stream(sm.device),
+    )
+    return out
+
+
+def _get_linear_scratch(dev: torch.device, need_elems: int, dtype: torch.dtype) -> torch.Tensor:
+    idx = dev.index if dev.index is not None else torch.cuda.current_device()
+    buf = _LINEAR_SCRATCH.get(idx)
+    if buf is None or buf.numel() < need_elems or buf.dtype != dtype:
+        buf = torch.empty(need_elems, dtype=dtype, device=dev)
+        _LINEAR_SCRATCH[idx] = buf
+    return buf
+
+
+def linear_forward(
+    sm: torch.Tensor,
+    ex: torch.Tensor,
+    rowptr: torch.Tensor,
+    ecol: torch.Tensor,
+    ev: torch.Tensor,
+    base: int,
+    rows: int,
+    cols: int,
+    x: torch.Tensor,
+    bias: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Forward pass for a p12-packed BF16 linear layer (M <= 16 fused GEMV, M > 16 unpack + cuBLAS)."""
+    orig_shape = x.shape
+    x2 = x.reshape(-1, cols)
+    if not x2.is_contiguous():
+        x2 = x2.contiguous()
+    m = x2.shape[0]
+    dev = x2.device
+    lib = _lib()
+    st = _stream(dev)
+    is_bf16 = x2.dtype == torch.bfloat16
+    is_f16 = x2.dtype == torch.float16
+
+    max_gemv_m = int(os.environ.get("SGLANG_P12_GEMV_MAX_M", "16") or 16)
+    can_gemv = (
+        (is_bf16 or is_f16)
+        and 1 <= m <= max_gemv_m
+        and (cols & 15) == 0
+        and (sm.data_ptr() & 15) == 0
+        and (ex.data_ptr() & 7) == 0
+    )
+    if can_gemv:
+        out = torch.empty((m, rows), dtype=x2.dtype, device=dev)
+        if is_bf16:
+            lib.gemv_p12_bf16(
+                _ptr(sm), _ptr(ex), _ptr(rowptr), _ptr(ecol), _ptr(ev),
+                _ptr(x2), _ptr(out), m, rows, cols, int(base), st,
+            )
+        else:
+            lib.gemv_p12_h16(
+                _ptr(sm), _ptr(ex), _ptr(rowptr), _ptr(ecol), _ptr(ev),
+                _ptr(x2), _ptr(out), m, rows, cols, int(base), st,
+            )
+        if bias is not None:
+            out.add_(bias)
+        return out.reshape(*orig_shape[:-1], rows)
+
+    # Prefill / large-M path: unpack to BF16/FP16 scratch + cuBLAS F.linear
+    need = rows * cols
+    kt_lend = _kt_lend_mod()
+    if kt_lend is not None and kt_lend.phase() == "prefill":
+        with kt_lend.scratch_region():
+            w = torch.empty((rows, cols), dtype=x2.dtype, device=dev)
+            if is_bf16:
+                lib.unpack_bf16_u16(
+                    _ptr(sm), _ptr(ex), _ptr(rowptr), _ptr(ecol), _ptr(ev),
+                    _ptr(w), rows, cols, int(base), st,
+                )
+            else:
+                lib.unpack_h16(
+                    _ptr(sm), _ptr(ex), _ptr(rowptr), _ptr(ecol), _ptr(ev),
+                    _ptr(w), rows, cols, int(base), st,
+                )
+            out = F.linear(x2, w, bias)
+            del w
+    else:
+        w = _get_linear_scratch(dev, need, x2.dtype)[:need].view(rows, cols)
+        if is_bf16:
+            lib.unpack_bf16_u16(
+                _ptr(sm), _ptr(ex), _ptr(rowptr), _ptr(ecol), _ptr(ev),
+                _ptr(w), rows, cols, int(base), st,
+            )
+        else:
+            lib.unpack_h16(
+                _ptr(sm), _ptr(ex), _ptr(rowptr), _ptr(ecol), _ptr(ev),
+                _ptr(w), rows, cols, int(base), st,
+            )
+        out = F.linear(x2, w, bias)
+    return out.reshape(*orig_shape[:-1], rows)
+
+
+def pack_moe_bf16_gpu(w_3d: torch.Tensor, chunk_experts: int = 32) -> Dict[str, object]:
+    """Bit-exact per-expert GPU p12 packing for [E, R, C] BF16 MoE weights."""
+    assert w_3d.dim() == 3 and w_3d.dtype == torch.bfloat16, f"expected 3D bf16, got {w_3d.shape} {w_3d.dtype}"
+    E, R, C = w_3d.shape
+    assert C % 2 == 0, f"C must be even, got {C}"
+    dev = w_3d.device if w_3d.is_cuda else torch.device("cuda", torch.cuda.current_device())
+    sm_all = torch.empty((E, R, C), dtype=torch.uint8, device=dev)
+    ex_all = torch.empty((E, R, C // 2), dtype=torch.uint8, device=dev)
+    bases = torch.empty(E, dtype=torch.int32, device=dev)
+    row_counts = torch.zeros(E * R, dtype=torch.int32, device=dev)
+    ecol_parts = []
+    ev_parts = []
+    n_esc = 0
+
+    for e0 in range(0, E, chunk_experts):
+        e1 = min(E, e0 + chunk_experts)
+        wc = w_3d[e0:e1].to(dev) if not w_3d.is_cuda else w_3d[e0:e1]
+        for ei in range(e1 - e0):
+            e_idx = e0 + ei
+            w = wc[ei]
+            u = w.contiguous().view(torch.int16).to(torch.int32) & 0xFFFF
+            exp = (u >> 7) & 0xFF
+            h = torch.bincount(exp.reshape(-1), minlength=256).double()
+            cs = torch.cat([torch.zeros(1, dtype=torch.float64, device=dev), h.cumsum(0)])
+            base = int((cs[15:] - cs[:-15]).argmax().item())
+            bases[e_idx] = base
+            code = exp - base
+            esc = (code < 0) | (code > 14)
+            sm = (((u >> 8) & 0x80) | (u & 0x7F)).to(torch.uint8)
+            sm = torch.where(esc, torch.zeros_like(sm), sm)
+            code_u8 = torch.where(esc, torch.full_like(code, 15), code).to(torch.uint8)
+            sm_all[e_idx].copy_(sm)
+            ex_all[e_idx].copy_(code_u8[:, 0::2] | (code_u8[:, 1::2] << 4))
+            nz = esc & (u != 0) & (u != 0x8000)
+            idx = nz.nonzero(as_tuple=False)
+            if idx.numel() > 0:
+                rows_nz, cols_nz = idx[:, 0], idx[:, 1]
+                row_counts[e_idx * R : (e_idx + 1) * R] = torch.bincount(rows_nz, minlength=R).to(torch.int32)
+                ebits = u[rows_nz, cols_nz].to(torch.int16)
+                ecol_parts.append(cols_nz.to(torch.int32))
+                ev_parts.append(ebits.view(torch.bfloat16).float())
+            n_esc += int(esc.sum().item())
+        if not w_3d.is_cuda:
+            del wc
+
+    rowptr = torch.zeros(E * R + 1, dtype=torch.int32, device=dev)
+    rowptr[1:] = row_counts.cumsum(0).to(torch.int32)
+    if ecol_parts:
+        ecol = torch.cat(ecol_parts, dim=0).contiguous()
+        ev = torch.cat(ev_parts, dim=0).contiguous()
+    else:
+        ecol = torch.empty(0, dtype=torch.int32, device=dev)
+        ev = torch.empty(0, dtype=torch.float32, device=dev)
+    return dict(
+        sm=sm_all,
+        ex=ex_all,
+        rowptr=rowptr,
+        ecol=ecol,
+        ev=ev,
+        bases=bases,
+        n_esc=n_esc,
+    )
+
+
+def moe_forward(
+    w13_sm: torch.Tensor,
+    w13_ex: torch.Tensor,
+    w13_rowptr: torch.Tensor,
+    w13_ecol: torch.Tensor,
+    w13_ev: torch.Tensor,
+    w13_bases: torch.Tensor,
+    w2_sm: torch.Tensor,
+    w2_ex: torch.Tensor,
+    w2_rowptr: torch.Tensor,
+    w2_ecol: torch.Tensor,
+    w2_ev: torch.Tensor,
+    w2_bases: torch.Tensor,
+    x: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    act_type: int = 1,
+) -> torch.Tensor:
+    """Forward pass for p12-packed BF16 MoE weights (act_type: 0=GeGLU_tanh, 1=SwiGLU)."""
+    M, H = x.shape
+    E, two_I, _ = w13_sm.shape
+    I = two_I // 2
+    K = topk_ids.shape[1]
+    dev = x.device
+    lib = _lib()
+    st = _stream(dev)
+    is_bf16 = x.dtype == torch.bfloat16
+
+    x_c = x.contiguous()
+    ids_i32 = topk_ids.to(torch.int32).contiguous()
+    w_f32 = topk_weights.to(torch.float32).contiguous()
+
+    if M <= 16:
+        mid = torch.empty((M * K, I), dtype=x.dtype, device=dev)
+        out = torch.empty((M, H), dtype=x.dtype, device=dev)
+        fn = lib.p12_moe_fwd_bf16 if is_bf16 else lib.p12_moe_fwd_h16
+        fn(
+            _ptr(w13_sm), _ptr(w13_ex), _ptr(w13_rowptr), _ptr(w13_ecol), _ptr(w13_ev), _ptr(w13_bases),
+            _ptr(w2_sm), _ptr(w2_ex), _ptr(w2_rowptr), _ptr(w2_ecol), _ptr(w2_ev), _ptr(w2_bases),
+            _ptr(x_c), _ptr(ids_i32), _ptr(w_f32), _ptr(mid), _ptr(out),
+            M, E, H, I, K, act_type, st,
+        )
+        return out
+
+    # Prefill (M > 16): argsort + bincount + chunked range unpack (<= 24 MiB scratch) + batched matmul
+    out = torch.zeros((M, H), dtype=torch.float32, device=dev)
+    flat_ids = ids_i32.reshape(-1)
+    flat_w = w_f32.reshape(-1)
+    valid = (flat_ids >= 0) & (flat_ids < E)
+    safe_ids = torch.where(valid, flat_ids, torch.full_like(flat_ids, E))
+    order = torch.argsort(safe_ids, stable=False)
+    counts = torch.bincount(safe_ids, minlength=E + 1)[:E]
+    counts_cpu = counts.tolist()
+    offsets_cpu = [0] * (E + 1)
+    acc = 0
+    for e_i in range(E):
+        acc += counts_cpu[e_i]
+        offsets_cpu[e_i + 1] = acc
+
+    tok_idx = (order // K).to(torch.int64)
+    sorted_x = x_c.index_select(0, tok_idx)
+    sorted_w = flat_w.index_select(0, order)
+
+    per_e_bytes = (two_I * H + H * I) * 2
+    chunk_e = max(1, min(E, (24 * 1024 * 1024) // max(per_e_bytes, 1)))
+    unpack_fn = lib.p12_moe_unpack_range_bf16 if is_bf16 else lib.p12_moe_unpack_range_h16
+
+    kt_lend = _kt_lend_mod()
+    use_lend_scratch = kt_lend is not None and kt_lend.phase() == "prefill"
+
+    def _run_chunks():
+        w13_buf = torch.empty((chunk_e, two_I, H), dtype=x.dtype, device=dev)
+        w2_buf = torch.empty((chunk_e, H, I), dtype=x.dtype, device=dev)
+        for e0 in range(0, E, chunk_e):
+            n_e = min(chunk_e, E - e0)
+            if offsets_cpu[e0 + n_e] == offsets_cpu[e0]:
+                continue
+            unpack_fn(
+                _ptr(w13_sm), _ptr(w13_ex), _ptr(w13_rowptr), _ptr(w13_ecol), _ptr(w13_ev), _ptr(w13_bases),
+                _ptr(w13_buf), e0, n_e, two_I, H, st,
+            )
+            unpack_fn(
+                _ptr(w2_sm), _ptr(w2_ex), _ptr(w2_rowptr), _ptr(w2_ecol), _ptr(w2_ev), _ptr(w2_bases),
+                _ptr(w2_buf), e0, n_e, H, I, st,
+            )
+            for local_e in range(n_e):
+                e_id = e0 + local_e
+                s_off = offsets_cpu[e_id]
+                e_off = offsets_cpu[e_id + 1]
+                if s_off == e_off:
+                    continue
+                xe = sorted_x[s_off:e_off]
+                gu = F.linear(xe, w13_buf[local_e])
+                g, u_part = gu.chunk(2, dim=-1)
+                if act_type == 1:
+                    h = F.silu(g) * u_part
+                else:
+                    h = F.gelu(g, approximate="tanh") * u_part
+                ye = F.linear(h, w2_buf[local_e]).float()
+                ye.mul_(sorted_w[s_off:e_off].unsqueeze(-1))
+                out.index_add_(0, tok_idx[s_off:e_off], ye)
+
+    if use_lend_scratch:
+        with kt_lend.scratch_region():
+            _run_chunks()
+    else:
+        _run_chunks()
+
+    return out.to(x.dtype)

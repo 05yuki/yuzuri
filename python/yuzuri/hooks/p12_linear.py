@@ -1,0 +1,120 @@
+"""LLM-Fold12 (p12) 12-bit exact lossless BF16 linear weights for Yuzuri.
+
+Opt-in via SGLANG_P12_LINEAR=1 or YUZURI_P12=1.
+Hooks UnquantizedLinearMethod.{process_weights_after_loading, apply}:
+- Packs 2D CUDA BF16 linear weights on GPU into 12-bit exact p12 planes (~25% VRAM reduction, 0 bit loss).
+- Registers p12_sm / p12_ex as nn.Parameter so kt_lend (prefill-lend) automatically lends and restores them.
+- Decode (M <= 16): fused CUDA GEMV decoding exact BF16 in registers.
+- Prefill (M > 16): unpacks to scratch (inside kt_lend.scratch_region() when active) + cuBLAS BF16 GEMM.
+"""
+import os
+
+from yuzuri._finder import after_import
+from yuzuri.hooks._seam import wrap
+
+REPLACES = ["srt/layers/quantization/unquant.py"]
+_STATS = {"layers": 0, "bf16_bytes": 0, "p12_bytes": 0, "esc": 0, "elems": 0, "logged": False}
+
+
+def _enabled() -> bool:
+    v = os.environ.get("SGLANG_P12_LINEAR")
+    if v is not None:
+        return v == "1"
+    return os.environ.get("YUZURI_P12", "0") == "1"
+
+
+def _install(m):
+    import torch
+    import torch.nn as nn
+
+    if getattr(m, "_is_hip", False) or getattr(m, "_is_npu", False) or getattr(m, "_is_cpu", False):
+        return
+
+    cls = getattr(m, "UnquantizedLinearMethod", None)
+    if cls is None:
+        return
+
+    min_elems = int(os.environ.get("SGLANG_P12_MIN_ELEMS", "131072") or 131072)
+    skip_lm_head = os.environ.get("SGLANG_P12_SKIP_LM_HEAD", "0") == "1"
+
+    def _pack_layer(layer: nn.Module) -> None:
+        if not _enabled():
+            return
+        if getattr(layer, "_p12_packed", False):
+            return
+        w = getattr(layer, "weight", None)
+        if w is None or not isinstance(w, torch.Tensor):
+            return
+        if not w.is_cuda or w.dtype != torch.bfloat16 or w.dim() != 2:
+            return
+        rows, cols = w.shape
+        if cols % 16 != 0 or rows * cols < min_elems:
+            return
+        if skip_lm_head and (type(layer).__name__ == "ParallelLMHead" or getattr(layer, "org_vocab_size", None) is not None):
+            return
+
+        from yuzuri.tree.srt.layers.quantization import p12_runtime
+
+        sm, ex, rowptr, ecol, ev, base, n_esc = p12_runtime.pack_linear_bf16_gpu(w.data)
+        dev = w.device
+        orig_dtype = w.dtype
+
+        # Register bulk planes as nn.Parameter so kt_lend automatically lends/restores them.
+        layer.register_parameter("p12_sm", nn.Parameter(sm, requires_grad=False))
+        layer.register_parameter("p12_ex", nn.Parameter(ex, requires_grad=False))
+        # Small CSR escape metadata stays resident as non-persistent buffers.
+        layer.register_buffer("p12_rowptr", rowptr, persistent=False)
+        layer.register_buffer("p12_ecol", ecol, persistent=False)
+        layer.register_buffer("p12_ev", ev, persistent=False)
+        layer._p12_base = int(base)
+        layer._p12_shape = (int(rows), int(cols))
+        layer._p12_packed = True
+
+        # Free the original BF16 weight storage while keeping layer.weight.dtype / .device valid.
+        w.data = torch.empty((0,), dtype=orig_dtype, device=dev)
+
+        bf16_b = rows * cols * 2
+        p12_b = sm.nbytes + ex.nbytes + rowptr.nbytes + ecol.nbytes + ev.nbytes
+        _STATS["layers"] += 1
+        _STATS["bf16_bytes"] += bf16_b
+        _STATS["p12_bytes"] += p12_b
+        _STATS["esc"] += n_esc
+        _STATS["elems"] += rows * cols
+
+    def _make_process(orig):
+        def process_weights_after_loading(self, layer):
+            orig(self, layer)
+            _pack_layer(layer)
+        return process_weights_after_loading
+
+    def _make_apply(orig):
+        def apply(self, layer, x, bias=None):
+            if getattr(layer, "_p12_packed", False):
+                if not _STATS["logged"] and _STATS["layers"] > 0:
+                    _STATS["logged"] = True
+                    b0, b1 = _STATS["bf16_bytes"] / (1 << 20), _STATS["p12_bytes"] / (1 << 20)
+                    ep = 100.0 * _STATS["esc"] / max(_STATS["elems"], 1)
+                    print(f"[yuzuri] p12-linear: {_STATS['layers']} layers, {b0:.1f} MiB bf16 -> {b1:.1f} MiB p12 (saved {b0 - b1:.1f} MiB, esc {ep:.4f}%)", flush=True)
+                from yuzuri.tree.srt.layers.quantization import p12_runtime
+
+                rows, cols = layer._p12_shape
+                return p12_runtime.linear_forward(
+                    layer.p12_sm,
+                    layer.p12_ex,
+                    layer.p12_rowptr,
+                    layer.p12_ecol,
+                    layer.p12_ev,
+                    layer._p12_base,
+                    rows,
+                    cols,
+                    x,
+                    bias=bias,
+                )
+            return orig(self, layer, x, bias)
+        return apply
+
+    wrap(cls, "process_weights_after_loading", ["self", "layer"], _make_process)
+    wrap(cls, "apply", ["self", "layer", "x", "bias"], _make_apply)
+
+
+after_import("sglang.srt.layers.quantization.unquant", _install)

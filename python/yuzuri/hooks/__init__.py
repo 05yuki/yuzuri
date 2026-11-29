@@ -28,6 +28,8 @@ from yuzuri.hooks import (  # noqa: F401
     mqa_scratch_and_rope,
     model_runner_seams,
     moe_layer_kt_methods,
+    p12_linear,
+    p12_moe,
     park,
     mxfp4_fp32,
     mxfp4_runner_resident,

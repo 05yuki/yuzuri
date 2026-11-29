@@ -234,6 +234,21 @@
    ],
    "recipe": "swa-checkpoint-tail",
    "base": true
+  },
+  {
+   "name": "p12-bf16",
+   "for": "LLM-Fold12 12-bit exact lossless BF16 linear and MoE weights (opt-in via YUZURI_P12=1)",
+   "requires": [],
+   "off": {
+    "YUZURI_P12": "0",
+    "SGLANG_P12_LINEAR": "0",
+    "SGLANG_P12_MOE": "0"
+   },
+   "hooks_off": [
+    "p12_linear",
+    "p12_moe"
+   ],
+   "base": true
   }
  ],
  "always": [

@@ -67,6 +67,25 @@ for name in sorted(_patched.MODULES):
     mv "$lib.new" "$lib"
     echo "built $lib"
   fi
+  # libyuzuri_p12.so (LLM-Fold12 12-bit exact BF16 CUDA kernels) beside p12_runtime.py
+  p12_src1="$here/python/yuzuri/csrc/p12_v2.cu"
+  p12_src2="$here/python/yuzuri/csrc/p12_moe.cu"
+  p12_lib="$here/python/yuzuri/tree/srt/layers/quantization/libyuzuri_p12.so"
+  if [[ -f "$p12_src1" && -f "$p12_src2" ]] && [[ ! -f "$p12_lib" || "$p12_src1" -nt "$p12_lib" || "$p12_src2" -nt "$p12_lib" ]]; then
+    nvcc_bin=""
+    for c in ${CUDA_HOME:+"$CUDA_HOME/bin/nvcc"} /usr/local/cuda/bin/nvcc "$(command -v nvcc 2>/dev/null || true)"; do
+      [[ -n "$c" && -x "$c" ]] && { nvcc_bin="$c"; break; }
+    done
+    if [[ -n "$nvcc_bin" ]]; then
+      sm_arch="$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -1 | tr -d ".[:space:]" || true)"
+      gencode="${sm_arch:+-arch=sm_${sm_arch}}"
+      "$nvcc_bin" -O3 --shared -Xcompiler -fPIC ${gencode:-} "$p12_src1" "$p12_src2" -o "$p12_lib.new"
+      mv "$p12_lib.new" "$p12_lib"
+      echo "built $p12_lib (${gencode:-default arch})"
+    else
+      echo "nvcc not found: skipping $p12_lib (LLM-Fold12 YUZURI_P12=1 requires nvcc)" >&2
+    fi
+  fi
   "$py" "$here/tools/install-pth.py" "$venv" "${@:3}"
   # the C++ side of kt-kernel is the server's own build: say what it lacks, and what that turns off
   CUDA_VISIBLE_DEVICES="" "$py" "$here/tools/check-kt-kernel.py" || true
