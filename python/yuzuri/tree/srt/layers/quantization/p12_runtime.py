@@ -20,7 +20,7 @@ import torch
 import torch.nn.functional as F
 
 _LIB = None
-_LINEAR_SCRATCH: Dict[int, torch.Tensor] = {}
+_LEND_SCRATCH: Dict[int, torch.Tensor] = {}
 _MOE_SCRATCH: Dict[int, Dict[str, Optional[torch.Tensor]]] = {}
 
 
@@ -221,12 +221,14 @@ def unpack_linear_bf16(
     return out
 
 
-def _get_linear_scratch(dev: torch.device, need_elems: int, dtype: torch.dtype) -> torch.Tensor:
+def _get_lend_scratch(dev: torch.device, need_elems: int, dtype: torch.dtype) -> torch.Tensor:
+    """Single reusable flat buffer inside kt_lend.scratch_region() (paused to 0 physical VRAM during decode)."""
     idx = dev.index if dev.index is not None else torch.cuda.current_device()
-    buf = _LINEAR_SCRATCH.get(idx)
+    buf = _LEND_SCRATCH.get(idx)
     if buf is None or buf.numel() < need_elems or buf.dtype != dtype:
-        buf = torch.empty(need_elems, dtype=dtype, device=dev)
-        _LINEAR_SCRATCH[idx] = buf
+        cap = max(need_elems, 32 * 1024 * 1024)
+        buf = torch.empty(cap, dtype=dtype, device=dev)
+        _LEND_SCRATCH[idx] = buf
     return buf
 
 
@@ -280,22 +282,41 @@ def linear_forward(
 
     # Prefill / large-M path: unpack to BF16/FP16 scratch + cuBLAS F.linear
     need = rows * cols
+    if sm.numel() != need or ex.numel() != rows * (cols // 2):
+        raise RuntimeError(
+            f"p12 linear_forward: packed plane mismatch (sm={tuple(sm.shape)} ex={tuple(ex.shape)} vs {(rows, cols)})"
+        )
     kt_lend = _kt_lend_mod()
     if kt_lend is not None and kt_lend.phase() == "prefill":
-        with kt_lend.scratch_region():
-            w = torch.empty((rows, cols), dtype=x2.dtype, device=dev)
-            if is_bf16:
-                lib.unpack_bf16_u16(
-                    _ptr(sm), _ptr(ex), _ptr(rowptr), _ptr(ecol), _ptr(ev),
-                    _ptr(w), rows, cols, int(base), st,
+        unpack_fn = lib.unpack_bf16_u16 if is_bf16 else lib.unpack_h16
+        # Only allocate the reusable weight-unpack scratch inside kt_lend.scratch_region().
+        # Never run F.linear/cuBLAS inside scratch_region(): PyTorch caches cuBLAS workspaces
+        # per device and pausing TAG_SCRATCH on to-decode would unmap that workspace.
+        if rows > 32768:
+            out = torch.empty((m, rows), dtype=x2.dtype, device=dev)
+            chunk_r = 16384
+            with kt_lend.scratch_region():
+                w_flat = _get_lend_scratch(dev, chunk_r * cols, x2.dtype)
+            for r0 in range(0, rows, chunk_r):
+                r1 = min(rows, r0 + chunk_r)
+                nr = r1 - r0
+                w_slice = w_flat[: nr * cols].view(nr, cols)
+                rp_slice = rowptr[r0 : r1 + 1]
+                unpack_fn(
+                    _ptr(sm[r0:r1]), _ptr(ex[r0:r1]), _ptr(rp_slice), _ptr(ecol), _ptr(ev),
+                    _ptr(w_slice), nr, cols, int(base), st,
                 )
-            else:
-                lib.unpack_h16(
-                    _ptr(sm), _ptr(ex), _ptr(rowptr), _ptr(ecol), _ptr(ev),
-                    _ptr(w), rows, cols, int(base), st,
-                )
+                b_slice = bias[r0:r1] if bias is not None else None
+                out[:, r0:r1].copy_(F.linear(x2, w_slice, b_slice))
+        else:
+            with kt_lend.scratch_region():
+                w_flat = _get_lend_scratch(dev, need, x2.dtype)
+            w = w_flat[:need].view(rows, cols)
+            unpack_fn(
+                _ptr(sm), _ptr(ex), _ptr(rowptr), _ptr(ecol), _ptr(ev),
+                _ptr(w), rows, cols, int(base), st,
+            )
             out = F.linear(x2, w, bias)
-            del w
     else:
         if rows > 32768:
             # Chunk huge projections (e.g. lm_head) so peak temp VRAM stays <= ~80 MiB
@@ -468,43 +489,45 @@ def moe_forward(
     kt_lend = _kt_lend_mod()
     use_lend_scratch = kt_lend is not None and kt_lend.phase() == "prefill"
 
-    def _run_chunks():
-        w13_buf = torch.empty((chunk_e, two_I, H), dtype=x.dtype, device=dev)
-        w2_buf = torch.empty((chunk_e, H, I), dtype=x.dtype, device=dev)
-        for e0 in range(0, E, chunk_e):
-            n_e = min(chunk_e, E - e0)
-            if offsets_cpu[e0 + n_e] == offsets_cpu[e0]:
-                continue
-            unpack_fn(
-                _ptr(w13_sm), _ptr(w13_ex), _ptr(w13_rowptr), _ptr(w13_ecol), _ptr(w13_ev), _ptr(w13_bases),
-                _ptr(w13_buf), e0, n_e, two_I, H, st,
-            )
-            unpack_fn(
-                _ptr(w2_sm), _ptr(w2_ex), _ptr(w2_rowptr), _ptr(w2_ecol), _ptr(w2_ev), _ptr(w2_bases),
-                _ptr(w2_buf), e0, n_e, H, I, st,
-            )
-            for local_e in range(n_e):
-                e_id = e0 + local_e
-                s_off = offsets_cpu[e_id]
-                e_off = offsets_cpu[e_id + 1]
-                if s_off == e_off:
-                    continue
-                xe = sorted_x[s_off:e_off]
-                gu = F.linear(xe, w13_buf[local_e])
-                g, u_part = gu.chunk(2, dim=-1)
-                if act_type == 1:
-                    h = F.silu(g) * u_part
-                else:
-                    h = F.gelu(g, approximate="tanh") * u_part
-                ye = F.linear(h, w2_buf[local_e]).float()
-                ye.mul_(sorted_w[s_off:e_off].unsqueeze(-1))
-                out.index_add_(0, tok_idx[s_off:e_off], ye)
-
+    n_w13 = chunk_e * two_I * H
+    n_w2 = chunk_e * H * I
     if use_lend_scratch:
         with kt_lend.scratch_region():
-            _run_chunks()
+            flat = _get_lend_scratch(dev, n_w13 + n_w2, x.dtype)
+        w13_buf = flat[:n_w13].view(chunk_e, two_I, H)
+        w2_buf = flat[n_w13 : n_w13 + n_w2].view(chunk_e, H, I)
     else:
-        _run_chunks()
+        w13_buf = torch.empty((chunk_e, two_I, H), dtype=x.dtype, device=dev)
+        w2_buf = torch.empty((chunk_e, H, I), dtype=x.dtype, device=dev)
+
+    for e0 in range(0, E, chunk_e):
+        n_e = min(chunk_e, E - e0)
+        if offsets_cpu[e0 + n_e] == offsets_cpu[e0]:
+            continue
+        unpack_fn(
+            _ptr(w13_sm), _ptr(w13_ex), _ptr(w13_rowptr), _ptr(w13_ecol), _ptr(w13_ev), _ptr(w13_bases),
+            _ptr(w13_buf), e0, n_e, two_I, H, st,
+        )
+        unpack_fn(
+            _ptr(w2_sm), _ptr(w2_ex), _ptr(w2_rowptr), _ptr(w2_ecol), _ptr(w2_ev), _ptr(w2_bases),
+            _ptr(w2_buf), e0, n_e, H, I, st,
+        )
+        for local_e in range(n_e):
+            e_id = e0 + local_e
+            s_off = offsets_cpu[e_id]
+            e_off = offsets_cpu[e_id + 1]
+            if s_off == e_off:
+                continue
+            xe = sorted_x[s_off:e_off]
+            gu = F.linear(xe, w13_buf[local_e])
+            g, u_part = gu.chunk(2, dim=-1)
+            if act_type == 1:
+                h = F.silu(g) * u_part
+            else:
+                h = F.gelu(g, approximate="tanh") * u_part
+            ye = F.linear(h, w2_buf[local_e]).float()
+            ye.mul_(sorted_w[s_off:e_off].unsqueeze(-1))
+            out.index_add_(0, tok_idx[s_off:e_off], ye)
 
     return out.to(x.dtype)
 
