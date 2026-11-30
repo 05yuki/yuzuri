@@ -118,3 +118,99 @@ def _install(m):
 
 
 after_import("sglang.srt.layers.quantization.unquant", _install)
+
+
+def _pack_lm_head(model) -> None:
+    import torch
+    import torch.nn as nn
+
+    if not _enabled() or os.environ.get("SGLANG_P12_SKIP_LM_HEAD", "0") == "1":
+        return
+    lm_head = getattr(model, "lm_head", None)
+    if lm_head is None:
+        return
+    if getattr(lm_head, "_p12_packed", False):
+        return
+    # Skip tied embeddings (embed_tokens shares storage with lm_head)
+    embed = getattr(getattr(model, "model", None), "embed_tokens", None)
+    w = getattr(lm_head, "weight", None)
+    if w is None or not isinstance(w, torch.Tensor):
+        return
+    if embed is not None and getattr(embed, "weight", None) is not None and embed.weight.data_ptr() == w.data_ptr():
+        return
+    if not w.is_cuda or w.dtype != torch.bfloat16 or w.dim() != 2:
+        return
+    rows, cols = w.shape
+    if cols % 16 != 0 or rows * cols < 131072:
+        return
+
+    from yuzuri.tree.srt.layers.quantization import p12_runtime
+
+    sm, ex, rowptr, ecol, ev, base, n_esc = p12_runtime.pack_linear_bf16_gpu(w.data)
+    dev = w.device
+    lm_head.register_parameter("p12_sm", nn.Parameter(sm, requires_grad=False))
+    lm_head.register_parameter("p12_ex", nn.Parameter(ex, requires_grad=False))
+    lm_head.register_buffer("p12_rowptr", rowptr, persistent=False)
+    lm_head.register_buffer("p12_ecol", ecol, persistent=False)
+    lm_head.register_buffer("p12_ev", ev, persistent=False)
+    lm_head._p12_base = int(base)
+    lm_head._p12_shape = (int(rows), int(cols))
+    lm_head._p12_packed = True
+    w.data = torch.empty((0,), dtype=w.dtype, device=dev)
+
+    bf16_b = rows * cols * 2
+    p12_b = sm.nbytes + ex.nbytes + rowptr.nbytes + ecol.nbytes + ev.nbytes
+    _STATS["layers"] += 1
+    _STATS["bf16_bytes"] += bf16_b
+    _STATS["p12_bytes"] += p12_b
+    _STATS["esc"] += n_esc
+    _STATS["elems"] += rows * cols
+
+
+def _install_logits(m):
+    cls = getattr(m, "LogitsProcessor", None)
+    if cls is None:
+        return
+
+    def _make_compute(orig):
+        def _compute_lm_head(self, hidden_states, lm_head, embedding_bias=None, out=None):
+            if getattr(lm_head, "_p12_packed", False) and not (
+                getattr(self, "use_fp32_lm_head", False) or getattr(self, "use_fp32_lm_head_output", False)
+            ):
+                from yuzuri.tree.srt.layers.quantization import p12_runtime
+
+                rows, cols = lm_head._p12_shape
+                res = p12_runtime.linear_forward(
+                    lm_head.p12_sm, lm_head.p12_ex, lm_head.p12_rowptr,
+                    lm_head.p12_ecol, lm_head.p12_ev, lm_head._p12_base,
+                    rows, cols, hidden_states, bias=embedding_bias,
+                )
+                if out is not None:
+                    out.copy_(res)
+                    return out
+                return res
+            return orig(self, hidden_states, lm_head, embedding_bias, out=out)
+
+        return _compute_lm_head
+
+    wrap(cls, "_compute_lm_head", ["self", "hidden_states", "lm_head", "embedding_bias", "out"], _make_compute)
+
+
+def _install_loader(m):
+    L = getattr(m, "DefaultModelLoader", None)
+    if L is None:
+        return
+
+    def _make_postprocess(orig):
+        def postprocess_weights(model, target_device):
+            got = orig(model, target_device)
+            _pack_lm_head(model)
+            return got
+
+        return postprocess_weights
+
+    wrap(L, "postprocess_weights", ["model", "target_device"], _make_postprocess)
+
+
+after_import("sglang.srt.layers.logits_processor", _install_logits)
+after_import("sglang.srt.model_loader.loader", _install_loader)

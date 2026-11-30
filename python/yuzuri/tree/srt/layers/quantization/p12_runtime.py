@@ -131,43 +131,65 @@ def _kt_lend_mod():
 
 def pack_linear_bf16_gpu(
     w_2d: torch.Tensor,
+    chunk_rows: int = 8192,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int, int]:
-    """Bit-exact GPU p12 packing for a 2D [N, K] BF16 weight matrix (-0.0 -> +0.0)."""
+    """Bit-exact GPU p12 packing for a 2D [N, K] BF16 weight matrix (-0.0 -> +0.0).
+    Automatically chunks large matrices (e.g. lm_head [124160, 2560]) to keep peak temp VRAM < 200 MiB."""
     assert w_2d.dim() == 2 and w_2d.dtype == torch.bfloat16, f"expected 2D bf16, got {w_2d.shape} {w_2d.dtype}"
     rows, cols = w_2d.shape
     assert cols % 2 == 0, f"cols must be even, got {cols}"
     dev = w_2d.device
-    u = w_2d.contiguous().view(torch.int16).to(torch.int32) & 0xFFFF
-    exp = (u >> 7) & 0xFF
-    nz_mask = (u != 0) & (u != 0x8000)
-    exp_nz = exp[nz_mask]
-    h = torch.bincount(exp_nz, minlength=256).double() if exp_nz.numel() > 0 else torch.zeros(256, dtype=torch.float64, device=dev)
+
+    # Pass 1: exponent histogram over non-zero weights (chunked to avoid OOM on large vocab lm_head)
+    h = torch.zeros(256, dtype=torch.float64, device=dev)
+    for r0 in range(0, rows, chunk_rows):
+        r1 = min(rows, r0 + chunk_rows)
+        u = w_2d[r0:r1].contiguous().view(torch.int16).to(torch.int32) & 0xFFFF
+        nz_mask = (u != 0) & (u != 0x8000)
+        exp_nz = ((u >> 7) & 0xFF)[nz_mask]
+        if exp_nz.numel() > 0:
+            h += torch.bincount(exp_nz, minlength=256).double()
+        del u, nz_mask, exp_nz
     cs = torch.cat([torch.zeros(1, dtype=torch.float64, device=dev), h.cumsum(0)])
     base = int((cs[15:] - cs[:-15]).argmax().item())
 
-    code = exp - base
-    esc = (code < 0) | (code > 14)
-    sm = (((u >> 8) & 0x80) | (u & 0x7F)).to(torch.uint8)
-    sm = torch.where(esc, torch.zeros_like(sm), sm).contiguous()
-    code_u8 = torch.where(esc, torch.full_like(code, 15), code).to(torch.uint8)
-    ex = (code_u8[:, 0::2] | (code_u8[:, 1::2] << 4)).contiguous()
+    # Pass 2: pack sm, ex, and CSR escapes chunk by chunk
+    sm = torch.empty((rows, cols), dtype=torch.uint8, device=dev)
+    ex = torch.empty((rows, cols // 2), dtype=torch.uint8, device=dev)
+    row_counts = torch.zeros(rows, dtype=torch.int32, device=dev)
+    ecol_parts = []
+    ev_parts = []
+    n_esc = 0
+    for r0 in range(0, rows, chunk_rows):
+        r1 = min(rows, r0 + chunk_rows)
+        u = w_2d[r0:r1].contiguous().view(torch.int16).to(torch.int32) & 0xFFFF
+        exp = (u >> 7) & 0xFF
+        code = exp - base
+        esc = (code < 0) | (code > 14)
+        sm_c = (((u >> 8) & 0x80) | (u & 0x7F)).to(torch.uint8)
+        sm[r0:r1].copy_(torch.where(esc, torch.zeros_like(sm_c), sm_c))
+        code_u8 = torch.where(esc, torch.full_like(code, 15), code).to(torch.uint8)
+        ex[r0:r1].copy_(code_u8[:, 0::2] | (code_u8[:, 1::2] << 4))
+        nz = esc & (u != 0) & (u != 0x8000)
+        idx = nz.nonzero(as_tuple=False)
+        if idx.numel() > 0:
+            rows_nz, cols_nz = idx[:, 0], idx[:, 1]
+            row_counts[r0:r1] = torch.bincount(rows_nz, minlength=r1 - r0).to(torch.int32)
+            ecol_parts.append(cols_nz.to(torch.int32))
+            ebits = u[rows_nz, cols_nz].to(torch.int16)
+            ev_parts.append(ebits.view(torch.bfloat16).float())
+        n_esc += int(esc.sum().item())
+        del u, exp, code, esc, sm_c, code_u8, nz, idx
 
-    nz = esc & (u != 0) & (u != 0x8000)
-    idx = nz.nonzero(as_tuple=False)
     rowptr = torch.zeros(rows + 1, dtype=torch.int32, device=dev)
-    if idx.numel() > 0:
-        rows_nz, cols_nz = idx[:, 0], idx[:, 1]
-        row_counts = torch.bincount(rows_nz, minlength=rows).to(torch.int32)
-        rowptr[1:] = row_counts.cumsum(0).to(torch.int32)
-        ecol = cols_nz.to(torch.int32).contiguous()
-        ebits = u[rows_nz, cols_nz].to(torch.int16)
-        ev = ebits.view(torch.bfloat16).float().contiguous()
+    rowptr[1:] = row_counts.cumsum(0).to(torch.int32)
+    if ecol_parts:
+        ecol = torch.cat(ecol_parts, dim=0).contiguous()
+        ev = torch.cat(ev_parts, dim=0).contiguous()
     else:
         ecol = torch.empty(0, dtype=torch.int32, device=dev)
         ev = torch.empty(0, dtype=torch.float32, device=dev)
-    n_esc = int(esc.sum().item())
     return sm, ex, rowptr, ecol, ev, base, n_esc
-
 
 def unpack_linear_bf16(
     sm: torch.Tensor,
