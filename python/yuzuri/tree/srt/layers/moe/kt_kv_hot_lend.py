@@ -364,63 +364,111 @@ def _p12_act_type(L) -> int:
 def _p12_clear_esc_from(L, k: int) -> None:
     if getattr(L, "p12_hot", False) and k == 0:
         L.p12_esc_cursor.zero_()
+        L.p12_floor = 0
 
 
-def _p12_compact_one(L, k_active: int) -> None:
+def _p12_read(Ls) -> list:
+    """[cursor, rows that found the store full] of each layer, in one copy to the host (it waits for this stream)."""
+    return torch.stack([L.p12_esc_cursor for L in Ls], dim=0).cpu().tolist()
+
+
+def _p12_compact(L, k: int, skip=()) -> int:
+    """The layer's escape store holds only what its slots 0..k-1 point at, packed from 0; the slots that hold no
+    expert, and those in skip (about to be loaded again), point at nothing after it. Returns the cursor."""
     from yuzuri.tree.srt.layers.quantization import p12_runtime
 
     cap = int(L.p12_esc_ring.numel())
     dev = L.p12_esc_ring.device
-    k_act = max(0, min(int(k_active), L.x))
+    k = max(0, min(int(k), L.x))
     tmp_ring = DYN.get("p12_tmp_ring")
     if tmp_ring is None or tmp_ring.numel() < cap or tmp_ring.device != dev:
         tmp_ring = torch.empty(cap, dtype=torch.int32, device=dev)
         DYN["p12_tmp_ring"] = tmp_ring
-    mask = torch.tensor([1 if L.held[j] >= 0 else 0 for j in range(k_act)], dtype=torch.int32, device=dev)
+    mask = torch.tensor([1 if L.held[j] >= 0 and j not in skip else 0 for j in range(k)],
+                        dtype=torch.int32, device=dev)
     two_I, H, _ = L.p12_dims
     p12_runtime.compact_esc_ring(
-        L.slots["p12_blob"], L.p12_layout, two_I, H, k_act,
+        L.slots["p12_blob"], L.p12_layout, two_I, H, k,
         L.p12_esc_ring, tmp_ring, L.p12_esc_cursor, active_mask=mask,
     )
-    post = L.p12_esc_cursor.cpu().tolist()
-    if int(post[1]) > 0:
+    cur, ovf = _p12_read([L])[0]
+    if ovf:
         raise RuntimeError(
-            f"KT_KV_HOT_P12: live escapes exceed ring capacity after compaction on layer {L.idx} "
-            f"(cap={cap}). Increase KT_KV_HOT_P12_RING_CAP."
-        )
+            f"KT_KV_HOT_P12: layer {L.idx}: the rowspans of {int(mask.sum())} slots add up to more than the escape "
+            f"store holds ({cap} entries)")
+    L.p12_floor = int(cur)
+    return int(cur)
+
+
+def _p12_stale(L, cur: int) -> bool:
+    """Compaction would pay: the store is past 70 %, and half of what was free after the last compaction is used."""
+    cap = int(L.p12_esc_ring.numel())
+    floor = min(L.__dict__.get("p12_floor", 0), cap)
+    return cur > (cap * 7) // 10 and (cur - floor) * 2 >= cap - floor
+
+
+def _p12_put(L, j: int) -> None:
+    """Slot j takes the expert its held entry names again."""
+    if DYN["on"]:
+        _arena_load(L, L.held[j], {key: L.slots[nm][j] for key, nm in DYN["roles"][L.idx].items()}, DYN["order"])
+    else:
+        _p12_load_from_bank(L, j)
+
+
+def _p12_settle(loads, k=None) -> None:
+    """After loads [(layer, slot)] were issued on this stream (or the stream waits for them), before any of them
+    enters the table: the cursors of their layers in one read. A layer whose store filled up under the loads (their
+    rows then point at no escapes) is compacted without them and takes them again; one that still does not fit
+    stops the server with the size it needs. k: the slots mapped when the layer's L.k does not say yet (a fill)."""
+    by = {}
+    for L, j in loads:
+        if getattr(L, "p12_hot", False):
+            by.setdefault(L.idx, (L, []))[1].append(j)
+    if not by:
+        return
+    groups = list(by.values())
+    for (L, js), (cur, ovf) in zip(groups, _p12_read([L for L, _ in groups])):
+        kk = L.k if k is None else k
+        if not ovf:
+            if _p12_stale(L, int(cur)):
+                _p12_compact(L, kk)
+            continue
+        cap = int(L.p12_esc_ring.numel())
+        again = sorted({j for j in js if j < kk and L.held[j] >= 0})
+        live = _p12_compact(L, kk, skip=set(again))
+        for j in again:
+            _p12_put(L, j)
+        cur, ovf = _p12_read([L])[0]
+        if ovf:
+            raise RuntimeError(
+                f"KT_KV_HOT_P12: layer {L.idx}: the escape store ({cap} entries) is full: {live} entries of the "
+                f"slots that stand, and {len(again)} loads need {int(cur) - live} more. "
+                f"Set KT_KV_HOT_P12_RING_CAP to at least {int(cur)}.")
+        _log(f"p12: layer {L.idx}: the escape store filled under {len(again)} loads; compacted to {live} entries "
+             f"and loaded them again ({int(cur)} of {cap})")
 
 
 def _p12_check_and_compact(L, k_active: int, compact: bool = True) -> None:
-    """Verify zero escape-ring overflow (hard RuntimeError if overflowed) and compact ring when >= 70% full."""
+    """Before loads into slots k_active.. of a lend that stands: no load has left the store full (_p12_settle saw
+    to each), and the store is compacted when that pays."""
     if not getattr(L, "p12_hot", False):
         return
-    cur_cpu = L.p12_esc_cursor.cpu().tolist()
-    cur, ovf = int(cur_cpu[0]), int(cur_cpu[1])
-    cap = int(L.p12_esc_ring.numel())
-    if ovf > 0:
+    cur, ovf = _p12_read([L])[0]
+    if int(ovf) > 0:
         raise RuntimeError(
-            f"KT_KV_HOT_P12: escape ring overflow on layer {L.idx} (cursor={cur}, cap={cap}, overflows={ovf}). "
-            f"Increase KT_KV_HOT_P12_RING_CAP (current {cap})."
-        )
-    if compact and cur > (cap * 7) // 10:
-        _p12_compact_one(L, k_active)
+            f"KT_KV_HOT_P12: layer {L.idx}: {ovf} rows found the escape store full and no load answered for them "
+            f"(cursor {cur} of {int(L.p12_esc_ring.numel())})")
+    if compact and _p12_stale(L, int(cur)):
+        _p12_compact(L, k_active)
 
 
-def _p12_check_all_layers(compact: bool = True) -> None:
-    """One batched D2H check across all p12_hot layers (eliminates per-swap host syncs)."""
-    p12_ls = [L for L in LAYERS if getattr(L, "p12_hot", False)]
-    if not p12_ls:
+def _p12_pending_settle(dev) -> None:
+    """A round's copies, before they enter the table (the stream waits for them: ev_copy)."""
+    swaps = DYN.pop("p12_swaps", None)
+    if not swaps:
         return
-    rows = torch.stack([L.p12_esc_cursor for L in p12_ls], dim=0).cpu().tolist()
-    for L, (cur, ovf) in zip(p12_ls, rows):
-        cap = int(L.p12_esc_ring.numel())
-        if int(ovf) > 0:
-            raise RuntimeError(
-                f"KT_KV_HOT_P12: escape ring overflow on layer {L.idx} (cursor={cur}, cap={cap}, overflows={ovf}). "
-                f"Increase KT_KV_HOT_P12_RING_CAP (current {cap})."
-            )
-        if compact and int(cur) > (cap * 7) // 10:
-            _p12_compact_one(L, L.k)
+    torch.cuda.current_stream(dev).wait_event(DYN["ev_copy"])
+    _p12_settle([(L, i) for L, w, i, _, e in swaps if w == 0 and i < L.k and L.held[i] == e])
 
 
 def _p12_stage(L, dev):
@@ -2266,6 +2314,7 @@ def _dyn_fill(L: _Layer, k: int, lo=None) -> None:
     if getattr(L, "p12_hot", False):
         if lo == 0:
             L.p12_esc_cursor.zero_()
+            L.p12_floor = 0
         else:
             _p12_check_and_compact(L, lo, compact=True)
     loads = []  # (slot, expert) from the arenas
@@ -2298,7 +2347,7 @@ def _dyn_fill(L: _Layer, k: int, lo=None) -> None:
         for j, e in loads:
             _arena_load(L, e, {key: L.slots[nm][j] for key, nm in DYN["roles"][L.idx].items()}, DYN["order"])
     if getattr(L, "p12_hot", False):
-        _p12_check_and_compact(L, k, compact=False)
+        _p12_settle([(L, j) for j in range(lo, k) if L.held[j] >= 0], k)
     for j in range(k, L.x):
         L.held[j] = -1  # unmapped: what it held is gone
     _p12_clear_esc_from(L, k)
@@ -2533,7 +2582,6 @@ def _ck(name: str) -> None:
 
 
 def _dyn_round_impl(dev) -> None:
-    _p12_check_all_layers(compact=True)
     """Every period of decode forwards, outside the graph: last round's copies enter
     the table, last round's counts become scores, and each layer swaps held experts
     for better-scored ones (out of the table now, copied in on the side stream)."""
@@ -2564,6 +2612,7 @@ def _dyn_round_impl(dev) -> None:
     tbl = STATE["tbl"]
     rtbl = STATE.get("rtbl")
     _ck("start")
+    _p12_pending_settle(dev)
     if DYN["pending"] is not None:
         cur.wait_event(DYN["ev_copy"])
         if DYN_VERIFY and DYN.get("pending_swaps"):
@@ -2721,6 +2770,8 @@ def _dyn_round_impl(dev) -> None:
                 _arena_load(L, e, dst, DYN["order"])
             DYN["ev_copy"].record(side)
         DYN["pending"] = _pending(swaps, dev)
+        if any(getattr(L, "p12_hot", False) for L, _, _, _, _ in swaps):
+            DYN["p12_swaps"] = swaps
         DYN["swaps"] += len(swaps)
         t_load = time.perf_counter() - t_load
         _drv_ema("b", t_load / len(swaps), period)
@@ -2863,6 +2914,7 @@ def _spread_step(dev) -> None:
     for L, loads in _cutile_fill_many(list(by.values()), DYN["order"]):
         for j, e in loads:
             _arena_load(L, e, {key: L.slots[nm][j] for key, nm in DYN["roles"][L.idx].items()}, DYN["order"])
+    _p12_settle([(LAYERS[li], j) for li, _, j in rows])
     if rows:
         t = torch.tensor(rows, dtype=torch.int64).to(dev)
         STATE["tbl"][t[:, 0], t[:, 1]] = t[:, 2]
@@ -3057,7 +3109,7 @@ def tick(runner) -> None:
                         for _, nm in L.names:
                             L.slots[nm][j].copy_(L.banks[nm][j], non_blocking=True)
             if getattr(L, "p12_hot", False):
-                _p12_check_and_compact(L, k, compact=False)
+                _p12_settle([(L, j) for j in range(b, min(k, L.b))], k)
         elif k and DYNAMIC:
             if FILL_SPREAD and DYN["on"]:
                 later += _spread_hold(L, k)
@@ -3067,11 +3119,12 @@ def tick(runner) -> None:
             if getattr(L, "p12_hot", False):
                 if b == 0:
                     L.p12_esc_cursor.zero_()
+                    L.p12_floor = 0
                 else:
                     _p12_check_and_compact(L, b, compact=True)
                 for j in range(b, min(k, L.b)):
                     _p12_load_from_bank(L, j)
-                _p12_check_and_compact(L, k, compact=False)
+                _p12_settle([(L, j) for j in range(b, min(k, L.b))], k)
             else:
                 for _, nm in L.names:
                     L.slots[nm][b:k].copy_(L.banks[nm][b:k], non_blocking=True)
@@ -3149,6 +3202,7 @@ def _dyn_settle(dev) -> None:
             DYN["ev_copy"].record(side)
         DYN["pending"] = _pending(swaps_b, dev)
         DYN["prep"] = None
+    _p12_pending_settle(dev)
     if DYN["pending"] is not None:
         torch.cuda.current_stream(dev).wait_event(DYN["ev_copy"])
         for which, t in DYN["pending"]:
