@@ -154,16 +154,16 @@ def test_moe_hot_slots():
     layout = rt.hot_slot_layout(2 * I, H, I)
     slot_stride = layout[0]
     blob = torch.empty((E, slot_stride), dtype=torch.uint8, device=dev)
-    bases = torch.zeros((E, 2), dtype=torch.int32, device=dev)
+    bases = torch.zeros((E, 2, 16), dtype=torch.uint8, device=dev)
     esc_ring = torch.empty(524288, dtype=torch.int32, device=dev)
     esc_cur = torch.zeros(2, dtype=torch.int32, device=dev)
     # Warmup once
-    rt.pack_hot_slot_bf16_async(w13[0], w2[0], blob[0], bases[0, 0:1], bases[0, 1:2], esc_ring, esc_cur, layout)
+    rt.pack_hot_slot_bf16_async(w13[0], w2[0], blob[0], bases[0, 0], bases[0, 1], esc_ring, esc_cur, layout)
     torch.cuda.synchronize()
     esc_cur.zero_()
     t0 = time.perf_counter()
     for j in range(E):
-        rt.pack_hot_slot_bf16_async(w13[j], w2[j], blob[j], bases[j, 0:1], bases[j, 1:2], esc_ring, esc_cur, layout)
+        rt.pack_hot_slot_bf16_async(w13[j], w2[j], blob[j], bases[j, 0], bases[j, 1], esc_ring, esc_cur, layout)
     torch.cuda.synchronize()
     pack_ms = (time.perf_counter() - t0) * 1e3 / E
     print(f"[INFO] pack_hot_slot_bf16_async (2048x256 TP2): {pack_ms:.3f} ms/expert, slot={slot_stride/(1<<20):.2f} MiB (vs 3.00 MiB bf16), esc_used={int(esc_cur[0].item())}, ovf={int(esc_cur[1].item())}")
@@ -204,7 +204,7 @@ def test_moe_hot_slots():
 
     w13_new = torch.randn((2 * I, H), device=dev, dtype=torch.bfloat16) * 0.03
     w2_new = torch.randn((H, I), device=dev, dtype=torch.bfloat16) * 0.03
-    rt.pack_hot_slot_bf16_async(w13_new, w2_new, blob[0], bases[0, 0:1], bases[0, 1:2], esc_ring, esc_cur, layout)
+    rt.pack_hot_slot_bf16_async(w13_new, w2_new, blob[0], bases[0, 0], bases[0, 1], esc_ring, esc_cur, layout)
     g.replay()
     torch.cuda.synchronize()
 
@@ -237,7 +237,7 @@ def test_moe_hot_regression_bugs():
     layout = rt.hot_slot_layout(2 * I, H, I)
     slot_stride = layout[0]
     blob = torch.empty((E, slot_stride), dtype=torch.uint8, device=dev)
-    bases = torch.zeros((E, 2), dtype=torch.int32, device=dev)
+    bases = torch.zeros((E, 2, 16), dtype=torch.uint8, device=dev)
 
     # Deliberately small ring_cap=8192 so 500 swaps MUST compact many times!
     ring_cap = 8192
@@ -260,7 +260,7 @@ def test_moe_hot_regression_bugs():
     for j in range(E):
         live_w13[j], live_w2[j] = make_heavy_esc_expert(100 + j)
         rt.pack_hot_slot_bf16_async(
-            live_w13[j], live_w2[j], blob[j], bases[j, 0:1], bases[j, 1:2], esc_ring, esc_cur, layout
+            live_w13[j], live_w2[j], blob[j], bases[j, 0], bases[j, 1], esc_ring, esc_cur, layout
         )
     torch.cuda.synchronize()
     assert int(esc_cur[1].item()) == 0
@@ -268,9 +268,9 @@ def test_moe_hot_regression_bugs():
     # Regression 2: Non-slot load (esc_ring=None) must NOT touch live esc_ring!
     ring_snapshot = esc_ring.clone()
     tmp_dst = torch.empty(slot_stride, dtype=torch.uint8, device=dev)
-    tmp_b = torch.zeros(2, dtype=torch.int32, device=dev)
+    tmp_b = torch.zeros((2, 16), dtype=torch.uint8, device=dev)
     w13_other, w2_other = make_heavy_esc_expert(999)
-    rt.pack_hot_slot_bf16_async(w13_other, w2_other, tmp_dst, tmp_b[0:1], tmp_b[1:2], None, None, layout)
+    rt.pack_hot_slot_bf16_async(w13_other, w2_other, tmp_dst, tmp_b[0], tmp_b[1], None, None, layout)
     torch.cuda.synchronize()
     assert torch.equal(ring_snapshot, esc_ring), "Bug 2 regression: non-slot load mutated live esc_ring!"
     print("[PASS] Regression 2: non-slot load (esc_ring=None) left live esc_ring byte-identical")
@@ -285,7 +285,7 @@ def test_moe_hot_regression_bugs():
         live_w13[slot_j], live_w2[slot_j] = make_heavy_esc_expert(1000 + step)
         rt.pack_hot_slot_bf16_async(
             live_w13[slot_j], live_w2[slot_j], blob[slot_j],
-            bases[slot_j, 0:1], bases[slot_j, 1:2], esc_ring, esc_cur, layout,
+            bases[slot_j, 0], bases[slot_j, 1], esc_ring, esc_cur, layout,
         )
         assert int(esc_cur[1].item()) == 0, f"Unexpected overflow at step {step}"
     torch.cuda.synchronize()
@@ -307,10 +307,34 @@ def test_moe_hot_regression_bugs():
     # Regression 1b: Genuine overflow sets esc_cur[1] > 0 (hard error flag, never silent!)
     tiny_ring = torch.empty(16, dtype=torch.int32, device=dev)
     tiny_cur = torch.zeros(2, dtype=torch.int32, device=dev)
-    rt.pack_hot_slot_bf16_async(live_w13[0], live_w2[0], blob[0], bases[0, 0:1], bases[0, 1:2], tiny_ring, tiny_cur, layout)
+    rt.pack_hot_slot_bf16_async(live_w13[0], live_w2[0], blob[0], bases[0, 0], bases[0, 1], tiny_ring, tiny_cur, layout)
     torch.cuda.synchronize()
     assert int(tiny_cur[1].item()) > 0, "Bug 1b regression: overflow flag was not set!"
     print(f"[PASS] Regression 1b: genuine ring overflow sets hard flag ovf={int(tiny_cur[1].item())} (raises RuntimeError in kt_kv_hot_lend)")
+
+    # Regression A: compaction with held == -1 slots containing garbage/stale rowspan bytes!
+    blob_a = torch.empty((4, slot_stride), dtype=torch.uint8, device=dev)
+    # Fill slots 1 and 3 (inactive, held == -1) with 0xFF garbage (huge garbage rowspan.y!)
+    blob_a[1].fill_(0xFF)
+    blob_a[3].fill_(0xFF)
+    bases_a = torch.zeros((4, 2, 16), dtype=torch.uint8, device=dev)
+    ring_a = torch.empty(8192, dtype=torch.int32, device=dev)
+    tmp_a = torch.empty(8192, dtype=torch.int32, device=dev)
+    cur_a = torch.zeros(2, dtype=torch.int32, device=dev)
+    w13_0, w2_0 = make_heavy_esc_expert(200)
+    w13_2, w2_2 = make_heavy_esc_expert(202)
+    rt.pack_hot_slot_bf16_async(w13_0, w2_0, blob_a[0], bases_a[0, 0], bases_a[0, 1], ring_a, cur_a, layout)
+    rt.pack_hot_slot_bf16_async(w13_2, w2_2, blob_a[2], bases_a[2, 0], bases_a[2, 1], ring_a, cur_a, layout)
+    torch.cuda.synchronize()
+    before_cur = int(cur_a[0].item())
+    active_mask = torch.tensor([1, 0, 1, 0], dtype=torch.int32, device=dev)
+    rt.compact_esc_ring(blob_a, layout, 2 * I, H, 4, ring_a, tmp_a, cur_a, active_mask=active_mask)
+    torch.cuda.synchronize()
+    after_cur, after_ovf = int(cur_a[0].item()), int(cur_a[1].item())
+    assert after_ovf == 0, f"Regression A failed: inactive garbage slot triggered overflow ({after_ovf})"
+    assert after_cur == before_cur, f"Regression A failed: cursor grew {before_cur} -> {after_cur}"
+    assert int(blob_a[1, layout[4]:].sum().item()) == 0 and int(blob_a[3, layout[4]:].sum().item()) == 0
+    print(f"[PASS] Regression A: held=-1 garbage slots ignored & zeroed (cur {before_cur} -> {after_cur}, ovf=0)")
 
 if __name__ == "__main__":
     test_linear_bit_exact()

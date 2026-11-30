@@ -366,6 +366,30 @@ def _p12_clear_esc_from(L, k: int) -> None:
         L.p12_esc_cursor.zero_()
 
 
+def _p12_compact_one(L, k_active: int) -> None:
+    from yuzuri.tree.srt.layers.quantization import p12_runtime
+
+    cap = int(L.p12_esc_ring.numel())
+    dev = L.p12_esc_ring.device
+    k_act = max(0, min(int(k_active), L.x))
+    tmp_ring = DYN.get("p12_tmp_ring")
+    if tmp_ring is None or tmp_ring.numel() < cap or tmp_ring.device != dev:
+        tmp_ring = torch.empty(cap, dtype=torch.int32, device=dev)
+        DYN["p12_tmp_ring"] = tmp_ring
+    mask = torch.tensor([1 if L.held[j] >= 0 else 0 for j in range(k_act)], dtype=torch.int32, device=dev)
+    two_I, H, _ = L.p12_dims
+    p12_runtime.compact_esc_ring(
+        L.slots["p12_blob"], L.p12_layout, two_I, H, k_act,
+        L.p12_esc_ring, tmp_ring, L.p12_esc_cursor, active_mask=mask,
+    )
+    post = L.p12_esc_cursor.cpu().tolist()
+    if int(post[1]) > 0:
+        raise RuntimeError(
+            f"KT_KV_HOT_P12: live escapes exceed ring capacity after compaction on layer {L.idx} "
+            f"(cap={cap}). Increase KT_KV_HOT_P12_RING_CAP."
+        )
+
+
 def _p12_check_and_compact(L, k_active: int, compact: bool = True) -> None:
     """Verify zero escape-ring overflow (hard RuntimeError if overflowed) and compact ring when >= 70% full."""
     if not getattr(L, "p12_hot", False):
@@ -379,24 +403,24 @@ def _p12_check_and_compact(L, k_active: int, compact: bool = True) -> None:
             f"Increase KT_KV_HOT_P12_RING_CAP (current {cap})."
         )
     if compact and cur > (cap * 7) // 10:
-        from yuzuri.tree.srt.layers.quantization import p12_runtime
+        _p12_compact_one(L, k_active)
 
-        dev = L.p12_esc_ring.device
-        tmp_ring = DYN.get("p12_tmp_ring")
-        if tmp_ring is None or tmp_ring.numel() < cap or tmp_ring.device != dev:
-            tmp_ring = torch.empty(cap, dtype=torch.int32, device=dev)
-            DYN["p12_tmp_ring"] = tmp_ring
-        two_I, H, _ = L.p12_dims
-        p12_runtime.compact_esc_ring(
-            L.slots["p12_blob"], L.p12_layout, two_I, H, max(0, int(k_active)),
-            L.p12_esc_ring, tmp_ring, L.p12_esc_cursor,
-        )
-        post = L.p12_esc_cursor.cpu().tolist()
-        if int(post[1]) > 0:
+
+def _p12_check_all_layers(compact: bool = True) -> None:
+    """One batched D2H check across all p12_hot layers (eliminates per-swap host syncs)."""
+    p12_ls = [L for L in LAYERS if getattr(L, "p12_hot", False)]
+    if not p12_ls:
+        return
+    rows = torch.stack([L.p12_esc_cursor for L in p12_ls], dim=0).cpu().tolist()
+    for L, (cur, ovf) in zip(p12_ls, rows):
+        cap = int(L.p12_esc_ring.numel())
+        if int(ovf) > 0:
             raise RuntimeError(
-                f"KT_KV_HOT_P12: live escapes exceed ring capacity after compaction on layer {L.idx} "
-                f"(cap={cap}). Increase KT_KV_HOT_P12_RING_CAP."
+                f"KT_KV_HOT_P12: escape ring overflow on layer {L.idx} (cursor={cur}, cap={cap}, overflows={ovf}). "
+                f"Increase KT_KV_HOT_P12_RING_CAP (current {cap})."
             )
+        if compact and int(cur) > (cap * 7) // 10:
+            _p12_compact_one(L, L.k)
 
 
 def _p12_stage(L, dev):
@@ -406,7 +430,7 @@ def _p12_stage(L, dev):
         stage = (
             torch.empty((two_I, H), dtype=torch.bfloat16, device=dev),
             torch.empty((H, I), dtype=torch.bfloat16, device=dev),
-            torch.zeros(2, dtype=torch.int32, device=dev),
+            torch.zeros((2, 16), dtype=torch.uint8, device=dev),
         )
         DYN["p12_stage"] = stage
     return stage
@@ -422,7 +446,7 @@ def _p12_load_from_bank(L, j: int) -> None:
     w2_s.copy_(L.p12_bank_bf16[1][j], non_blocking=True)
     p12_runtime.pack_hot_slot_bf16_async(
         w13_s, w2_s, L.slots["p12_blob"][j],
-        L.p12_bases[j, 0:1], L.p12_bases[j, 1:2],
+        L.p12_luts[j, 0], L.p12_luts[j, 1],
         L.p12_esc_ring, L.p12_esc_cursor, L.p12_layout,
     )
 
@@ -451,14 +475,14 @@ def _arena_load_p12(st, L, e: int, dst_blob: torch.Tensor, order: int) -> None:
         j = delta // stride
         p12_runtime.pack_hot_slot_bf16_async(
             w13_s, w2_s, dst_blob,
-            L.p12_bases[j, 0:1], L.p12_bases[j, 1:2],
+            L.p12_luts[j, 0], L.p12_luts[j, 1],
             L.p12_esc_ring, L.p12_esc_cursor, L.p12_layout,
         )
     else:
         # Non-slot verification path: pass esc_ring=None so live L.p12_esc_ring is NEVER touched!
         p12_runtime.pack_hot_slot_bf16_async(
             w13_s, w2_s, dst_blob,
-            tmp_bases[0:1], tmp_bases[1:2],
+            tmp_bases[0], tmp_bases[1],
             None, None, L.p12_layout,
         )
 
@@ -550,7 +574,7 @@ def split(wrapper, layer) -> None:
                 slot_stride = layout[0]
                 ring_cap = int(os.environ.get("KT_KV_HOT_P12_RING_CAP", "524288") or 524288)
                 bank_blob = torch.empty((L.b, slot_stride), dtype=torch.uint8, pin_memory=True)
-                L.p12_bases = torch.zeros((L.x, 2), dtype=torch.int32, device=dev)
+                L.p12_luts = torch.zeros((L.x, 2, 16), dtype=torch.uint8, device=dev)
                 L.p12_esc_ring = torch.empty(ring_cap, dtype=torch.int32, device=dev)
                 L.p12_esc_cursor = torch.zeros(2, dtype=torch.int32, device=dev)
                 w13_bank = torch.empty(w13_t[:L.b].shape, dtype=torch.bfloat16, pin_memory=True)
@@ -559,14 +583,14 @@ def split(wrapper, layer) -> None:
                 w2_bank.copy_(w2_t[:L.b])
                 L.p12_bank_bf16 = (w13_bank, w2_bank)
                 tmp_row = torch.empty(slot_stride, dtype=torch.uint8, device=dev)
-                tmp_b = torch.zeros(2, dtype=torch.int32, device=dev)
+                tmp_l = torch.zeros((2, 16), dtype=torch.uint8, device=dev)
                 for j in range(L.b):
                     p12_runtime.pack_hot_slot_bf16_async(
                         w13_t[j].contiguous(), w2_t[j].contiguous(), tmp_row,
-                        tmp_b[0:1], tmp_b[1:2], None, None, layout,
+                        tmp_l[0], tmp_l[1], None, None, layout,
                     )
                     bank_blob[j].copy_(tmp_row)
-                del tmp_row, tmp_b
+                del tmp_row, tmp_l
                 slot_blob = kt_kv_vmm.shadow_tensor((L.x, slot_stride), torch.uint8, dev.index)
                 L.p12_hot = True
                 L.p12_layout = layout
@@ -882,7 +906,7 @@ def apply(wrapper, slots_dispatch) -> torch.Tensor:
         topk = slots_dispatch.topk_output
         _, H, I = L.p12_dims
         return p12_runtime.moe_hot_forward(
-            L.slots["p12_blob"], L.p12_bases, L.p12_esc_ring, L.p12_layout, H, I,
+            L.slots["p12_blob"], L.p12_luts, L.p12_esc_ring, L.p12_layout, H, I,
             x, topk.topk_ids, topk.topk_weights, act_type=L.p12_act,
         )
     return L.method.apply(L.shadow, slots_dispatch).hidden_states
@@ -2509,6 +2533,7 @@ def _ck(name: str) -> None:
 
 
 def _dyn_round_impl(dev) -> None:
+    _p12_check_all_layers(compact=True)
     """Every period of decode forwards, outside the graph: last round's copies enter
     the table, last round's counts become scores, and each layer swaps held experts
     for better-scored ones (out of the table now, copied in on the side stream)."""
@@ -2693,11 +2718,7 @@ def _dyn_round_impl(dev) -> None:
                 else:
                     dst = {key: t[i] for key, t in L.res_t.items()}
                     L.res_now[i] = e
-                if getattr(L, "p12_hot", False):
-                    _p12_check_and_compact(L, L.k, compact=True)
                 _arena_load(L, e, dst, DYN["order"])
-                if getattr(L, "p12_hot", False):
-                    _p12_check_and_compact(L, L.k, compact=False)
             DYN["ev_copy"].record(side)
         DYN["pending"] = _pending(swaps, dev)
         DYN["swaps"] += len(swaps)
@@ -2841,11 +2862,7 @@ def _spread_step(dev) -> None:
         by.setdefault(li, (LAYERS[li], []))[1].append((j, e))
     for L, loads in _cutile_fill_many(list(by.values()), DYN["order"]):
         for j, e in loads:
-            if getattr(L, "p12_hot", False):
-                _p12_check_and_compact(L, L.k, compact=True)
             _arena_load(L, e, {key: L.slots[nm][j] for key, nm in DYN["roles"][L.idx].items()}, DYN["order"])
-            if getattr(L, "p12_hot", False):
-                _p12_check_and_compact(L, L.k, compact=False)
     if rows:
         t = torch.tensor(rows, dtype=torch.int64).to(dev)
         STATE["tbl"][t[:, 0], t[:, 1]] = t[:, 2]

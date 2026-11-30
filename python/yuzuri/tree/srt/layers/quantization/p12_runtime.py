@@ -102,7 +102,7 @@ def _lib():
     if hasattr(lib, "p12_compact_esc_ring_bf16"):
         lib.p12_compact_esc_ring_bf16.restype = None
         lib.p12_compact_esc_ring_bf16.argtypes = [
-            ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_void_p,
             ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
             ctypes.c_int, ctypes.c_int, ctypes.c_int,
             ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32,
@@ -297,19 +297,38 @@ def linear_forward(
             out = F.linear(x2, w, bias)
             del w
     else:
-        w = torch.empty((rows, cols), dtype=x2.dtype, device=dev)
-        if is_bf16:
-            lib.unpack_bf16_u16(
-                _ptr(sm), _ptr(ex), _ptr(rowptr), _ptr(ecol), _ptr(ev),
-                _ptr(w), rows, cols, int(base), st,
-            )
+        if rows > 32768:
+            # Chunk huge projections (e.g. lm_head) so peak temp VRAM stays <= ~80 MiB
+            out = torch.empty((m, rows), dtype=x2.dtype, device=dev)
+            chunk_r = 16384
+            w_buf = torch.empty((chunk_r, cols), dtype=x2.dtype, device=dev)
+            unpack_fn = lib.unpack_bf16_u16 if is_bf16 else lib.unpack_h16
+            for r0 in range(0, rows, chunk_r):
+                r1 = min(rows, r0 + chunk_r)
+                nr = r1 - r0
+                w_slice = w_buf[:nr]
+                rp_slice = rowptr[r0 : r1 + 1]
+                unpack_fn(
+                    _ptr(sm[r0:r1]), _ptr(ex[r0:r1]), _ptr(rp_slice), _ptr(ecol), _ptr(ev),
+                    _ptr(w_slice), nr, cols, int(base), st,
+                )
+                b_slice = bias[r0:r1] if bias is not None else None
+                out[:, r0:r1].copy_(F.linear(x2, w_slice, b_slice))
+            del w_buf
         else:
-            lib.unpack_h16(
-                _ptr(sm), _ptr(ex), _ptr(rowptr), _ptr(ecol), _ptr(ev),
-                _ptr(w), rows, cols, int(base), st,
-            )
-        out = F.linear(x2, w, bias)
-        del w
+            w = torch.empty((rows, cols), dtype=x2.dtype, device=dev)
+            if is_bf16:
+                lib.unpack_bf16_u16(
+                    _ptr(sm), _ptr(ex), _ptr(rowptr), _ptr(ecol), _ptr(ev),
+                    _ptr(w), rows, cols, int(base), st,
+                )
+            else:
+                lib.unpack_h16(
+                    _ptr(sm), _ptr(ex), _ptr(rowptr), _ptr(ecol), _ptr(ev),
+                    _ptr(w), rows, cols, int(base), st,
+                )
+            out = F.linear(x2, w, bias)
+            del w
     return out.reshape(*orig_shape[:-1], rows)
 
 
@@ -546,11 +565,13 @@ def compact_esc_ring(
     esc_ring: torch.Tensor,
     tmp_ring: torch.Tensor,
     esc_cursor: torch.Tensor,
+    active_mask: Optional[torch.Tensor] = None,
 ) -> None:
-    """Compact esc_ring in-place via tmp_ring to retain only live escapes of slots 0..k_active-1."""
+    """Compact esc_ring atomically via tmp_ring to retain only live escapes of active slots (held >= 0)."""
     slot_stride, _, _, _, off_w13_rs, off_w2_rs = layout
+    mask_ptr = _ptr(active_mask) if active_mask is not None else ctypes.c_void_p(0)
     _lib().p12_compact_esc_ring_bf16(
-        _ptr(blob), int(slot_stride), int(off_w13_rs), int(off_w2_rs),
+        _ptr(blob), mask_ptr, int(slot_stride), int(off_w13_rs), int(off_w2_rs),
         int(two_I), int(H), int(k_active),
         _ptr(esc_ring), _ptr(tmp_ring), _ptr(esc_cursor), int(esc_ring.numel()),
         _stream(blob.device),
