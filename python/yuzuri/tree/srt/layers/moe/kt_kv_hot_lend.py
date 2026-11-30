@@ -337,6 +337,82 @@ class _Layer:
         self.layer = None
 
 
+
+def _p12_hot_on() -> bool:
+    v = os.environ.get("KT_KV_HOT_P12")
+    if v is not None:
+        return v == "1"
+    return os.environ.get("YUZURI_P12", "0") == "1"
+
+
+def _p12_act_type(L) -> int:
+    cfg = getattr(L.shadow, "moe_runner_config", None) or getattr(L.layer, "moe_runner_config", None)
+    if cfg is None:
+        return 1
+    if not getattr(cfg, "is_gated", True) or getattr(cfg, "apply_router_weight_on_input", False):
+        return -1
+    if getattr(cfg, "swiglu_limit", None) is not None:
+        return -1
+    act = str(getattr(cfg, "activation", "silu")).lower()
+    if act == "silu":
+        return 1
+    if act in ("gelu_pytorch_tanh", "gelu"):
+        return 0
+    return -1
+
+
+def _p12_clear_esc_from(L, k: int) -> None:
+    if getattr(L, "p12_hot", False) and k == 0:
+        L.p12_esc_cursor.zero_()
+
+
+def _arena_load_p12(st, L, e: int, dst_blob: torch.Tensor, order: int) -> None:
+    """Zero-host-sync BF16 arena -> GPU stage -> CUDA p12 pack into dst_blob + L.p12_esc_ring."""
+    from yuzuri.tree.srt.layers.quantization import p12_runtime
+
+    st._register_arenas(L.layer_idx)
+    ar = st._arenas[L.layer_idx]
+    two_I, H, I = L.p12_dims
+    dev = dst_blob.device
+    stage = DYN.get("p12_stage")
+    if stage is None or stage[0].shape != (two_I, H) or stage[1].shape != (H, I) or stage[0].device != dev:
+        stage = (
+            torch.empty((two_I, H), dtype=torch.bfloat16, device=dev),
+            torch.empty((H, I), dtype=torch.bfloat16, device=dev),
+            torch.zeros(2, dtype=torch.int32, device=dev),
+            torch.zeros(1, dtype=torch.int32, device=dev),
+        )
+        DYN["p12_stage"] = stage
+    w13_s, w2_s, tmp_bases, tmp_cur = stage
+    w13_u8, w2_u8 = w13_s.view(torch.uint8), w2_s.view(torch.uint8)
+    n, ws = I, ar[0][1]
+    a, b = (0, 1) if order == 0 else (1, 0)
+    nb = w13_u8[:n].numel()
+    w13_u8[:n].view(-1).copy_(ar[a][0][e * ws : e * ws + nb], non_blocking=True)
+    w13_u8[n:].view(-1).copy_(ar[b][0][e * ws : e * ws + nb], non_blocking=True)
+    w2_u8.view(-1).copy_(ar[2][0][e * ws : e * ws + w2_u8.numel()], non_blocking=True)
+
+    base_ptr = L.slots["p12_blob"].data_ptr()
+    stride = L.sz["p12_blob"]
+    delta = dst_blob.data_ptr() - base_ptr
+    if 0 <= delta < L.x * stride and (delta % stride) == 0:
+        j = delta // stride
+        p12_runtime.pack_hot_slot_bf16_async(
+            w13_s, w2_s, dst_blob,
+            L.p12_bases[j, 0:1], L.p12_bases[j, 1:2],
+            L.p12_esc_ring, L.p12_esc_cursor, L.p12_layout,
+        )
+    else:
+        # Verification path (_dyn_init): zero out rowspan bytes after packing so byte compare checks sm/ex deterministically
+        tmp_cur.zero_()
+        p12_runtime.pack_hot_slot_bf16_async(
+            w13_s, w2_s, dst_blob,
+            tmp_bases[0:1], tmp_bases[1:2],
+            L.p12_esc_ring, tmp_cur, L.p12_layout,
+        )
+        dst_blob[L.p12_layout[4]:].zero_()
+
+
 def split(wrapper, layer) -> None:
     """The wrapper's process_weights_after_loading, after the layer's own: the
     shadow's X experts are processed on the GPU by its copy of the method, moved
@@ -405,26 +481,75 @@ def split(wrapper, layer) -> None:
         # ModelOpt NVFP4 under CUTLASS: the method's alphas take the input scales' max
         L.nv_isc = (shadow.w13_input_scale.max().float().reshape(1).clone(),
                     shadow.w2_input_scale.max().float().reshape(1).clone())
-    for kind, name, t in found:
-        bank = torch.empty(t.shape, dtype=t.dtype, pin_memory=True)
-        bank.copy_(t)
-        if t[0].nbytes < _FIXED_BYTES:
-            # a few bytes an expert (NVFP4's scale_2 and alphas): every slot on plain device
-            # memory, not a 2 MiB chunk of its own under each lend
-            slot = torch.zeros((L.x,) + tuple(t.shape[1:]), dtype=t.dtype, device=dev)
-            L.fixed.add(name)
-        else:
-            slot = kt_kv_vmm.shadow_tensor((L.x,) + tuple(t.shape[1:]), t.dtype, dev.index)
-        new = torch.nn.Parameter(slot, requires_grad=False) if kind == "param" else slot
-        # every name the tensor goes by: a method may register its processed form
-        # under a second name as an alias of the same Parameter (ModelOpt NVFP4's
-        # w13_blockscale_swizzled is w13_weight_scale), and the kernel reads that one
-        for store in (shadow._parameters, shadow._buffers, shadow.__dict__):
-            for k in [k for k, v in store.items() if v is t]:
-                store[k] = new
-        L.names.append((kind, name))
-        L.slots[name], L.banks[name] = slot, bank
-        L.sz[name] = t[0].nbytes
+    p12_bf16 = False
+    if _p12_hot_on() and len(found) == 2 and all(t.dtype == torch.bfloat16 and t.dim() == 3 for _, _, t in found):
+        by_nm = {nm: (kind, t) for kind, nm, t in found}
+        w13_pair = next(((k, v) for k, v in by_nm.items() if k.startswith("w13")), None)
+        w2_pair = next(((k, v) for k, v in by_nm.items() if k.startswith("w2")), None)
+        if w13_pair is not None and w2_pair is not None:
+            w13_t, w2_t = w13_pair[1][1], w2_pair[1][1]
+            _, two_I, H = w13_t.shape
+            _, H2, I = w2_t.shape
+            L.shadow = shadow
+            act_t = _p12_act_type(L)
+            if H == H2 and two_I == 2 * I and H % 16 == 0 and I % 16 == 0 and act_t >= 0:
+                from yuzuri.tree.srt.layers.quantization import p12_runtime
+
+                p12_bf16 = True
+                layout = p12_runtime.hot_slot_layout(two_I, H, I)
+                slot_stride = layout[0]
+                ring_cap = int(os.environ.get("KT_KV_HOT_P12_RING_CAP", "524288") or 524288)
+                bank_blob = torch.empty((L.b, slot_stride), dtype=torch.uint8, pin_memory=True)
+                L.p12_bases = torch.zeros((L.x, 2), dtype=torch.int32, device=dev)
+                L.p12_esc_ring = torch.empty(ring_cap, dtype=torch.int32, device=dev)
+                L.p12_esc_cursor = torch.zeros(1, dtype=torch.int32, device=dev)
+                tmp_row = torch.empty(slot_stride, dtype=torch.uint8, device=dev)
+                tmp_b = torch.zeros(2, dtype=torch.int32, device=dev)
+                tmp_c = torch.zeros(1, dtype=torch.int32, device=dev)
+                for j in range(L.b):
+                    tmp_c.zero_()
+                    p12_runtime.pack_hot_slot_bf16_async(
+                        w13_t[j].contiguous(), w2_t[j].contiguous(), tmp_row,
+                        tmp_b[0:1], tmp_b[1:2], L.p12_esc_ring, tmp_c, layout,
+                    )
+                    tmp_row[layout[4]:].zero_()
+                    bank_blob[j].copy_(tmp_row)
+                del tmp_row, tmp_b, tmp_c
+                slot_blob = kt_kv_vmm.shadow_tensor((L.x, slot_stride), torch.uint8, dev.index)
+                L.p12_hot = True
+                L.p12_layout = layout
+                L.p12_dims = (int(two_I), int(H), int(I))
+                L.p12_act = act_t
+                for _, _, t in found:
+                    empty = torch.empty((0,), dtype=t.dtype, device=dev)
+                    for store in (shadow._parameters, shadow._buffers, shadow.__dict__):
+                        for k in [k for k, v in store.items() if v is t]:
+                            store[k] = torch.nn.Parameter(empty, requires_grad=False) if store is shadow._parameters else empty
+                L.names.append(("buffer", "p12_blob"))
+                L.slots["p12_blob"], L.banks["p12_blob"] = slot_blob, bank_blob
+                L.sz["p12_blob"] = slot_stride
+                t = slot_blob
+    if not p12_bf16:
+        for kind, name, t in found:
+            bank = torch.empty(t.shape, dtype=t.dtype, pin_memory=True)
+            bank.copy_(t)
+            if t[0].nbytes < _FIXED_BYTES:
+                # a few bytes an expert (NVFP4's scale_2 and alphas): every slot on plain device
+                # memory, not a 2 MiB chunk of its own under each lend
+                slot = torch.zeros((L.x,) + tuple(t.shape[1:]), dtype=t.dtype, device=dev)
+                L.fixed.add(name)
+            else:
+                slot = kt_kv_vmm.shadow_tensor((L.x,) + tuple(t.shape[1:]), t.dtype, dev.index)
+            new = torch.nn.Parameter(slot, requires_grad=False) if kind == "param" else slot
+            # every name the tensor goes by: a method may register its processed form
+            # under a second name as an alias of the same Parameter (ModelOpt NVFP4's
+            # w13_blockscale_swizzled is w13_weight_scale), and the kernel reads that one
+            for store in (shadow._parameters, shadow._buffers, shadow.__dict__):
+                for k in [k for k, v in store.items() if v is t]:
+                    store[k] = new
+            L.names.append((kind, name))
+            L.slots[name], L.banks[name] = slot, bank
+            L.sz[name] = t[0].nbytes
     del found, t
     torch.cuda.synchronize(dev)
     torch.cuda.empty_cache()
@@ -698,6 +823,16 @@ def check(wrapper, layer, dispatch_output, hot, output) -> None:
 def apply(wrapper, slots_dispatch) -> torch.Tensor:
     """The slots' share of the layer's output (zero where nothing is lent)."""
     L = wrapper.__dict__["_kt_kv_hot"]
+    if getattr(L, "p12_hot", False):
+        from yuzuri.tree.srt.layers.quantization import p12_runtime
+
+        x = slots_dispatch.hidden_states
+        topk = slots_dispatch.topk_output
+        _, H, I = L.p12_dims
+        return p12_runtime.moe_hot_forward(
+            L.slots["p12_blob"], L.p12_bases, L.p12_esc_ring, L.p12_layout, H, I,
+            x, topk.topk_ids, topk.topk_weights, act_type=L.p12_act,
+        )
     return L.method.apply(L.shadow, slots_dispatch).hidden_states
 
 
@@ -847,6 +982,8 @@ def _roles(L: _Layer):
     bf16 weights (the BF16 method: no scales), or ModelOpt NVFP4's tensors
     (_roles_nvfp4), else None. GGUF slots: the two weight tensors alone."""
     names = [nm for _, nm in L.names]
+    if getattr(L, "p12_hot", False) and "p12_blob" in names:
+        return {("p12", False): "p12_blob"}
     if "kt_cutile_w13_alpha" in names:
         return _roles_cutile(names)
     if "g1_alphas" in names:
@@ -1555,6 +1692,8 @@ def _arena_load(L: _Layer, e: int, dst, order: int) -> None:
     from sglang.srt.layers.moe import kt_stream_prefill
 
     st = kt_stream_prefill._instance
+    if ("p12", False) in dst:
+        return _arena_load_p12(st, L, e, dst[("p12", False)], order)
     if ("nv", "kt_cutile_w13_alpha") in dst:
         st._register_arenas(L.layer_idx)
         return _arena_load_cutile(st, L, e, dst, order)
@@ -2048,13 +2187,18 @@ def _dyn_fill(L: _Layer, k: int, lo=None) -> None:
             L.held[j] = -1
         elif L.held[j] >= 0:
             seen.add(L.held[j])
+    if getattr(L, "p12_hot", False) and lo == 0:
+        L.p12_esc_cursor.zero_()
     loads = []  # (slot, expert) from the arenas
     for j in range(lo, k):
         e = L.held[j]
         if (e == L.n + j or not DYN["on"]) and j < L.b:
             L.held[j] = L.n + j
-            for _, nm in L.names:
-                L.slots[nm][j].copy_(L.banks[nm][j], non_blocking=True)
+            if getattr(L, "p12_hot", False) and DYN["on"]:
+                loads.append((j, L.n + j))
+            else:
+                for _, nm in L.names:
+                    L.slots[nm][j].copy_(L.banks[nm][j], non_blocking=True)
         elif not DYN["on"]:
             L.held[j] = -1
         elif e >= 0:
@@ -2073,6 +2217,7 @@ def _dyn_fill(L: _Layer, k: int, lo=None) -> None:
             _arena_load(L, e, {key: L.slots[nm][j] for key, nm in DYN["roles"][L.idx].items()}, DYN["order"])
     for j in range(k, L.x):
         L.held[j] = -1  # unmapped: what it held is gone
+    _p12_clear_esc_from(L, k)
     if DYN.get("res") and L.res_t is not None:
         # the resident rows back to what they held before the window (res_guard put
         # 0..N-1 in them for the streamer)

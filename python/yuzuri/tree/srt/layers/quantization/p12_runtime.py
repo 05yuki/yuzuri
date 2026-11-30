@@ -90,6 +90,25 @@ def _lib():
             ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
         ]
 
+    if hasattr(lib, "p12_pack_hot_slot_bf16_async"):
+        lib.p12_pack_hot_slot_bf16_async.restype = None
+        lib.p12_pack_hot_slot_bf16_async.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32,
+            ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
+        ]
+    if hasattr(lib, "p12_moe_hot_fwd_bf16"):
+        lib.p12_moe_hot_fwd_bf16.restype = None
+        lib.p12_moe_hot_fwd_bf16.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
+        ]
     _LIB = lib
     return _LIB
 
@@ -120,7 +139,9 @@ def pack_linear_bf16_gpu(
     dev = w_2d.device
     u = w_2d.contiguous().view(torch.int16).to(torch.int32) & 0xFFFF
     exp = (u >> 7) & 0xFF
-    h = torch.bincount(exp.reshape(-1), minlength=256).double()
+    nz_mask = (u != 0) & (u != 0x8000)
+    exp_nz = exp[nz_mask]
+    h = torch.bincount(exp_nz, minlength=256).double() if exp_nz.numel() > 0 else torch.zeros(256, dtype=torch.float64, device=dev)
     cs = torch.cat([torch.zeros(1, dtype=torch.float64, device=dev), h.cumsum(0)])
     base = int((cs[15:] - cs[:-15]).argmax().item())
 
@@ -282,7 +303,9 @@ def pack_moe_bf16_gpu(w_3d: torch.Tensor, chunk_experts: int = 32) -> Dict[str, 
             w = wc[ei]
             u = w.contiguous().view(torch.int16).to(torch.int32) & 0xFFFF
             exp = (u >> 7) & 0xFF
-            h = torch.bincount(exp.reshape(-1), minlength=256).double()
+            nz_mask = (u != 0) & (u != 0x8000)
+            exp_nz = exp[nz_mask]
+            h = torch.bincount(exp_nz, minlength=256).double() if exp_nz.numel() > 0 else torch.zeros(256, dtype=torch.float64, device=dev)
             cs = torch.cat([torch.zeros(1, dtype=torch.float64, device=dev), h.cumsum(0)])
             base = int((cs[15:] - cs[:-15]).argmax().item())
             bases[e_idx] = base
@@ -433,3 +456,81 @@ def moe_forward(
         _run_chunks()
 
     return out.to(x.dtype)
+
+
+
+def hot_slot_layout(two_I: int, H: int, I: int) -> Tuple[int, int, int, int, int, int]:
+    """Return (slot_stride, off_w13_ex, off_w2_sm, off_w2_ex, off_w13_rowspan, off_w2_rowspan)."""
+    def _a16(n: int) -> int:
+        return (n + 15) & ~15
+    w13_sm_b = _a16(two_I * H)
+    w13_ex_b = _a16(two_I * (H // 2))
+    w2_sm_b = _a16(H * I)
+    w2_ex_b = _a16(H * (I // 2))
+    w13_rs_b = _a16(two_I * 8)
+    w2_rs_b = _a16(H * 8)
+    off_w13_ex = w13_sm_b
+    off_w2_sm = off_w13_ex + w13_ex_b
+    off_w2_ex = off_w2_sm + w2_sm_b
+    off_w13_rowspan = off_w2_ex + w2_ex_b
+    off_w2_rowspan = off_w13_rowspan + w13_rs_b
+    slot_stride = off_w2_rowspan + w2_rs_b
+    return slot_stride, off_w13_ex, off_w2_sm, off_w2_ex, off_w13_rowspan, off_w2_rowspan
+
+
+def pack_hot_slot_bf16_async(
+    w13: torch.Tensor,
+    w2: torch.Tensor,
+    dst_blob: torch.Tensor,
+    out_base_w13: torch.Tensor,
+    out_base_w2: torch.Tensor,
+    esc_ring: torch.Tensor,
+    esc_cursor: torch.Tensor,
+    layout: Tuple[int, int, int, int, int, int],
+) -> None:
+    """Zero-host-sync GPU p12 packer for one BF16 expert into dst_blob + esc_ring."""
+    two_I, H = w13.shape
+    I = w2.shape[1]
+    _, off_w13_ex, off_w2_sm, off_w2_ex, off_w13_rs, off_w2_rs = layout
+    _lib().p12_pack_hot_slot_bf16_async(
+        _ptr(w13), _ptr(w2), _ptr(dst_blob),
+        _ptr(out_base_w13), _ptr(out_base_w2),
+        _ptr(esc_ring), _ptr(esc_cursor), int(esc_ring.numel()),
+        int(off_w13_ex), int(off_w2_sm), int(off_w2_ex), int(off_w13_rs), int(off_w2_rs),
+        two_I, H, I, _stream(dst_blob.device),
+    )
+
+
+def moe_hot_forward(
+    blob: torch.Tensor,
+    bases: torch.Tensor,
+    esc_ring: torch.Tensor,
+    layout: Tuple[int, int, int, int, int, int],
+    H: int,
+    I: int,
+    x: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    act_type: int = 1,
+) -> torch.Tensor:
+    """CUDA-graph-safe forward pass for p12 hot-lend BF16 MoE slots."""
+    M = x.shape[0]
+    E = blob.shape[0]
+    K = topk_ids.shape[1]
+    dev = x.device
+    slot_stride, off_w13_ex, off_w2_sm, off_w2_ex, off_w13_rs, off_w2_rs = layout
+
+    x_c = x.contiguous()
+    ids_i32 = topk_ids.to(torch.int32).contiguous()
+    w_f32 = topk_weights.to(torch.float32).contiguous()
+    mid = torch.empty((M * K, I), dtype=torch.bfloat16, device=dev)
+    out = torch.empty((M, H), dtype=torch.bfloat16, device=dev)
+
+    _lib().p12_moe_hot_fwd_bf16(
+        _ptr(blob), _ptr(bases), _ptr(esc_ring),
+        int(slot_stride), int(off_w13_ex), int(off_w2_sm), int(off_w2_ex), int(off_w13_rs), int(off_w2_rs),
+        _ptr(x_c), _ptr(ids_i32), _ptr(w_f32),
+        _ptr(mid), _ptr(out),
+        M, E, H, I, K, act_type, _stream(dev),
+    )
+    return out

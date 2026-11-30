@@ -138,9 +138,95 @@ def bench_sm120_gemv():
         )
 
 
+
+
+def test_moe_hot_slots():
+    dev = torch.device("cuda:0")
+    torch.manual_seed(99)
+    E, H, I, K = 8, 2048, 256, 8
+    w13 = torch.randn((E, 2 * I, H), device=dev, dtype=torch.bfloat16) * 0.02
+    w2 = torch.randn((E, H, I), device=dev, dtype=torch.bfloat16) * 0.02
+    w13[0, 0, 0] = torch.tensor(1e+8, dtype=torch.bfloat16, device=dev)
+    w13[0, 1, 5] = torch.tensor(1e-20, dtype=torch.bfloat16, device=dev)
+    w13[1].mul_(torch.rand_like(w13[1].float()) > 0.9)
+    w2[1].mul_(torch.rand_like(w2[1].float()) > 0.9)
+
+    layout = rt.hot_slot_layout(2 * I, H, I)
+    slot_stride = layout[0]
+    blob = torch.empty((E, slot_stride), dtype=torch.uint8, device=dev)
+    bases = torch.zeros((E, 2), dtype=torch.int32, device=dev)
+    esc_ring = torch.empty(524288, dtype=torch.int32, device=dev)
+    esc_cur = torch.zeros(1, dtype=torch.int32, device=dev)
+    # Warmup once
+    rt.pack_hot_slot_bf16_async(w13[0], w2[0], blob[0], bases[0, 0:1], bases[0, 1:2], esc_ring, esc_cur, layout)
+    torch.cuda.synchronize()
+    esc_cur.zero_()
+    t0 = time.perf_counter()
+    for j in range(E):
+        rt.pack_hot_slot_bf16_async(w13[j], w2[j], blob[j], bases[j, 0:1], bases[j, 1:2], esc_ring, esc_cur, layout)
+    torch.cuda.synchronize()
+    pack_ms = (time.perf_counter() - t0) * 1e3 / E
+    print(f"[INFO] pack_hot_slot_bf16_async (2048x256 TP2): {pack_ms:.3f} ms/expert, slot={slot_stride/(1<<20):.2f} MiB (vs 3.00 MiB bf16), esc_used={int(esc_cur.item())}")
+
+    for m in (1, 4):
+        x = torch.randn((m, H), device=dev, dtype=torch.bfloat16)
+        topk_ids = torch.randint(0, E, (m, K), device=dev, dtype=torch.int32)
+        topk_ids[0, 0] = -1
+        topk_ids[0, 3] = -1
+        topk_w = torch.softmax(torch.randn((m, K), device=dev, dtype=torch.float32), dim=-1)
+
+        y_ref = torch.zeros((m, H), device=dev, dtype=torch.float32)
+        for ti in range(m):
+            for ki in range(K):
+                eid = int(topk_ids[ti, ki].item())
+                if eid < 0 or eid >= E:
+                    continue
+                gu = F.linear(x[ti].float(), w13[eid].float())
+                h = F.silu(gu[:I]) * gu[I:]
+                y_ref[ti] += topk_w[ti, ki] * F.linear(h, w2[eid].float())
+
+        y_hot = rt.moe_hot_forward(blob, bases, esc_ring, layout, H, I, x, topk_ids, topk_w, act_type=1)
+        rel = (y_hot.float() - y_ref).norm().item() / y_ref.norm().clamp(min=1e-6).item()
+        assert rel < 1.5e-2, f"hot M={m}: rel={rel:.4e}"
+        print(f"[PASS] moe_hot_forward M={m}: rel_err={rel:.4e}")
+
+    x_g = torch.randn((1, H), device=dev, dtype=torch.bfloat16)
+    ids_g = torch.tensor([[0, 1, 2, -1, 3, -1, 4, 5]], device=dev, dtype=torch.int32)
+    w_g = torch.full((1, K), 1.0 / K, device=dev, dtype=torch.float32)
+    _ = rt.moe_hot_forward(blob, bases, esc_ring, layout, H, I, x_g, ids_g, w_g, act_type=1)
+    torch.cuda.synchronize()
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        y_g = rt.moe_hot_forward(blob, bases, esc_ring, layout, H, I, x_g, ids_g, w_g, act_type=1)
+    g.replay()
+    torch.cuda.synchronize()
+    y_before = y_g.clone()
+
+    w13_new = torch.randn((2 * I, H), device=dev, dtype=torch.bfloat16) * 0.03
+    w2_new = torch.randn((H, I), device=dev, dtype=torch.bfloat16) * 0.03
+    rt.pack_hot_slot_bf16_async(w13_new, w2_new, blob[0], bases[0, 0:1], bases[0, 1:2], esc_ring, esc_cur, layout)
+    g.replay()
+    torch.cuda.synchronize()
+
+    w13[0].copy_(w13_new)
+    w2[0].copy_(w2_new)
+    y_ref_after = torch.zeros((1, H), device=dev, dtype=torch.float32)
+    for ki in range(K):
+        eid = int(ids_g[0, ki].item())
+        if eid < 0 or eid >= E:
+            continue
+        gu = F.linear(x_g[0].float(), w13[eid].float())
+        h = F.silu(gu[:I]) * gu[I:]
+        y_ref_after[0] += w_g[0, ki] * F.linear(h, w2[eid].float())
+    rel_g = (y_g.float() - y_ref_after).norm().item() / y_ref_after.norm().clamp(min=1e-6).item()
+    assert rel_g < 1.5e-2, f"CUDA graph post-swap rel={rel_g:.4e}"
+    assert not torch.equal(y_before, y_g), "output did not change after slot swap!"
+    print(f"[PASS] moe_hot_forward CUDA graph + live slot swap: rel_err={rel_g:.4e}")
+
 if __name__ == "__main__":
     test_linear_bit_exact()
     test_linear_forward()
     test_moe_forward()
+    test_moe_hot_slots()
     bench_sm120_gemv()
     print("\nALL SM120 P12 TESTS PASSED!")
