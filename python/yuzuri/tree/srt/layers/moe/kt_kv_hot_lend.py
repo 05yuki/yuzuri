@@ -348,15 +348,15 @@ def _p12_hot_on() -> bool:
 def _p12_act_type(L) -> int:
     cfg = getattr(L.shadow, "moe_runner_config", None) or getattr(L.layer, "moe_runner_config", None)
     if cfg is None:
-        return 1
+        return -1
     if not getattr(cfg, "is_gated", True) or getattr(cfg, "apply_router_weight_on_input", False):
         return -1
     if getattr(cfg, "swiglu_limit", None) is not None:
         return -1
-    act = str(getattr(cfg, "activation", "silu")).lower()
+    act = str(getattr(cfg, "activation", "")).lower()
     if act == "silu":
         return 1
-    if act in ("gelu_pytorch_tanh", "gelu"):
+    if act == "gelu_pytorch_tanh":
         return 0
     return -1
 
@@ -366,24 +366,76 @@ def _p12_clear_esc_from(L, k: int) -> None:
         L.p12_esc_cursor.zero_()
 
 
-def _arena_load_p12(st, L, e: int, dst_blob: torch.Tensor, order: int) -> None:
-    """Zero-host-sync BF16 arena -> GPU stage -> CUDA p12 pack into dst_blob + L.p12_esc_ring."""
-    from yuzuri.tree.srt.layers.quantization import p12_runtime
+def _p12_check_and_compact(L, k_active: int, compact: bool = True) -> None:
+    """Verify zero escape-ring overflow (hard RuntimeError if overflowed) and compact ring when >= 70% full."""
+    if not getattr(L, "p12_hot", False):
+        return
+    cur_cpu = L.p12_esc_cursor.cpu().tolist()
+    cur, ovf = int(cur_cpu[0]), int(cur_cpu[1])
+    cap = int(L.p12_esc_ring.numel())
+    if ovf > 0:
+        raise RuntimeError(
+            f"KT_KV_HOT_P12: escape ring overflow on layer {L.idx} (cursor={cur}, cap={cap}, overflows={ovf}). "
+            f"Increase KT_KV_HOT_P12_RING_CAP (current {cap})."
+        )
+    if compact and cur > (cap * 7) // 10:
+        from yuzuri.tree.srt.layers.quantization import p12_runtime
 
-    st._register_arenas(L.layer_idx)
-    ar = st._arenas[L.layer_idx]
+        dev = L.p12_esc_ring.device
+        tmp_ring = DYN.get("p12_tmp_ring")
+        if tmp_ring is None or tmp_ring.numel() < cap or tmp_ring.device != dev:
+            tmp_ring = torch.empty(cap, dtype=torch.int32, device=dev)
+            DYN["p12_tmp_ring"] = tmp_ring
+        two_I, H, _ = L.p12_dims
+        p12_runtime.compact_esc_ring(
+            L.slots["p12_blob"], L.p12_layout, two_I, H, max(0, int(k_active)),
+            L.p12_esc_ring, tmp_ring, L.p12_esc_cursor,
+        )
+        post = L.p12_esc_cursor.cpu().tolist()
+        if int(post[1]) > 0:
+            raise RuntimeError(
+                f"KT_KV_HOT_P12: live escapes exceed ring capacity after compaction on layer {L.idx} "
+                f"(cap={cap}). Increase KT_KV_HOT_P12_RING_CAP."
+            )
+
+
+def _p12_stage(L, dev):
     two_I, H, I = L.p12_dims
-    dev = dst_blob.device
     stage = DYN.get("p12_stage")
     if stage is None or stage[0].shape != (two_I, H) or stage[1].shape != (H, I) or stage[0].device != dev:
         stage = (
             torch.empty((two_I, H), dtype=torch.bfloat16, device=dev),
             torch.empty((H, I), dtype=torch.bfloat16, device=dev),
             torch.zeros(2, dtype=torch.int32, device=dev),
-            torch.zeros(1, dtype=torch.int32, device=dev),
         )
         DYN["p12_stage"] = stage
-    w13_s, w2_s, tmp_bases, tmp_cur = stage
+    return stage
+
+
+def _p12_load_from_bank(L, j: int) -> None:
+    """Pack bank expert j from pinned BF16 CPU copy into slot j, populating p12_bases, rowspan, and esc_ring."""
+    from yuzuri.tree.srt.layers.quantization import p12_runtime
+
+    dev = L.slots["p12_blob"].device
+    w13_s, w2_s, _ = _p12_stage(L, dev)
+    w13_s.copy_(L.p12_bank_bf16[0][j], non_blocking=True)
+    w2_s.copy_(L.p12_bank_bf16[1][j], non_blocking=True)
+    p12_runtime.pack_hot_slot_bf16_async(
+        w13_s, w2_s, L.slots["p12_blob"][j],
+        L.p12_bases[j, 0:1], L.p12_bases[j, 1:2],
+        L.p12_esc_ring, L.p12_esc_cursor, L.p12_layout,
+    )
+
+
+def _arena_load_p12(st, L, e: int, dst_blob: torch.Tensor, order: int) -> None:
+    """Zero-host-sync BF16 arena -> GPU stage -> CUDA p12 pack into dst_blob + L.p12_esc_ring."""
+    from yuzuri.tree.srt.layers.quantization import p12_runtime
+
+    st._register_arenas(L.layer_idx)
+    ar = st._arenas[L.layer_idx]
+    _, _, I = L.p12_dims
+    dev = dst_blob.device
+    w13_s, w2_s, tmp_bases = _p12_stage(L, dev)
     w13_u8, w2_u8 = w13_s.view(torch.uint8), w2_s.view(torch.uint8)
     n, ws = I, ar[0][1]
     a, b = (0, 1) if order == 0 else (1, 0)
@@ -403,14 +455,12 @@ def _arena_load_p12(st, L, e: int, dst_blob: torch.Tensor, order: int) -> None:
             L.p12_esc_ring, L.p12_esc_cursor, L.p12_layout,
         )
     else:
-        # Verification path (_dyn_init): zero out rowspan bytes after packing so byte compare checks sm/ex deterministically
-        tmp_cur.zero_()
+        # Non-slot verification path: pass esc_ring=None so live L.p12_esc_ring is NEVER touched!
         p12_runtime.pack_hot_slot_bf16_async(
             w13_s, w2_s, dst_blob,
             tmp_bases[0:1], tmp_bases[1:2],
-            L.p12_esc_ring, tmp_cur, L.p12_layout,
+            None, None, L.p12_layout,
         )
-        dst_blob[L.p12_layout[4]:].zero_()
 
 
 def split(wrapper, layer) -> None:
@@ -502,19 +552,21 @@ def split(wrapper, layer) -> None:
                 bank_blob = torch.empty((L.b, slot_stride), dtype=torch.uint8, pin_memory=True)
                 L.p12_bases = torch.zeros((L.x, 2), dtype=torch.int32, device=dev)
                 L.p12_esc_ring = torch.empty(ring_cap, dtype=torch.int32, device=dev)
-                L.p12_esc_cursor = torch.zeros(1, dtype=torch.int32, device=dev)
+                L.p12_esc_cursor = torch.zeros(2, dtype=torch.int32, device=dev)
+                w13_bank = torch.empty(w13_t[:L.b].shape, dtype=torch.bfloat16, pin_memory=True)
+                w2_bank = torch.empty(w2_t[:L.b].shape, dtype=torch.bfloat16, pin_memory=True)
+                w13_bank.copy_(w13_t[:L.b])
+                w2_bank.copy_(w2_t[:L.b])
+                L.p12_bank_bf16 = (w13_bank, w2_bank)
                 tmp_row = torch.empty(slot_stride, dtype=torch.uint8, device=dev)
                 tmp_b = torch.zeros(2, dtype=torch.int32, device=dev)
-                tmp_c = torch.zeros(1, dtype=torch.int32, device=dev)
                 for j in range(L.b):
-                    tmp_c.zero_()
                     p12_runtime.pack_hot_slot_bf16_async(
                         w13_t[j].contiguous(), w2_t[j].contiguous(), tmp_row,
-                        tmp_b[0:1], tmp_b[1:2], L.p12_esc_ring, tmp_c, layout,
+                        tmp_b[0:1], tmp_b[1:2], None, None, layout,
                     )
-                    tmp_row[layout[4]:].zero_()
                     bank_blob[j].copy_(tmp_row)
-                del tmp_row, tmp_b, tmp_c
+                del tmp_row, tmp_b
                 slot_blob = kt_kv_vmm.shadow_tensor((L.x, slot_stride), torch.uint8, dev.index)
                 L.p12_hot = True
                 L.p12_layout = layout
@@ -2187,15 +2239,21 @@ def _dyn_fill(L: _Layer, k: int, lo=None) -> None:
             L.held[j] = -1
         elif L.held[j] >= 0:
             seen.add(L.held[j])
-    if getattr(L, "p12_hot", False) and lo == 0:
-        L.p12_esc_cursor.zero_()
+    if getattr(L, "p12_hot", False):
+        if lo == 0:
+            L.p12_esc_cursor.zero_()
+        else:
+            _p12_check_and_compact(L, lo, compact=True)
     loads = []  # (slot, expert) from the arenas
     for j in range(lo, k):
         e = L.held[j]
         if (e == L.n + j or not DYN["on"]) and j < L.b:
             L.held[j] = L.n + j
-            if getattr(L, "p12_hot", False) and DYN["on"]:
-                loads.append((j, L.n + j))
+            if getattr(L, "p12_hot", False):
+                if DYN["on"]:
+                    loads.append((j, L.n + j))
+                else:
+                    _p12_load_from_bank(L, j)
             else:
                 for _, nm in L.names:
                     L.slots[nm][j].copy_(L.banks[nm][j], non_blocking=True)
@@ -2215,6 +2273,8 @@ def _dyn_fill(L: _Layer, k: int, lo=None) -> None:
     else:
         for j, e in loads:
             _arena_load(L, e, {key: L.slots[nm][j] for key, nm in DYN["roles"][L.idx].items()}, DYN["order"])
+    if getattr(L, "p12_hot", False):
+        _p12_check_and_compact(L, k, compact=False)
     for j in range(k, L.x):
         L.held[j] = -1  # unmapped: what it held is gone
     _p12_clear_esc_from(L, k)
@@ -2633,7 +2693,11 @@ def _dyn_round_impl(dev) -> None:
                 else:
                     dst = {key: t[i] for key, t in L.res_t.items()}
                     L.res_now[i] = e
+                if getattr(L, "p12_hot", False):
+                    _p12_check_and_compact(L, L.k, compact=True)
                 _arena_load(L, e, dst, DYN["order"])
+                if getattr(L, "p12_hot", False):
+                    _p12_check_and_compact(L, L.k, compact=False)
             DYN["ev_copy"].record(side)
         DYN["pending"] = _pending(swaps, dev)
         DYN["swaps"] += len(swaps)
@@ -2777,7 +2841,11 @@ def _spread_step(dev) -> None:
         by.setdefault(li, (LAYERS[li], []))[1].append((j, e))
     for L, loads in _cutile_fill_many(list(by.values()), DYN["order"]):
         for j, e in loads:
+            if getattr(L, "p12_hot", False):
+                _p12_check_and_compact(L, L.k, compact=True)
             _arena_load(L, e, {key: L.slots[nm][j] for key, nm in DYN["roles"][L.idx].items()}, DYN["order"])
+            if getattr(L, "p12_hot", False):
+                _p12_check_and_compact(L, L.k, compact=False)
     if rows:
         t = torch.tensor(rows, dtype=torch.int64).to(dev)
         STATE["tbl"][t[:, 0], t[:, 1]] = t[:, 2]
@@ -2961,19 +3029,35 @@ def tick(runner) -> None:
         elif more and DYNAMIC and DYN["on"]:
             pass  # the new slots are empty (held -1): the rounds fill them, as they fill a slot left empty
         elif more and DYNAMIC:
+            if getattr(L, "p12_hot", False):
+                _p12_check_and_compact(L, b, compact=True)
             for j in range(b, k):
                 L.held[j] = L.n + j if j < L.b else -1
                 if j < L.b:
-                    for _, nm in L.names:
-                        L.slots[nm][j].copy_(L.banks[nm][j], non_blocking=True)
+                    if getattr(L, "p12_hot", False):
+                        _p12_load_from_bank(L, j)
+                    else:
+                        for _, nm in L.names:
+                            L.slots[nm][j].copy_(L.banks[nm][j], non_blocking=True)
+            if getattr(L, "p12_hot", False):
+                _p12_check_and_compact(L, k, compact=False)
         elif k and DYNAMIC:
             if FILL_SPREAD and DYN["on"]:
                 later += _spread_hold(L, k)
                 spread = True
             _dyn_fill(L, k)
         elif k > b:
-            for _, nm in L.names:
-                L.slots[nm][b:k].copy_(L.banks[nm][b:k], non_blocking=True)
+            if getattr(L, "p12_hot", False):
+                if b == 0:
+                    L.p12_esc_cursor.zero_()
+                else:
+                    _p12_check_and_compact(L, b, compact=True)
+                for j in range(b, min(k, L.b)):
+                    _p12_load_from_bank(L, j)
+                _p12_check_and_compact(L, k, compact=False)
+            else:
+                for _, nm in L.names:
+                    L.slots[nm][b:k].copy_(L.banks[nm][b:k], non_blocking=True)
         L.k = k
     if spread:  # also with nothing waiting on this rank: under EP another rank's share may wait
         later.sort()  # the highest score last: _spread_step pops from the end

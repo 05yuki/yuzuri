@@ -99,6 +99,15 @@ def _lib():
             ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
             ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
         ]
+    if hasattr(lib, "p12_compact_esc_ring_bf16"):
+        lib.p12_compact_esc_ring_bf16.restype = None
+        lib.p12_compact_esc_ring_bf16.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32,
+            ctypes.c_void_p,
+        ]
     if hasattr(lib, "p12_moe_hot_fwd_bf16"):
         lib.p12_moe_hot_fwd_bf16.restype = None
         lib.p12_moe_hot_fwd_bf16.argtypes = [
@@ -288,7 +297,7 @@ def linear_forward(
             out = F.linear(x2, w, bias)
             del w
     else:
-        w = _get_linear_scratch(dev, need, x2.dtype)[:need].view(rows, cols)
+        w = torch.empty((rows, cols), dtype=x2.dtype, device=dev)
         if is_bf16:
             lib.unpack_bf16_u16(
                 _ptr(sm), _ptr(ex), _ptr(rowptr), _ptr(ecol), _ptr(ev),
@@ -300,6 +309,7 @@ def linear_forward(
                 _ptr(w), rows, cols, int(base), st,
             )
         out = F.linear(x2, w, bias)
+        del w
     return out.reshape(*orig_shape[:-1], rows)
 
 
@@ -506,20 +516,44 @@ def pack_hot_slot_bf16_async(
     dst_blob: torch.Tensor,
     out_base_w13: torch.Tensor,
     out_base_w2: torch.Tensor,
-    esc_ring: torch.Tensor,
-    esc_cursor: torch.Tensor,
+    esc_ring: Optional[torch.Tensor],
+    esc_cursor: Optional[torch.Tensor],
     layout: Tuple[int, int, int, int, int, int],
 ) -> None:
-    """Zero-host-sync GPU p12 packer for one BF16 expert into dst_blob + esc_ring."""
+    """Zero-host-sync GPU p12 packer for one BF16 expert into dst_blob + esc_ring.
+    When esc_ring is None, packs sm/ex only without touching any escape ring (safe for non-slot verification)."""
     two_I, H = w13.shape
     I = w2.shape[1]
     _, off_w13_ex, off_w2_sm, off_w2_ex, off_w13_rs, off_w2_rs = layout
+    ring_ptr = _ptr(esc_ring) if esc_ring is not None else ctypes.c_void_p(0)
+    cur_ptr = _ptr(esc_cursor) if esc_cursor is not None else ctypes.c_void_p(0)
+    ring_cap = int(esc_ring.numel()) if esc_ring is not None else 0
     _lib().p12_pack_hot_slot_bf16_async(
         _ptr(w13), _ptr(w2), _ptr(dst_blob),
         _ptr(out_base_w13), _ptr(out_base_w2),
-        _ptr(esc_ring), _ptr(esc_cursor), int(esc_ring.numel()),
+        ring_ptr, cur_ptr, ring_cap,
         int(off_w13_ex), int(off_w2_sm), int(off_w2_ex), int(off_w13_rs), int(off_w2_rs),
         two_I, H, I, _stream(dst_blob.device),
+    )
+
+
+def compact_esc_ring(
+    blob: torch.Tensor,
+    layout: Tuple[int, int, int, int, int, int],
+    two_I: int,
+    H: int,
+    k_active: int,
+    esc_ring: torch.Tensor,
+    tmp_ring: torch.Tensor,
+    esc_cursor: torch.Tensor,
+) -> None:
+    """Compact esc_ring in-place via tmp_ring to retain only live escapes of slots 0..k_active-1."""
+    slot_stride, _, _, _, off_w13_rs, off_w2_rs = layout
+    _lib().p12_compact_esc_ring_bf16(
+        _ptr(blob), int(slot_stride), int(off_w13_rs), int(off_w2_rs),
+        int(two_I), int(H), int(k_active),
+        _ptr(esc_ring), _ptr(tmp_ring), _ptr(esc_cursor), int(esc_ring.numel()),
+        _stream(blob.device),
     )
 
 

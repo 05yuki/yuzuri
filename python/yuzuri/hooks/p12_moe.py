@@ -37,17 +37,17 @@ def _install(m):
     def _act_type(layer) -> int:
         cfg = getattr(layer, "moe_runner_config", None)
         if cfg is None:
-            return 1
+            return -1
         if not getattr(cfg, "is_gated", True):
             return -1
         if getattr(cfg, "apply_router_weight_on_input", False):
             return -1
         if getattr(cfg, "swiglu_limit", None) is not None:
             return -1
-        act = str(getattr(cfg, "activation", "silu")).lower()
+        act = str(getattr(cfg, "activation", "")).lower()
         if act == "silu":
             return 1
-        if act in ("gelu_pytorch_tanh", "gelu"):
+        if act == "gelu_pytorch_tanh":
             return 0
         return -1
 

@@ -156,7 +156,7 @@ def test_moe_hot_slots():
     blob = torch.empty((E, slot_stride), dtype=torch.uint8, device=dev)
     bases = torch.zeros((E, 2), dtype=torch.int32, device=dev)
     esc_ring = torch.empty(524288, dtype=torch.int32, device=dev)
-    esc_cur = torch.zeros(1, dtype=torch.int32, device=dev)
+    esc_cur = torch.zeros(2, dtype=torch.int32, device=dev)
     # Warmup once
     rt.pack_hot_slot_bf16_async(w13[0], w2[0], blob[0], bases[0, 0:1], bases[0, 1:2], esc_ring, esc_cur, layout)
     torch.cuda.synchronize()
@@ -166,7 +166,7 @@ def test_moe_hot_slots():
         rt.pack_hot_slot_bf16_async(w13[j], w2[j], blob[j], bases[j, 0:1], bases[j, 1:2], esc_ring, esc_cur, layout)
     torch.cuda.synchronize()
     pack_ms = (time.perf_counter() - t0) * 1e3 / E
-    print(f"[INFO] pack_hot_slot_bf16_async (2048x256 TP2): {pack_ms:.3f} ms/expert, slot={slot_stride/(1<<20):.2f} MiB (vs 3.00 MiB bf16), esc_used={int(esc_cur.item())}")
+    print(f"[INFO] pack_hot_slot_bf16_async (2048x256 TP2): {pack_ms:.3f} ms/expert, slot={slot_stride/(1<<20):.2f} MiB (vs 3.00 MiB bf16), esc_used={int(esc_cur[0].item())}, ovf={int(esc_cur[1].item())}")
 
     for m in (1, 4):
         x = torch.randn((m, H), device=dev, dtype=torch.bfloat16)
@@ -223,10 +223,100 @@ def test_moe_hot_slots():
     assert not torch.equal(y_before, y_g), "output did not change after slot swap!"
     print(f"[PASS] moe_hot_forward CUDA graph + live slot swap: rel_err={rel_g:.4e}")
 
+
+
+def test_moe_hot_regression_bugs():
+    """Explicit regression tests for all 3 review findings:
+    1) Escape ring compaction over 500 swaps + hard overflow flag (zero silent drop)
+    2) Non-slot load (esc_ring=None) never overwrites live esc_ring
+    3) Bank-to-slot pack populates bases + rowspan + esc_ring accurately
+    """
+    dev = torch.device("cuda:0")
+    torch.manual_seed(123)
+    E, H, I, K = 4, 1024, 128, 4
+    layout = rt.hot_slot_layout(2 * I, H, I)
+    slot_stride = layout[0]
+    blob = torch.empty((E, slot_stride), dtype=torch.uint8, device=dev)
+    bases = torch.zeros((E, 2), dtype=torch.int32, device=dev)
+
+    # Deliberately small ring_cap=8192 so 500 swaps MUST compact many times!
+    ring_cap = 8192
+    esc_ring = torch.empty(ring_cap, dtype=torch.int32, device=dev)
+    tmp_ring = torch.empty(ring_cap, dtype=torch.int32, device=dev)
+    esc_cur = torch.zeros(2, dtype=torch.int32, device=dev)
+
+    def make_heavy_esc_expert(seed):
+        g = torch.Generator(device=dev).manual_seed(seed)
+        w13 = torch.randn((2 * I, H), generator=g, device=dev, dtype=torch.bfloat16) * 0.02
+        w2 = torch.randn((H, I), generator=g, device=dev, dtype=torch.bfloat16) * 0.02
+        # Inject 60 large-magnitude escapes in w13 and w2 (so dropping them causes huge rel_err > 0.5!)
+        for r in range(60):
+            w13[r, (r * 7) % H] = torch.tensor(4.0, dtype=torch.bfloat16, device=dev)
+            w2[r, (r * 5) % I] = torch.tensor(4.0, dtype=torch.bfloat16, device=dev)
+        return w13, w2
+
+    live_w13 = [None] * E
+    live_w2 = [None] * E
+    for j in range(E):
+        live_w13[j], live_w2[j] = make_heavy_esc_expert(100 + j)
+        rt.pack_hot_slot_bf16_async(
+            live_w13[j], live_w2[j], blob[j], bases[j, 0:1], bases[j, 1:2], esc_ring, esc_cur, layout
+        )
+    torch.cuda.synchronize()
+    assert int(esc_cur[1].item()) == 0
+
+    # Regression 2: Non-slot load (esc_ring=None) must NOT touch live esc_ring!
+    ring_snapshot = esc_ring.clone()
+    tmp_dst = torch.empty(slot_stride, dtype=torch.uint8, device=dev)
+    tmp_b = torch.zeros(2, dtype=torch.int32, device=dev)
+    w13_other, w2_other = make_heavy_esc_expert(999)
+    rt.pack_hot_slot_bf16_async(w13_other, w2_other, tmp_dst, tmp_b[0:1], tmp_b[1:2], None, None, layout)
+    torch.cuda.synchronize()
+    assert torch.equal(ring_snapshot, esc_ring), "Bug 2 regression: non-slot load mutated live esc_ring!"
+    print("[PASS] Regression 2: non-slot load (esc_ring=None) left live esc_ring byte-identical")
+
+    # Regression 1a: 500 dynamic swaps with compaction whenever cur > 70% of ring_cap
+    compactions = 0
+    for step in range(500):
+        slot_j = step % E
+        if int(esc_cur[0].item()) > (ring_cap * 7) // 10:
+            rt.compact_esc_ring(blob, layout, 2 * I, H, E, esc_ring, tmp_ring, esc_cur)
+            compactions += 1
+        live_w13[slot_j], live_w2[slot_j] = make_heavy_esc_expert(1000 + step)
+        rt.pack_hot_slot_bf16_async(
+            live_w13[slot_j], live_w2[slot_j], blob[slot_j],
+            bases[slot_j, 0:1], bases[slot_j, 1:2], esc_ring, esc_cur, layout,
+        )
+        assert int(esc_cur[1].item()) == 0, f"Unexpected overflow at step {step}"
+    torch.cuda.synchronize()
+
+    # Verify accuracy of ALL 4 live slots after 500 swaps & multiple compactions!
+    x = torch.randn((1, H), device=dev, dtype=torch.bfloat16)
+    ids = torch.tensor([[0, 1, 2, 3]], device=dev, dtype=torch.int32)
+    tw = torch.full((1, K), 0.25, device=dev, dtype=torch.float32)
+    y_ref = torch.zeros((1, H), device=dev, dtype=torch.float32)
+    for j in range(E):
+        gu = F.linear(x[0].float(), live_w13[j].float())
+        y_ref[0] += 0.25 * F.linear(F.silu(gu[:I]) * gu[I:], live_w2[j].float())
+    y_hot = rt.moe_hot_forward(blob, bases, esc_ring, layout, H, I, x, ids, tw, act_type=1)
+    rel = (y_hot.float() - y_ref).norm().item() / y_ref.norm().clamp(min=1e-6).item()
+    assert rel < 1.5e-2, f"Bug 1 regression after 500 swaps: rel={rel:.4e}"
+    assert compactions >= 5, f"Expected >=5 compactions, got {compactions}"
+    print(f"[PASS] Regression 1a: 500 swaps ({compactions} compactions, ring_cap={ring_cap}) -> rel_err={rel:.4e}, ovf=0")
+
+    # Regression 1b: Genuine overflow sets esc_cur[1] > 0 (hard error flag, never silent!)
+    tiny_ring = torch.empty(16, dtype=torch.int32, device=dev)
+    tiny_cur = torch.zeros(2, dtype=torch.int32, device=dev)
+    rt.pack_hot_slot_bf16_async(live_w13[0], live_w2[0], blob[0], bases[0, 0:1], bases[0, 1:2], tiny_ring, tiny_cur, layout)
+    torch.cuda.synchronize()
+    assert int(tiny_cur[1].item()) > 0, "Bug 1b regression: overflow flag was not set!"
+    print(f"[PASS] Regression 1b: genuine ring overflow sets hard flag ovf={int(tiny_cur[1].item())} (raises RuntimeError in kt_kv_hot_lend)")
+
 if __name__ == "__main__":
     test_linear_bit_exact()
     test_linear_forward()
     test_moe_forward()
     test_moe_hot_slots()
+    test_moe_hot_regression_bugs()
     bench_sm120_gemv()
     print("\nALL SM120 P12 TESTS PASSED!")

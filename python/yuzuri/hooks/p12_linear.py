@@ -50,7 +50,7 @@ def _install(m):
         rows, cols = w.shape
         if cols % 16 != 0 or rows * cols < min_elems:
             return
-        if skip_lm_head and (type(layer).__name__ == "ParallelLMHead" or getattr(layer, "org_vocab_size", None) is not None):
+        if type(layer).__name__ in ("ParallelLMHead", "VocabParallelEmbedding") or getattr(layer, "org_vocab_size", None) is not None:
             return
 
         from yuzuri.tree.srt.layers.quantization import p12_runtime
@@ -125,6 +125,16 @@ def _pack_lm_head(model) -> None:
     import torch.nn as nn
 
     if not _enabled() or os.environ.get("SGLANG_P12_SKIP_LM_HEAD", "0") == "1":
+        return
+    try:
+        from sglang.srt.server_args import get_global_server_args
+        sa = get_global_server_args()
+        if sa is not None and getattr(sa, "enable_fp32_lm_head", False):
+            return
+    except Exception:
+        pass
+    lp = getattr(model, "logits_processor", None)
+    if lp is not None and (getattr(lp, "use_fp32_lm_head", False) or getattr(lp, "use_fp32_lm_head_output", False)):
         return
     lm_head = getattr(model, "lm_head", None)
     if lm_head is None:

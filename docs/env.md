@@ -6,7 +6,7 @@ The launcher sets what a run needs. A variable here is a switch for a measuremen
 
 Default is the value the code falls back to. A dash means the code only checks whether it is set, or takes the default from elsewhere.
 
-301 names.
+310 names.
 
 ## KT_
 
@@ -158,9 +158,11 @@ Default is the value the code falls back to. A dash means the code only checks w
 | `KT_KV_HOT_FILL_VERIFY` | `"0"` | kt_kv_hot_lend.py |
 | `KT_KV_HOT_GROW_HOLD` | `"0"` | kt_kv_hot_lend.py |
 | `KT_KV_HOT_HANDOFF` | `"1"` | kt_kv_prefill_lend.py |
-| `KT_KV_HOT_LEND` | `"0"` | kt_kv_hot_lend.py, kt_kv_prefill_lend.py |
+| `KT_KV_HOT_LEND` | `"0" / "1"` | kt_kv_hot_lend.py, kt_kv_prefill_lend.py, p12_moe.py |
 | `KT_KV_HOT_MARGIN_MB` | `"64"` | kt_kv_hot_lend.py |
 | `KT_KV_HOT_MIN_MB` | `"256"` | kt_kv_hot_lend.py |
+| `KT_KV_HOT_P12` | - | kt_kv_hot_lend.py |
+| `KT_KV_HOT_P12_RING_CAP` | `"524288"` | kt_kv_hot_lend.py |
 | `KT_KV_HOT_PARTIAL` | `"1"` | kt_kv_hot_lend.py, kt_kv_prefill_lend.py |
 | `KT_KV_HOT_PHASES` | `"0"` | kt_kv_hot_lend.py |
 | `KT_KV_HOT_RESERVE` | `""` | kt_kv_hot_lend.py |
@@ -297,6 +299,11 @@ Default is the value the code falls back to. A dash means the code only checks w
 | `SGLANG_MM_PROCESSOR_DEVICE` | - | mm_processor_device.py |
 | `SGLANG_MXFP4_MOE_FP32` | - | mxfp4_fp32.py |
 | `SGLANG_MXFP4_MOE_FP32_SYNC` | `"0"` | mxfp4_fp32_moe.py |
+| `SGLANG_P12_GEMV_MAX_M` | `"16"` | p12_runtime.py |
+| `SGLANG_P12_LINEAR` | - | p12_linear.py |
+| `SGLANG_P12_MIN_ELEMS` | `"131072"` | p12_linear.py |
+| `SGLANG_P12_MOE` | - | p12_moe.py |
+| `SGLANG_P12_SKIP_LM_HEAD` | `"0"` | p12_linear.py |
 | `SGLANG_ROPE_LAZY` | `"0"` | lazy_rope_table.py, model_runner_seams.py, test_gpu_parts.py |
 | `SGLANG_SM89_ATTN_DUAL` | `"1"` | sm89_dual_scope.py |
 | `SGLANG_SM89_ATTN_ROWS` | `"1024"` | sm89_dual_scope.py |
@@ -311,6 +318,8 @@ Default is the value the code falls back to. A dash means the code only checks w
 | `YUZURI_CACHE` | - | _patched.py |
 | `YUZURI_FEATURES_OFF` | `""` | _features.py |
 | `YUZURI_HOOKS_OFF` | `""` | _finder.py |
+| `YUZURI_P12` | `"0"` | kt_kv_hot_lend.py, p12_linear.py, p12_moe.py |
+| `YUZURI_P12_LIB` | - | p12_runtime.py |
 | `YUZURI_PACKAGE` | `"0"` | _boot.py, check-hooks.py |
 | `YUZURI_PARK` | - | kt_park.py, park.py, serve.py |
 | `YUZURI_PARK_LIST` | - | kt_park.py |

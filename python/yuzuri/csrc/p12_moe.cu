@@ -726,14 +726,15 @@ __global__ void k_p12_pack_rows_bf16(
   __syncthreads();
 
   uint32_t total = s_cnt;
-  if (total == 0) {
+  if (total == 0 || esc_ring == nullptr || esc_cursor == nullptr) {
     if (tid == 0) rowspan_out[r] = make_uint2(0u, 0u);
     return;
   }
   if (tid == 0) {
-    uint32_t off = atomicAdd(esc_cursor, total);
+    uint32_t off = atomicAdd(&esc_cursor[0], total);
     if (off + total > ring_cap) {
-      // Ring overflow guard: drop escapes rather than OOB write (ring_cap is sized generously)
+      // Record hard overflow in esc_cursor[1] so host raises RuntimeError (never silently drop)
+      atomicAdd(&esc_cursor[1], 1u);
       s_off = 0xFFFFFFFFu;
       rowspan_out[r] = make_uint2(0u, 0u);
     } else {
@@ -913,6 +914,60 @@ __global__ void k_p12_moe_hot_w2_reduce_bf16(
   if (lane == 0) out[(size_t)m * H + r] = f32_to_bf16_rn(total);
 }
 
+
+__global__ void k_p12_compact_esc_ring_bf16(
+    uint8_t* __restrict__ blob,
+    uint64_t slot_stride,
+    uint64_t off_w13_rowspan,
+    uint64_t off_w2_rowspan,
+    int two_I,
+    int H,
+    int k_active,
+    uint32_t* __restrict__ esc_ring,
+    uint32_t* __restrict__ tmp_ring,
+    uint32_t* __restrict__ esc_cursor,
+    uint32_t ring_cap) {
+  int tid = threadIdx.x;
+  uint32_t new_off = 0;
+  for (int e = 0; e < k_active; ++e) {
+    uint8_t* slot = blob + (size_t)e * slot_stride;
+    uint2* rs_ptrs[2] = {
+        (uint2*)(slot + off_w13_rowspan),
+        (uint2*)(slot + off_w2_rowspan),
+    };
+    int rs_lens[2] = {two_I, H};
+    for (int p = 0; p < 2; ++p) {
+      uint2* rs = rs_ptrs[p];
+      int nrows = rs_lens[p];
+      for (int r = 0; r < nrows; ++r) {
+        uint2 sp = rs[r];
+        uint32_t len = sp.y;
+        if (len == 0) continue;
+        if (new_off + len > ring_cap) {
+          if (tid == 0) atomicAdd(&esc_cursor[1], 1u);
+          return;
+        }
+        uint32_t old_off = sp.x;
+        for (uint32_t i = tid; i < len; i += blockDim.x) {
+          tmp_ring[new_off + i] = esc_ring[old_off + i];
+        }
+        __syncthreads();
+        if (tid == 0) rs[r] = make_uint2(new_off, len);
+        new_off += len;
+      }
+    }
+  }
+  __syncthreads();
+  for (uint32_t i = tid; i < new_off; i += blockDim.x) {
+    esc_ring[i] = tmp_ring[i];
+  }
+  __syncthreads();
+  if (tid == 0) {
+    esc_cursor[0] = new_off;
+    esc_cursor[1] = 0u;
+  }
+}
+
 extern "C" {
 
 void p12_pack_hot_slot_bf16_async(
@@ -976,4 +1031,26 @@ void p12_moe_hot_fwd_bf16(
       E, H, N, top_k);
 }
 
+
+void p12_compact_esc_ring_bf16(
+    void* blob,
+    uint64_t slot_stride,
+    uint64_t off_w13_rowspan,
+    uint64_t off_w2_rowspan,
+    int two_I,
+    int H,
+    int k_active,
+    void* esc_ring,
+    void* tmp_ring,
+    void* esc_cursor,
+    uint32_t ring_cap,
+    void* stream) {
+  cudaStream_t s = (cudaStream_t)stream;
+  k_p12_compact_esc_ring_bf16<<<1, 256, 0, s>>>(
+      (uint8_t*)blob, slot_stride, off_w13_rowspan, off_w2_rowspan,
+      two_I, H, k_active,
+      (uint32_t*)esc_ring, (uint32_t*)tmp_ring, (uint32_t*)esc_cursor, ring_cap);
+}
+
 } // extern "C"
+
