@@ -32,6 +32,7 @@ def _install(m):
     _mxfp8_cap = {}
     _ue8m0_ok = {}
     _mxfp8_calls = [0]
+    _mxfp8_seen = set()
     _mxfp8_mod = [None]  # False if unavailable, else (mm_mxfp8, block_scale_interleave)
 
     def _get_mxfp8():
@@ -46,6 +47,28 @@ def _install(m):
             except Exception:
                 _mxfp8_mod[0] = False
         return _mxfp8_mod[0]
+
+    _alpha_ok = {}
+
+    def _b12x_alpha(dev) -> bool:
+        """FlashInfer's b12x kernels read alpha from a one-element tensor it makes on the first call and keeps for
+        the process (_prepare_alpha_for_launch). Made inside the lend's scratch region it lies in memory the lend
+        unmaps when the window ends: the next window reads 0 there, and every product is 0 (the first token after
+        a streamed prefill, whose bounded tail of 128 rows takes b12x). Made here, before the region, it is a
+        plain allocation. False when this FlashInfer keeps it another way: b12x is then not used in a region."""
+        ok = _alpha_ok.get(dev)
+        if ok is None:
+            try:
+                from flashinfer.gemm.gemm_mm_fp4_cute_dsl import _CUTE_DSL_ALPHA_ONE_CACHE, _prepare_alpha_for_launch
+
+                ok = dev not in _CUTE_DSL_ALPHA_ONE_CACHE  # (one already there may have been made in a region)
+                if ok:
+                    _prepare_alpha_for_launch(None, dev)
+                    ok = dev in _CUTE_DSL_ALPHA_ONE_CACHE
+            except Exception:
+                ok = False
+            _alpha_ok[dev] = ok
+        return ok
 
     def _is_blackwell(dev) -> bool:
         idx = dev.index if dev.index is not None else torch.cuda.current_device()
@@ -79,6 +102,7 @@ def _install(m):
         except ImportError:
             kt_lend = None
         if kt_lend is not None and kt_lend.ENABLED and kt_lend.phase() != "prefill":
+            _b12x_alpha(A.device)  # outside a window: no region is open
             return None
         fns = _get_mxfp8()
         if not fns:
@@ -87,7 +111,9 @@ def _install(m):
         if As2.shape[1] != K // 32 or Bs.shape != (N // 32, K // 32):
             return None
         # Verify exact positive UE8M0 (zero mantissa bits, >0) once per weight tensor; never sync inside CUDA graph capture.
-        key = (Bs.device.index, Bs.data_ptr(), Bs.shape)
+        # Under the lend the layers take turns at the same addresses: the layer the window is in is part of the key.
+        cur = kt_lend.STATE.get("pf_cur") if kt_lend is not None and kt_lend.ENABLED else None
+        key = (Bs.device.index, cur, Bs.data_ptr(), Bs.shape)
         ok = _ue8m0_ok.get(key)
         if ok is None:
             if torch.cuda.is_current_stream_capturing():
@@ -106,17 +132,23 @@ def _install(m):
         bs_swiz = block_scale_interleave(bs_u8)
         A2 = A.reshape(M, K).contiguous()
         B2 = B.contiguous()
+        lend = kt_lend is not None and kt_lend.ENABLED
         backend = os.environ.get("SGLANG_FP8_PREFILL_MXFP8_BACKEND", "")
         if not backend:
             backend = "b12x" if (M < 1024 and K % 128 == 0) else "cudnn"
+            if backend == "b12x" and lend and not _b12x_alpha(A.device):
+                backend = "cudnn"
+        elif backend == "b12x" and lend:
+            _b12x_alpha(A.device)
         out = torch.empty((M, N), device=A.device, dtype=output_dtype)
-        if kt_lend is not None and kt_lend.ENABLED:
+        if lend:
             with kt_lend.scratch_region():
                 mm_mxfp8(A2, B2.T, as_swiz, bs_swiz, out=out, out_dtype=output_dtype, backend=backend)
         else:
             mm_mxfp8(A2, B2.T, as_swiz, bs_swiz, out=out, out_dtype=output_dtype, backend=backend)
         _mxfp8_calls[0] += 1
-        if _mxfp8_calls[0] == 1:
+        if backend not in _mxfp8_seen:
+            _mxfp8_seen.add(backend)
             m.logger.info("[yuzuri] fp8 block-[32,32] prefill using flashinfer.mm_mxfp8(backend=%s), first shape M=%d N=%d K=%d",
                           backend, M, N, K)
         return out.view(*A.shape[:-1], N)
