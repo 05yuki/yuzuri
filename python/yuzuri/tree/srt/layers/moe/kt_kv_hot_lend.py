@@ -503,18 +503,9 @@ def _arena_load_p12(st, L, e: int, dst_blob: torch.Tensor, order: int) -> None:
     """Zero-host-sync BF16 arena -> GPU stage -> CUDA p12 pack into dst_blob + L.p12_esc_ring."""
     from yuzuri.tree.srt.layers.quantization import p12_runtime
 
-    st._register_arenas(L.layer_idx)
-    ar = st._arenas[L.layer_idx]
-    _, _, I = L.p12_dims
     dev = dst_blob.device
     w13_s, w2_s, tmp_bases = _p12_stage(L, dev)
-    w13_u8, w2_u8 = w13_s.view(torch.uint8), w2_s.view(torch.uint8)
-    n, ws = I, ar[0][1]
-    a, b = (0, 1) if order == 0 else (1, 0)
-    nb = w13_u8[:n].numel()
-    w13_u8[:n].view(-1).copy_(ar[a][0][e * ws : e * ws + nb], non_blocking=True)
-    w13_u8[n:].view(-1).copy_(ar[b][0][e * ws : e * ws + nb], non_blocking=True)
-    w2_u8.view(-1).copy_(ar[2][0][e * ws : e * ws + w2_u8.numel()], non_blocking=True)
+    _arena_load_bf16(st, L, e, {("w13", False): w13_s, ("w2", False): w2_s}, order)
 
     base_ptr = L.slots["p12_blob"].data_ptr()
     stride = L.sz["p12_blob"]
@@ -653,6 +644,8 @@ def split(wrapper, layer) -> None:
                 L.slots["p12_blob"], L.banks["p12_blob"] = slot_blob, bank_blob
                 L.sz["p12_blob"] = slot_stride
                 t = slot_blob
+                # the bank's BF16 rows on the card go here, not at the return: what the shadow keeps is measured below
+                del by_nm, w13_pair, w2_pair, w13_t, w2_t, empty
     if not p12_bf16:
         for kind, name, t in found:
             bank = torch.empty(t.shape, dtype=t.dtype, pin_memory=True)
@@ -1797,9 +1790,23 @@ def _arena_load_bf16(st, L: _Layer, e: int, dst, order: int) -> None:
     rows ([N, K] gate and up, [K, N] down), the slot layout's own bytes: three copies."""
     st._register_arenas(L.layer_idx)
     w13, w2 = dst[("w13", False)].view(torch.uint8), dst[("w2", False)].view(torch.uint8)
-    ar = st._arenas[L.layer_idx]
-    n, ws = w13.shape[0] // 2, ar[0][1]
+    n = w13.shape[0] // 2
     a, b = (0, 1) if order == 0 else (1, 0)
+    if not getattr(st, "_seg_whole", True):
+        # this rank's rows sit in several kt-kernel parts (one GPU over two NUMA parts): gate/up rows lo..lo+c of
+        # a part are contiguous; a part's down projection is [K, m] and its columns come through a staging buffer
+        kb, k = w13.shape[1], w2.shape[0]  # bytes a gate/up row, rows of the down projection
+        for (_, lo, c, d, m), ar in zip(st._segs, st._arena_parts[L.layer_idx]):
+            ws, wd = ar[0][1], ar[2][1]
+            for src, row0 in ((a, 0), (b, n)):
+                w13[row0 + d:row0 + d + c].view(-1).copy_(
+                    ar[src][0][e * ws + lo * kb:e * ws + (lo + c) * kb], non_blocking=True)
+            sb = _stage("bf16_down", k * m * 2, torch.uint8, w2.device)
+            sb.copy_(ar[2][0][e * wd:e * wd + k * m * 2], non_blocking=True)
+            w2[:, 2 * d:2 * (d + c)].copy_(sb.view(k, 2 * m)[:, 2 * lo:2 * (lo + c)])
+        return
+    ar = st._arenas[L.layer_idx]
+    ws = ar[0][1]
     nb = w13[:n].numel()
     w13[:n].view(-1).copy_(ar[a][0][e * ws:e * ws + nb], non_blocking=True)
     w13[n:].view(-1).copy_(ar[b][0][e * ws:e * ws + nb], non_blocking=True)
@@ -2341,7 +2348,7 @@ def _dyn_fill(L: _Layer, k: int, lo=None) -> None:
         _arena_fill_batch(L, loads, DYN["order"])
     elif way == "marlin":
         _marlin_fill_batch(L, loads, DYN["order"])
-    elif FILL_BATCH and _cutile_fill(L, loads, DYN["order"]):
+    elif loads and FILL_BATCH and _cutile_fill(L, loads, DYN["order"]):
         pass
     else:
         for j, e in loads:

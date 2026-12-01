@@ -138,16 +138,33 @@ def _kt_lend_mod():
         return None
 
 
+# bytes an element the packer keeps room for in a chunk (25 to 27.5 measured: u, exp, code, the where() operands as int32,
+# the bool masks, the uint8 planes, nonzero()'s int64 pairs for the escapes)
+_PACK_TMP_BYTES = 48
+
+
 def pack_linear_bf16_gpu(
     w_2d: torch.Tensor,
-    chunk_rows: int = 8192,
+    chunk_rows: Optional[int] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int, int]:
     """Bit-exact GPU p12 packing for a 2D [N, K] BF16 weight matrix (-0.0 -> +0.0).
-    Automatically chunks large matrices (e.g. lm_head [124160, 2560]) to keep peak temp VRAM < 200 MiB."""
+    Packs in chunks of rows. A chunk's temporaries (int32 and bool planes of the chunk, _PACK_TMP_BYTES an element
+    at the peak) take at most half of what the card has free after the planes are made, whatever the width."""
     assert w_2d.dim() == 2 and w_2d.dtype == torch.bfloat16, f"expected 2D bf16, got {w_2d.shape} {w_2d.dtype}"
     rows, cols = w_2d.shape
     assert cols % 2 == 0, f"cols must be even, got {cols}"
     dev = w_2d.device
+    if chunk_rows is None:
+        # what the driver has after torch's cache goes back: cached blocks are in pieces a chunk may not fit
+        torch.cuda.synchronize(dev)
+        torch.cuda.empty_cache()
+        room = torch.cuda.mem_get_info(dev)[0] - rows * cols * 3 // 2
+        if room < 2 * cols * _PACK_TMP_BYTES:
+            raise RuntimeError(
+                f"p12: packing a [{rows}, {cols}] BF16 weight needs {rows * cols * 3 / 2**21:.0f} MiB for its planes and "
+                f"{2 * cols * _PACK_TMP_BYTES / 2**20:.1f} MiB to pack a row; {dev} has "
+                f"{(room + rows * cols * 3 // 2) / 2**20:.0f} MiB")
+        chunk_rows = max(1, min(rows, room // 2 // (cols * _PACK_TMP_BYTES)))
 
     # Pass 1: exponent histogram over non-zero weights (chunked to avoid OOM on large vocab lm_head)
     h = torch.zeros(256, dtype=torch.float64, device=dev)
@@ -163,6 +180,9 @@ def pack_linear_bf16_gpu(
     base = int((cs[15:] - cs[:-15]).argmax().item())
 
     # Pass 2: pack sm, ex, and CSR escapes chunk by chunk
+    # the planes stay: they get segments of their own, not the cached blocks of the first pass's temporaries
+    del h, cs
+    torch.cuda.empty_cache()
     sm = torch.empty((rows, cols), dtype=torch.uint8, device=dev)
     ex = torch.empty((rows, cols // 2), dtype=torch.uint8, device=dev)
     row_counts = torch.zeros(rows, dtype=torch.int32, device=dev)
@@ -188,6 +208,7 @@ def pack_linear_bf16_gpu(
             ebits = u[rows_nz, cols_nz].to(torch.int16)
             ev_parts.append(ebits.view(torch.bfloat16).float())
         n_esc += int(esc.sum().item())
+        rows_nz = cols_nz = ebits = None
         del u, exp, code, esc, sm_c, code_u8, nz, idx
 
     rowptr = torch.zeros(rows + 1, dtype=torch.int32, device=dev)
@@ -198,6 +219,11 @@ def pack_linear_bf16_gpu(
     else:
         ecol = torch.empty(0, dtype=torch.int32, device=dev)
         ev = torch.empty(0, dtype=torch.float32, device=dev)
+    # the escape tables stay too: made anew after the second pass's temporaries go back to the driver
+    kept = [t.cpu() for t in (rowptr, ecol, ev)]
+    del rowptr, ecol, ev, row_counts, ecol_parts, ev_parts
+    torch.cuda.empty_cache()
+    rowptr, ecol, ev = (t.to(dev) for t in kept)
     return sm, ex, rowptr, ecol, ev, base, n_esc
 
 def unpack_linear_bf16(

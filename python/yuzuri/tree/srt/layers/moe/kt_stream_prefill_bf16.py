@@ -79,7 +79,8 @@ class _DeviceSlot:
         self.compute_done = torch.cuda.Event()
         self.compute_used = False
         # The group's gate/up/down blocks exactly as kt-kernel stores them,
-        # G consecutive experts per arena, 64-aligned stride.
+        # G consecutive experts per arena, 64-aligned stride: one [3, G, stride] for
+        # each kt-kernel part this rank reads.
         self.raw = None
 
 
@@ -124,7 +125,11 @@ class KTStreamPrefill:
         self._gin = {}
         self._capture_stream = torch.cuda.Stream(device=self.device)
         self._graph_pool = torch.cuda.graph_pool_handle()
-        self._arenas = {}
+        self._arenas = {}  # layer_idx -> the first part's arenas
+        self._arena_parts = {}  # layer_idx -> the arenas of every part this rank reads
+        # (part index, first row in it, rows, first row in this rank's slice, the part's rows)
+        self._segs = [(0, 0, self.N, 0, self.N)]
+        self._seg_whole = True
         self._registered = set()
         self._map_expert_arenas(method)
         self.calls = 0
@@ -147,18 +152,20 @@ class KTStreamPrefill:
     # -- zero-copy: map kt-kernel's expert arenas -----------------------------
 
     def _map_expert_arenas(self, method):
-        """Rank 0 reads every KT layer's (fd, size, stride) for the part that
-        feeds each rank and passes the other ranks their fds over a unix
-        socket; every rank mmaps its part."""
+        """Rank 0 reads every KT layer's (fd, size, stride) for the parts that
+        hold each rank's rows and passes the other ranks their fds over a unix
+        socket; every rank mmaps its parts."""
         import mmap
         import socket
 
         from sglang.srt.layers.moe.kt_ep_methods import KT_LAYERS
+        from sglang.srt.layers.moe.kt_stream_prefill import _rank_segments
 
         sock_path = f"/tmp/kt_stream_{os.getppid()}_r{self.rank}.sock"
         infos = {}
         if self.rank == 0:
             per_rank = {r: {} for r in range(self.world)}
+            seg_of = {}
             for layer_idx, m in sorted(KT_LAYERS.items()):
                 parts = m.wrapper.moe.expert_arena_infos()
                 if not parts or len(parts[0]) != 3:
@@ -167,9 +174,13 @@ class KTStreamPrefill:
                         f"(got {0 if not parts else len(parts[0])} arenas per part, want 3)")
                 cpu_tp = len(parts)
                 for r in range(self.world):
-                    part = r * cpu_tp // self.world if cpu_tp >= self.world else r // (self.world // cpu_tp)
-                    per_rank[r][layer_idx] = parts[part]
+                    # kt-kernel splits the intermediate size evenly over its NUMA parts, and this
+                    # rank's experts are rows r*N..(r+1)*N of it: the parts that hold them (one GPU
+                    # and two parts: both halves; two GPUs and one part: a half of it each)
+                    seg_of[r] = _rank_segments(r, self.world, cpu_tp, self.N * self.world)
+                    per_rank[r][layer_idx] = [parts[q] for q, _, _, _, _ in seg_of[r]]
             infos = per_rank[0]
+            segs = seg_of[0]
             for r in range(1, self.world):
                 path = f"/tmp/kt_stream_{os.getppid()}_r{r}.sock"
                 t0 = time.time()
@@ -184,8 +195,9 @@ class KTStreamPrefill:
                             raise
                         time.sleep(0.05)
                 layers = sorted(per_rank[r])
-                fds = [fd for l in layers for (fd, _, _) in per_rank[r][l]]
-                meta = repr([(l, [(sz, st) for (_, sz, st) in per_rank[r][l]]) for l in layers]).encode()
+                fds = [fd for l in layers for part in per_rank[r][l] for (fd, _, _) in part]
+                meta = repr((seg_of[r], [(l, [[(sz, st) for (_, sz, st) in part] for part in per_rank[r][l]])
+                                         for l in layers])).encode()
                 c.sendall(len(meta).to_bytes(8, "little"))
                 c.sendall(meta)
                 for i in range(0, len(fds), 200):
@@ -205,8 +217,8 @@ class KTStreamPrefill:
             buf = b""
             while len(buf) < n:
                 buf += c.recv(n - len(buf))
-            meta = eval(buf.decode())  # our own repr of ints
-            nfds = sum(len(v) for _, v in meta)
+            segs, meta = eval(buf.decode())  # our own repr of ints
+            nfds = sum(len(part) for _, v in meta for part in v)
             fds = []
             while len(fds) < nfds:
                 _, got, _, _ = socket.recv_fds(c, 1, 200)
@@ -216,17 +228,26 @@ class KTStreamPrefill:
             srv.close()
             os.unlink(sock_path)
             i = 0
-            for layer_idx, sizes in meta:
-                infos[layer_idx] = [(fds[i + j], sizes[j][0], sizes[j][1]) for j in range(3)]
-                i += 3
-        for layer_idx, arenas in sorted(infos.items()):
-            tensors = []
-            for (fd, size, stride) in arenas:
-                mm = mmap.mmap(fd, size, flags=mmap.MAP_SHARED, prot=mmap.PROT_READ | mmap.PROT_WRITE)
-                t = torch.frombuffer(mm, dtype=torch.uint8)
-                tensors.append((t, stride, mm))
-            self._arenas[layer_idx] = tensors
-        _log(f"rank {self.rank}: mapped {len(infos)} layers of expert arenas")
+            for layer_idx, parts in meta:
+                infos[layer_idx] = []
+                for sizes in parts:
+                    infos[layer_idx].append([(fds[i + j], sizes[j][0], sizes[j][1]) for j in range(3)])
+                    i += 3
+        self._segs = segs
+        self._seg_whole = (len(segs) == 1 and segs[0][1] == 0 and segs[0][2] == self.N and segs[0][4] == self.N)
+        for layer_idx, parts in sorted(infos.items()):
+            per_part = []
+            for arenas in parts:
+                tensors = []
+                for (fd, size, stride) in arenas:
+                    mm = mmap.mmap(fd, size, flags=mmap.MAP_SHARED, prot=mmap.PROT_READ | mmap.PROT_WRITE)
+                    t = torch.frombuffer(mm, dtype=torch.uint8)
+                    tensors.append((t, stride, mm))
+                per_part.append(tensors)
+            self._arena_parts[layer_idx] = per_part
+            self._arenas[layer_idx] = per_part[0]
+        _log(f"rank {self.rank}: mapped {len(infos)} layers of expert arenas"
+             + ("" if self._seg_whole else f", this rank's rows in kt-kernel parts {segs}"))
 
     def _register_arenas(self, layer_idx: int):
         """cudaHostRegister on a layer's first streamed group, so only layers
@@ -235,7 +256,7 @@ class KTStreamPrefill:
             return
         t0 = time.time()
         total = 0
-        for (t, _, _) in self._arenas[layer_idx]:
+        for (t, _, _) in [a for part in self._arena_parts[layer_idx] for a in part]:
             rc = torch.cuda.cudart().cudaHostRegister(t.data_ptr(), t.numel(), 0)
             if int(rc) != 0:
                 raise RuntimeError(f"cudaHostRegister(expert arena, layer {layer_idx}) failed: {int(rc)}")
@@ -251,6 +272,8 @@ class KTStreamPrefill:
         experts.down_proj [E, H, I]; the MTP layer keeps per-expert keys."""
         from safetensors import safe_open
 
+        if not self._seg_whole:
+            raise RuntimeError(f"KT_GPU_STREAM_SELFTEST reads one whole kt-kernel part a rank; this rank reads {self._segs}")
         layer_idx = min(self._arenas)
         m = method
         path = method.kt_config.weight_path
@@ -314,21 +337,25 @@ class KTStreamPrefill:
         slot = self.slots[gi % 2]
         n = len(experts)
         base = experts[0]
-        arenas = self._arenas[layer_idx]
+        parts = self._arena_parts[layer_idx]
         if slot.raw is None:
-            wstride = arenas[0][1]
-            assert all(a[1] == wstride for a in arenas)
             from sglang.srt.layers.moe import kt_lend
 
-            with kt_lend.scratch_region():
-                slot.raw = torch.empty((3, self.G, wstride), dtype=torch.uint8, device=self.device)
-        wstride = slot.raw.shape[2]
+            raws = []
+            for arenas in parts:
+                wstride = arenas[0][1]
+                assert all(a[1] == wstride for a in arenas)
+                with kt_lend.scratch_region():
+                    raws.append(torch.empty((3, self.G, wstride), dtype=torch.uint8, device=self.device))
+            slot.raw = raws
         t0 = time.perf_counter()
         with torch.cuda.stream(self.transfer_stream):
             if slot.compute_used:
                 self.transfer_stream.wait_event(slot.compute_done)
-            for pi in range(3):
-                slot.raw[pi, :n].view(-1).copy_(arenas[pi][0][base * wstride:(base + n) * wstride], non_blocking=True)
+            for raw, arenas in zip(slot.raw, parts):
+                wstride = raw.shape[2]
+                for pi in range(3):
+                    raw[pi, :n].view(-1).copy_(arenas[pi][0][base * wstride:(base + n) * wstride], non_blocking=True)
             slot.dma_done.record(self.transfer_stream)
         stats["dma_enq"] += time.perf_counter() - t0
 
@@ -339,15 +366,19 @@ class KTStreamPrefill:
         bf16 MoE, accumulate; captured into a graph per (token count, group)."""
         slot = self.slots[gi % 2]
         N, K = self.N, self.K
-        w_bytes = N * K * 2
         x, topk_weights, ids32, acc, out = g["x"], g["w"], g["ids"], g["acc"], g["out"]
-        raw = slot.raw[:, :n]
         # FlashInfer's CUTLASS MoE takes fc1 as [up; gate] rows (w31), the
         # order SGLang's swap_w13_to_w31 produces for it; [gate; up] gave
         # outputs with an error larger than the signal (09-14 refcheck).
-        slot.w13_weight[:n, :N].copy_(raw[1, :, :w_bytes].view(torch.bfloat16).view(n, N, K))
-        slot.w13_weight[:n, N:].copy_(raw[0, :, :w_bytes].view(torch.bfloat16).view(n, N, K))
-        slot.w2_weight[:n].copy_(raw[2, :, :w_bytes].view(torch.bfloat16).view(n, K, N))
+        # A part holds m of the intermediate rows: gate and up [m, K], down [K, m]; this rank's
+        # rows d..d+c are the part's rows lo..lo+c.
+        for whole, (_, lo, c, d, m) in zip(slot.raw, self._segs):
+            raw = whole[:, :n]
+            w_bytes = m * K * 2
+            slot.w13_weight[:n, d:d + c].copy_(raw[1, :, :w_bytes].view(torch.bfloat16).view(n, m, K)[:, lo:lo + c])
+            slot.w13_weight[:n, N + d:N + d + c].copy_(
+                raw[0, :, :w_bytes].view(torch.bfloat16).view(n, m, K)[:, lo:lo + c])
+            slot.w2_weight[:n, :, d:d + c].copy_(raw[2, :, :w_bytes].view(torch.bfloat16).view(n, K, m)[:, :, lo:lo + c])
         local = torch.where((ids32 >= base) & (ids32 < base + n), ids32 - base, torch.full_like(ids32, -1))
         T, R = x.shape[0], out.shape[0]
         for r0 in range(0, T, R):
@@ -548,6 +579,8 @@ class KTStreamPrefill:
         """This rank's partial MoE output for the streamed experts, computed
         from the arenas with plain torch matmuls, against acc."""
         torch.cuda.current_stream(self.device).synchronize()
+        if not self._seg_whole:
+            raise RuntimeError(f"KT_GPU_STREAM_SELFTEST reads one whole kt-kernel part a rank; this rank reads {self._segs}")
         N, K = self.N, self.K
         ar = self._arenas[layer_idx]
         wst = ar[0][1]

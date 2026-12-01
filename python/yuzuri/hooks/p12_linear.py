@@ -14,6 +14,27 @@ from yuzuri.hooks._seam import wrap
 
 REPLACES = ["srt/layers/quantization/unquant.py"]
 _STATS = {"layers": 0, "bf16_bytes": 0, "p12_bytes": 0, "esc": 0, "elems": 0, "logged": False}
+_MODEL = [None]  # the model while the loader processes its weights
+
+
+def _read_elsewhere(w):
+    """The module attribute through which the model also reads w's bytes (a stack of several weights the model made
+    and multiplies by itself), or None. Such a weight is not packed: its BF16 bytes stay for that tensor, and planes
+    beside them would hold the rows twice."""
+    import torch
+
+    model = _MODEL[0]
+    if model is None or w.numel() == 0:
+        return None
+    lo, hi = w.data_ptr(), w.data_ptr() + w.numel() * w.element_size()
+    for mod in model.modules():
+        for attr, val in vars(mod).items():
+            if not torch.is_tensor(val) or isinstance(val, torch.nn.Parameter) or not val.is_cuda or val.numel() == 0:
+                continue
+            a0 = val.data_ptr()
+            if a0 < hi and lo < a0 + val.numel() * val.element_size():
+                return f"{type(mod).__name__}.{attr}"
+    return None
 
 
 def _enabled() -> bool:
@@ -53,6 +74,13 @@ def _install(m):
         if type(layer).__name__ in ("ParallelLMHead", "VocabParallelEmbedding") or getattr(layer, "org_vocab_size", None) is not None:
             return
 
+        held = _read_elsewhere(w)
+        if held is not None:
+            _STATS.setdefault("kept", {}).setdefault(held, [0, 0])
+            _STATS["kept"][held][0] += 1
+            _STATS["kept"][held][1] += rows * cols * 2
+            return
+
         from yuzuri.tree.srt.layers.quantization import p12_runtime
 
         sm, ex, rowptr, ecol, ev, base, n_esc = p12_runtime.pack_linear_bf16_gpu(w.data)
@@ -72,6 +100,7 @@ def _install(m):
 
         # Free the original BF16 weight storage while keeping layer.weight.dtype / .device valid.
         w.data = torch.empty((0,), dtype=orig_dtype, device=dev)
+        torch.cuda.empty_cache()  # the BF16 rows' segment goes back before anything lasting is put in it
 
         bf16_b = rows * cols * 2
         p12_b = sm.nbytes + ex.nbytes + rowptr.nbytes + ecol.nbytes + ev.nbytes
@@ -95,6 +124,8 @@ def _install(m):
                     b0, b1 = _STATS["bf16_bytes"] / (1 << 20), _STATS["p12_bytes"] / (1 << 20)
                     ep = 100.0 * _STATS["esc"] / max(_STATS["elems"], 1)
                     print(f"[yuzuri] p12-linear: {_STATS['layers']} layers, {b0:.1f} MiB bf16 -> {b1:.1f} MiB p12 (saved {b0 - b1:.1f} MiB, esc {ep:.4f}%)", flush=True)
+                    for held, (n, nb) in _STATS.get("kept", {}).items():
+                        print(f"[yuzuri] p12-linear: {n} weights ({nb / (1 << 20):.1f} MiB) stay BF16: the model reads them through {held}", flush=True)
                 from yuzuri.tree.srt.layers.quantization import p12_runtime
 
                 rows, cols = layer._p12_shape
@@ -167,6 +198,7 @@ def _pack_lm_head(model) -> None:
     lm_head._p12_shape = (int(rows), int(cols))
     lm_head._p12_packed = True
     w.data = torch.empty((0,), dtype=w.dtype, device=dev)
+    torch.cuda.empty_cache()  # the BF16 rows' segment goes back before anything lasting is put in it
 
     bf16_b = rows * cols * 2
     p12_b = sm.nbytes + ex.nbytes + rowptr.nbytes + ecol.nbytes + ev.nbytes
@@ -213,8 +245,12 @@ def _install_loader(m):
 
     def _make_postprocess(orig):
         def postprocess_weights(model, target_device):
-            got = orig(model, target_device)
-            _pack_lm_head(model)
+            _MODEL[0] = model
+            try:
+                got = orig(model, target_device)
+                _pack_lm_head(model)
+            finally:
+                _MODEL[0] = None
             return got
 
         return postprocess_weights

@@ -616,6 +616,12 @@ class KTStreamPrefill:
                         "KT_GPU_STREAM_PREFILL needs kt-kernel built with expert arenas and KT_EXPERT_SHM=1 "
                         f"(got {0 if not parts else len(parts[0])} arenas per part, want 6)")
                 cpu_tp = len(parts)
+                if cpu_tp != self.world:
+                    # a rank's rows would sit in other than one whole part (kt_stream_prefill._rank_segments);
+                    # this streamer reads one part a rank, and reading part 0 alone gives half an expert
+                    raise RuntimeError(
+                        f"KT_GPU_STREAM_PREFILL (NVFP4): {self.world} GPU rank(s) over {cpu_tp} kt-kernel NUMA part(s); "
+                        "this streamer reads one whole part a rank: launch with as many kt-kernel pools as GPUs")
                 for r in range(self.world):
                     part = r * cpu_tp // self.world if cpu_tp >= self.world else r // (self.world // cpu_tp)
                     per_rank[r][layer_idx] = parts[part]
