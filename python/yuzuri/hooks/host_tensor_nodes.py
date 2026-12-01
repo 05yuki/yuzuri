@@ -8,6 +8,7 @@ import os
 from yuzuri._finder import after_import
 from yuzuri.hooks._seam import wrap
 
+_MPOL_BIND = 2
 _MPOL_INTERLEAVE = 3
 _MAXNODE = 1024
 _Mask = ctypes.c_ulong * (_MAXNODE // (8 * ctypes.sizeof(ctypes.c_ulong)))
@@ -56,4 +57,30 @@ def _install(m):
     wrap(m, "alloc_owned_host_tensor", ["dims", "dtype", "alloc", "free"], make)
 
 
+def _widen_process_policy() -> None:
+    """Once a process: bound to a single node (numactl --membind of a rank) and given the pools' nodes, its policy
+    becomes interleave over them. Threads made later inherit it; a thread that binds itself (kt-kernel's workers,
+    for their arenas) keeps its own."""
+    nodes = _nodes()
+    if len(nodes) < 2:
+        return
+    try:
+        lib, mode, old, new = _libnuma(), ctypes.c_int(0), _Mask(), _Mask()
+        bits = 8 * ctypes.sizeof(ctypes.c_ulong)
+        if lib.get_mempolicy(ctypes.byref(mode), old, _MAXNODE + 1, None, 0) != 0:
+            return
+        bound = [i * bits + b for i in range(len(old)) for b in range(bits) if old[i] >> b & 1]
+        if mode.value != _MPOL_BIND or len(bound) != 1 or bound[0] not in nodes:
+            return
+        for n in nodes:
+            new[n // bits] |= 1 << (n % bits)
+        if lib.set_mempolicy(_MPOL_INTERLEAVE, new, _MAXNODE + 1) != 0:
+            raise OSError(ctypes.get_errno(), f"set_mempolicy(interleave, {nodes})")
+        print(f"[host-tensor-nodes] pid {os.getpid()}: bound to node {bound[0]}, serving CPU pools on nodes {nodes}: "
+              f"its own host memory is taken from them in turn", flush=True)
+    except OSError as e:
+        print(f"[host-tensor-nodes] the process keeps its memory policy: {e}", flush=True)
+
+
+_widen_process_policy()
 after_import("sglang.srt.mem_cache.pool_host.common", _install)

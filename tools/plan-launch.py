@@ -139,8 +139,8 @@ def plan(host, model, a):
     # to its pool's node, and a rank's own host memory (--host-reserve-gb, --host-extra-gb) is on its card's node
     # beside that part. Four nodes of 198 GiB, one card, 269 GiB of experts passed "269 <= 0.9 x 396" with two
     # pools; the card's node then had 135 GiB of arenas and the rank's own to hold and the kernel killed the rank
-    # at arena page faults (12-01). The token table is the ranks' unless the pools reach past the ranks' nodes,
-    # where it goes over the pools' nodes in turn (hooks/host_tensor_nodes.py).
+    # at arena page faults (12-01). The ranks' own and the token table are on the ranks' nodes unless the pools reach
+    # past them, where both go over the pools' nodes in turn (hooks/host_tensor_nodes.py).
     rank_nodes = [(by_node.get(g["numa_node"]) or usable[0])["node"] for g in ranks]
     own_rank = (a.host_reserve_gb + a.host_extra_gb) * GiB / max(1, len(rank_nodes))
 
@@ -153,7 +153,9 @@ def plan(host, model, a):
         need = {}
         for n in set(on) | set(rank_nodes):
             v = held_times * e["bytes_total"] / len(on) if e and n in on else 0.0
-            v += own_rank * rank_nodes.count(n)
+            # a rank whose pools reach past its card's node takes its own host memory from the pools' nodes in turn
+            # (hooks/host_tensor_nodes.py); otherwise it is on the card's node
+            v += own_rank * len(rank_nodes) / len(on) if spread and n in on else (0.0 if spread else own_rank * rank_nodes.count(n))
             if table:
                 v += table / len(on) if spread and n in on else (0.0 if spread else table * rank_nodes.count(n) / len(rank_nodes))
             need[n] = v
