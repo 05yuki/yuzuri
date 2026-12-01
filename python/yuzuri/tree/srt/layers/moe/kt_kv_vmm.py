@@ -239,6 +239,17 @@ def _free_debug(pages: int) -> None:
     print(f"[kt-host-kv] {pages} pages freed by {who}", flush=True)
 
 
+def _freed(pages: int) -> None:
+    """The allocator freed rows with requests in flight: the next decode forward looks at where their rows are
+    (maybe_place). A prompt sent again whose prefix the tree could not give (its mamba checkpoint sat at the
+    prompt's end) was prefilled whole, 131,072 rows in spots; the insert at its end found the tree's copy, freed
+    the new rows and pointed the request at the old ones, in host memory: decode 10 tok/s for 39 (Qwen3.5 on
+    one card, 11-29). The first decode forward after an extend had run before that insert."""
+    _free_debug(pages)
+    if pages and HOST is not None and HOST.get("go") and FLIGHT["top"]:
+        HOST["rows_freed"] = True
+
+
 def keep_lowest_first(allocator) -> int:
     """Freed pages go back in order, so the lowest free pages (the card's part of a host KV pool) are handed out
     first. Every allocator reachable from `allocator` (it and its *_allocator attributes): a paged one through
@@ -257,7 +268,7 @@ def keep_lowest_first(allocator) -> int:
             orig = a._release_page_ids
 
             def release(*page_ids, a=a, orig=orig):
-                _free_debug(sum(len(x) for x in page_ids))
+                _freed(sum(len(x) for x in page_ids))
                 if getattr(a, "need_sort", False):
                     return orig(*page_ids)
                 a.free_pages = torch.sort(torch.cat((*page_ids, a.free_pages))).values
@@ -267,7 +278,7 @@ def keep_lowest_first(allocator) -> int:
             orig = a.free
 
             def free(free_index, a=a, orig=orig):
-                _free_debug(len(free_index) // max(1, getattr(a, "page_size", 1)))
+                _freed(len(free_index) // max(1, getattr(a, "page_size", 1)))
                 r = orig(free_index)
                 if not getattr(a, "need_sort", False) and len(a.free_pages):
                     a.free_pages = torch.sort(a.free_pages).values
@@ -597,8 +608,11 @@ def maybe_place(forward_batch) -> None:
                           flush=True)
         elif mode is not None and mode.is_decode() and HOST.get("seen_extend"):
             HOST["seen_extend"] = False
+            HOST.pop("rows_freed", None)
             FLIGHT["ahead"] = 0
             host_in_flight(torch.cuda.current_device(), "decode after an extend")
+        elif mode is not None and mode.is_decode() and HOST.pop("rows_freed", False):
+            host_in_flight(torch.cuda.current_device(), "decode after rows went free")
         return
     mode = getattr(forward_batch, "forward_mode", None)
     if mode is None:

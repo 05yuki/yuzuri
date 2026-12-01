@@ -1006,6 +1006,10 @@ def _relayout(i: int, counts) -> None:
     STATE.get("plain", set()).discard(i)
     if in_place:
         dspan = full[:dec]
+        # the originals dropped above go back to the driver here too: left in torch's cache, the next lasting
+        # allocation of the load is cut from one and keeps its whole segment
+        torch.cuda.synchronize(device)
+        torch.cuda.empty_cache()
     else:
         STATE["dev_full"][i] = None
         del full
@@ -1015,6 +1019,13 @@ def _relayout(i: int, counts) -> None:
             dspan = torch.empty(dec, dtype=torch.uint8, device=device)
         STATE["dev_full"][i] = dspan
         counts["grown"] += 1
+    if DEBUG:
+        def _sizes(items):
+            return {(it[1] if it[0] == "param" else f"owner {type(it[1]).__name__}.{it[2]}"): it[5 if it[0] == "param" else 6]
+                    for it in items}
+        was, now = _sizes(lay), _sizes(new)
+        _log(f"relayout layer {i}: in {[(k, v) for k, v in now.items() if was.get(k) != v]}, "
+             f"before {[(k, v) for k, v in was.items() if now.get(k) != v]}")
     if DEBUG:
         _log(
             f"relayout layer {i} on {device}: span {STATE['spans'][i]} -> {span} bytes (decode {dec}, "
@@ -1300,6 +1311,10 @@ def _fw_close() -> None:
                                        int(alloc - STATE.get("pf_abase", 0) + STATE.get("kept_at_start", 0)),
                                        int(STATE.get("to_prefill", 0)), fw.get("lp", 0),
                                        kept=int(STATE.get("kept_at_start", 0)))
+        from sglang.srt.layers.moe import kt_ledger
+
+        # on the base the plan prices a chunk on: without what earlier windows left in the scratch
+        kt_ledger.check_chunk(dev, max(0, STATE["fw_grown"] - int(STATE.get("kept_at_start", 0))))
     except Exception as e:
         _say_once("lend: a window's reserved bytes were not observed, the plan keeps its last fit", e)
     _write_plan()
@@ -1842,7 +1857,7 @@ def _hot_topup(fb, dev) -> None:
     if want is None:
         n = sum(L.k for L in h.LAYERS)
     else:
-        have = int(kt_ledger.window_free(index)) - kt_prefill_plan.scratch_ahead()
+        have = int(kt_ledger.window_free(index))
         n = h.slots_for(want - have)
     n = h._over_ranks([n], torch.distributed.ReduceOp.MAX)[0]
     if n > 0:

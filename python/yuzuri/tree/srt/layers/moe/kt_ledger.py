@@ -338,3 +338,47 @@ def check_start(dev, free: int, measured: dict) -> None:
           f"error {err / g:+.2f} GiB (smallest of the last {len(errs)}: {min(errs) / g:+.2f}); "
           + ", ".join(f"{k} {v / g:+.2f}" + (f" (measured {measured[k] / g:+.2f})" if k in measured else "")
                       for k, v in parts.items()), flush=True)
+
+
+CHUNK = {}  # device -> (the room read for a window's chunk, what the plan said the chunk costs, rows, sequence)
+CHUNK_ERRS = {}  # device -> the last few of what the plan said a chunk costs less what its forward grew
+CHUNKS = {}  # device -> chunks checked
+
+
+def predict_chunk(index: int, room: int, said: int, rows: int, seq: int) -> None:
+    """kt_prefill_plan, a window's chunk chosen in the room read inside the window (window_free less the margin):
+    kept until its forward closes."""
+    if ENABLED:
+        CHUNK[int(index)] = (int(room), int(said), int(rows), int(seq))
+
+
+def chunk_short(index: int) -> int:
+    """Bytes a chunk's forward grew past what the plan said, the most of the last few: out of the room the next
+    chunks are chosen in. A 12,096-row forward grew 3,974 MiB where the same size had grown 3,443 MiB one chunk
+    earlier, and 549 MiB of the room read were left (Flash-Next NVFP4 on one card, 11-29)."""
+    errs = CHUNK_ERRS.get(int(index))
+    return max(0, -min(errs)) if errs else 0
+
+
+def check_chunk(dev, grown: int) -> None:
+    """kt_lend, a forward closed: what it grew against what the plan said its chunk costs, and what of the room read
+    it left. The account of a window between its start and its end: the rows the prompt has written are kv-vmm's
+    mapped bytes, read here."""
+    index = _index(dev)
+    p = CHUNK.pop(index, None)
+    if p is None:
+        return
+    room, said, rows, seq = p
+    errs = CHUNK_ERRS.setdefault(index, [])
+    errs.append(int(said) - int(grown))
+    del errs[:-KEEP_ERRS]
+    CHUNKS[index] = n = CHUNKS.get(index, 0) + 1
+    if n > 8 and n not in (16, 32, 64, 128, 256) and abs(errs[-1]) <= TOL and room - int(grown) >= 0:
+        return
+    v = _vmm(index)
+    g, m = 1 << 30, 1 << 20
+    print(f"[kt-ledger] cuda:{index} W chunk {n}: {rows} rows to sequence {seq}, room read {room / g:.2f} GiB, the plan "
+          f"said {said // m} MiB, grew {int(grown) // m} MiB (error {(said - int(grown)) // m:+d} MiB, smallest of the "
+          f"last {len(errs)}: {min(errs) // m:+d}), {(room - int(grown)) // m} MiB of the room left"
+          + ("" if v is None else f"; kv-vmm {v[0] / g:.2f} GiB"), flush=True)
+

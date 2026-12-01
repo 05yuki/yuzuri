@@ -69,12 +69,27 @@ SAFE = int(os.environ.get("KT_PREFILL_PLAN_SAFE", "0") or 0)
 ONLINE = not _cost and ROW_KB == 0
 DEBUG = os.environ.get("KT_PREFILL_PLAN_DEBUG", "")
 
-TABLE = {}  # rows -> [(sequence, bytes grown)] by sequence, one forward size each
+TABLE = {}  # rows -> [(sequence, bytes grown)] by sequence, one forward size each: what the cost reads (_effective)
+# The forwards as measured, in two tables. A window that starts with nothing kept in the scratch has to make it, and
+# its forwards grow by that too: Flash-Next NVFP4 on one card measured 8,192 rows at 3,759 MiB in a launch's first
+# window, where 6,912 rows grew 1,812 MiB and 9,600 rows 2,267 to 3,088 MiB in the windows after it, and the curve
+# (a larger chunk costs no less than a smaller one) priced 8,832 and 9,600 rows at 3,759 MiB (11-29). FIRST holds
+# those forwards, STEADY the ones of windows that started with the scratch kept; a FIRST size is read only where no
+# STEADY size is as large
+STEADY = {}
+FIRST = {}
+# A STEADY forward grew by what it did over what the scratch held then, and a size's cost is good for a window that
+# starts with as much kept. Where less is kept the difference is added (OVER: rows -> the most kept under any of
+# the size's forwards; KEPT: what the scratch holds now, the least over the ranks). Without it, Flash-Next NVFP4 on
+# two cards measured 17,536 rows at 4,077 MiB in a launch whose windows had left 2.39 GiB in the scratch; the next
+# launch's had left 1.74 GiB, its 35K prompt was given 4,077 MiB and ran out of memory. The earlier launch's kept
+# came out of the free memory only until this launch had kept anything (11-29)
+OVER = {}
+KEPT = [0]
 LP_PTS = []  # (rows, sequence, bytes grown, rows with input logprobs): forwards that computed input logprobs
-LP = 0.0  # bytes a row whose input logprobs are computed, past a plain row (vocabulary-wide logits)
+LP = 0.0  # bytes a row of a forward that computes input logprobs, past a plain row
 REF = [None]  # the size measured furthest along a sequence, by three forwards or more
-PENDING = []  # forwards closed since the last plan: (rows, sequence, grown, logprob rows)
-SCRATCH = [0]  # bytes the earlier launch's windows left in the scratch: this launch's first window makes its own
+PENDING = []  # forwards closed since the last plan: (rows, sequence, grown, logprob rows, kept in the scratch at its start)
 MEASURED = {"windows": 0, "max_rows": 0}
 _CURVE = {}
 POINTS = 32  # forwards kept of one chunk size
@@ -121,8 +136,16 @@ def _curve(s):
         if len(_CURVE) > 256:
             _CURVE.clear()
         got, top = [], 0.0
-        for r in sorted(TABLE):
-            top = max(top, _entry(r, s))
+        # a window that starts with nothing kept is what FIRST measured, at every size: Gemma 4 26B on two cards
+        # carried STEADY sizes from 11,666 rows (1,637 MiB over 2,166 MiB kept) and FIRST 1,024 rows at 1,643 MiB;
+        # the next launch's first forward, 1,024 rows, was priced 333 MiB as a share of the smallest STEADY size,
+        # the SWA pages took the room and it ran out of memory (11-29)
+        first = FIRST if KEPT[0] == 0 else {}
+        for r in sorted(set(TABLE) | set(first)):
+            if r in TABLE:
+                top = max(top, _entry(r, s) + max(0, OVER.get(r, 0) - KEPT[0]))
+            if r in first:
+                top = max(top, _at(first[r], s))
             got.append((r, top))
         _CURVE[s] = got
     return got
@@ -137,7 +160,9 @@ def _own(c, s, lpc=0.0):
         return lpc * c
     (r0, g0), (rt, gt) = curve[0], curve[-1]
     if c <= r0:
-        v = g0 * c / r0
+        # below the smallest size a forward costs its share of it; the forward that makes the scratch does not get
+        # smaller with its rows (the workspace and the kernels it loads), and costs what the smallest one did
+        v = g0 if KEPT[0] == 0 and FIRST else g0 * c / r0
     elif c > rt:
         # past the largest size measured: its cost a row, or the slope from the size before it where that is
         # steeper. online_cap keeps the step within twice the largest
@@ -181,30 +206,54 @@ def _put(pts, seq, grown) -> None:
     pts[:] = kept
 
 
+def _effective() -> None:
+    """TABLE from the two tables: every STEADY size, and the FIRST sizes larger than all of them."""
+    top = max(STEADY, default=-1)
+    TABLE.clear()
+    TABLE.update({r: pts for r, pts in STEADY.items()})
+    TABLE.update({r: pts for r, pts in FIRST.items() if r > top})
+
+
 def _refresh() -> None:
     global ROW, LP
+    _effective()
     _CURVE.clear()
     REF[0] = max([r for r, pts in TABLE.items() if len(pts) >= 3], key=lambda r: (TABLE[r][-1][0], r), default=None)
     MEASURED["max_rows"] = max(TABLE or [0])
     ROW = _own(ALIGN, 0) / ALIGN if TABLE else 0.0
     # forwards that computed input logprobs are not a plain row's cost: 668-row scored chat pieces grew 1.9 GB
-    # against 0.95 GB for a 1,024-row prefill chunk. They price the logprob rows past the plain cost
-    LP = max([0.0] + [max(0.0, g - _own(r, s)) / lp for r, s, g, lp in LP_PTS]) if TABLE else 0.0
+    # against 0.95 GB for a 1,024-row prefill chunk. They price a row of such a forward past the plain cost: by
+    # the forward's rows, not by the rows whose logprobs are read. A request that reads the last prompt logprob
+    # alone has one such row, and its forward still costs more on every row (the logits are vocabulary-wide for
+    # the rows read, and a model that computes its late layers for a bounded tail of a plain prompt computes them
+    # for the whole extend then): two chunks of 17,408 rows planned at the plain cost ran a card out of memory
+    # (DeepSeek-V4.1, 11-30). The largest forwards measured say it (within half of the largest): a small one's
+    # cost a row carries what does not grow with the rows.
+    big = max([r for r, _, _, _ in LP_PTS] or [0])
+    LP = max([0.0] + [max(0.0, g - _own(r, s)) / r for r, s, g, _ in LP_PTS if 2 * r >= big]) if TABLE else 0.0
 
 
-def _fold(rows, seq, grown, lp_rows) -> None:
+def _fold(rows, seq, grown, lp_rows, kept=None) -> None:
     MEASURED["windows"] += 1
     if lp_rows > 0:
         LP_PTS.append((rows, seq, grown, lp_rows))
         del LP_PTS[:-64]
         return
-    _put(TABLE.setdefault(rows, []), seq, grown)
-    while len(TABLE) > SIZES:
+    # kept: what the scratch held at the forward's start; 0 for a window that made its scratch
+    table = FIRST if kept == 0 else STEADY
+    if kept:
+        OVER[rows] = max(OVER.get(rows, 0), int(kept))
+    _put(table.setdefault(rows, []), seq, grown)
+    while len(table) > SIZES:
         # the size with the fewest forwards joins the next larger one: more rows cost no less
-        sizes = sorted(TABLE)
-        r = min(sizes[:-1], key=lambda x: (len(TABLE[x]), x))
-        for q, g in TABLE.pop(r):
-            _put(TABLE[sizes[sizes.index(r) + 1]], q, g)
+        sizes = sorted(table)
+        r = min(sizes[:-1], key=lambda x: (len(table[x]), x))
+        up = sizes[sizes.index(r) + 1]
+        for q, g in table.pop(r):
+            _put(table[up], q, g)
+        if table is STEADY and r in OVER:
+            OVER[up] = max(OVER.get(up, 0), OVER.pop(r))
+    _effective()
 
 
 def observe_window(rows: int, seq: int, grown: int, alloc: int = 0, window: int = 0, lp_rows: int = 0,
@@ -223,7 +272,7 @@ def observe_window(rows: int, seq: int, grown: int, alloc: int = 0, window: int 
         print(f"[kt-plan] window {window}: {rows} rows at sequence {seq}, "
               + (f"{lp_rows} with input logprobs, " if lp_rows > 0 else "")
               + f"grew {grown >> 20} MiB ({alloc >> 20} MiB allocated)", flush=True)
-    PENDING.append((int(rows), int(seq), max(0, int(grown)), int(lp_rows)))
+    PENDING.append((int(rows), int(seq), max(0, int(grown)), int(lp_rows), max(0, int(kept))))
 
 
 def _reduce(scheduler, values, low=False):
@@ -247,9 +296,10 @@ def _sync(scheduler) -> None:
     if n <= 0:
         return
     grown = _reduce(scheduler, [p[2] for p in PENDING[:n]])
-    for (rows, seq, _, lp_rows), g in zip(PENDING[:n], grown):
+    kept = _reduce(scheduler, [p[4] for p in PENDING[:n]])  # the most on any rank: every rank files it alike
+    for (rows, seq, _, lp_rows, _), g, k in zip(PENDING[:n], grown, kept):
         if g > 0:
-            _fold(rows, seq, g, lp_rows)
+            _fold(rows, seq, g, lp_rows, k)
     del PENDING[:n]
     _refresh()
     if DEBUG == "1":
@@ -283,21 +333,18 @@ def _stamp() -> str:
     return MEASURED["stamp"]
 
 
-def scratch_ahead() -> int:
-    """What a launch's first window is expected to leave in the scratch (the earlier launch's did): out of the free
-    memory until this launch has left its own, which the free memory at a window's start then has in it."""
-    from sglang.srt.layers.moe import kt_lend
-
-    return 0 if int(kt_lend.STATE.get("scratch_kept", 0) or 0) > 0 else SCRATCH[0]
-
-
 def _table_out():
-    return {"points": [[r, q, g] for r in sorted(TABLE) for q, g in TABLE[r]], "lp_points": [list(p) for p in LP_PTS]}
+    return {"points": [[r, q, g] for r in sorted(STEADY) for q, g in STEADY[r]],
+            "first_points": [[r, q, g] for r in sorted(FIRST) for q, g in FIRST[r]],
+            "kept": [[r, OVER[r]] for r in sorted(OVER) if r in STEADY],
+            "lp_points": [list(p) for p in LP_PTS]}
 
 
 def _table_in(rec) -> None:
-    for r, q, g in rec.get("points", []):
-        _put(TABLE.setdefault(int(r), []), int(q), int(g))
+    for name, table in (("points", STEADY), ("first_points", FIRST)):
+        for r, q, g in rec.get(name, []):
+            _put(table.setdefault(int(r), []), int(q), int(g))
+    OVER.update({int(r): int(k) for r, k in rec.get("kept", []) if int(r) in STEADY})
     LP_PTS[:] = [tuple(int(v) for v in p) for p in rec.get("lp_points", []) if len(p) == 4][-64:]
     _refresh()
 
@@ -314,9 +361,6 @@ def record():
 
         # the free memory a window starts with is the ledger's, known once a start has been measured
         rec["start"] = kt_ledger.carry_out(torch.cuda.current_device())
-        from sglang.srt.layers.moe import kt_lend
-
-        rec["scratch"] = int(kt_lend.STATE.get("scratch_kept", 0) or 0) or SCRATCH[0]
     except Exception as e:
         _say_once("prefill plan: the ledger's start was not recorded", e)
     return rec
@@ -341,21 +385,21 @@ def _carry_in(scheduler) -> None:
     except Exception:
         pass
     pts = [p for p in rec.get("points", []) if len(p) == 3]
-    ok = rec.get("stamp") == _stamp() and len({p[0] for p in pts}) >= 2
+    fpts = [p for p in rec.get("first_points", []) if len(p) == 3]
+    ok = rec.get("stamp") == _stamp() and len({p[0] for p in pts + fpts}) >= 2
     if rec and not ok:
         print("[kt-plan] an earlier launch's forwards are not carried: "
               + ("the package changed since" if rec.get("stamp") != _stamp() else "one chunk size only"), flush=True)
     import zlib
 
-    mark = zlib.crc32(repr(sorted(map(tuple, pts))).encode()) if ok else 0
+    mark = zlib.crc32(repr((sorted(map(tuple, pts)), sorted(map(tuple, fpts)), sorted(map(tuple, rec.get('kept', []))))).encode()) if ok else 0
     if _reduce(scheduler, [mark]) != _reduce(scheduler, [mark], low=True):
         print("[kt-plan] an earlier launch's forwards are not carried: the ranks' hint files differ", flush=True)
         return
     if not ok:
         return
-    _table_in({"points": pts, "lp_points": rec.get("lp_points", [])})
-    MEASURED["carried"] = len(pts)
-    SCRATCH[0] = max(0, int(rec.get("scratch", 0) or 0))
+    _table_in({"points": pts, "first_points": fpts, "kept": rec.get("kept", []), "lp_points": rec.get("lp_points", [])})
+    MEASURED["carried"] = len(pts) + len(fpts)
     try:
         import torch
 
@@ -364,17 +408,44 @@ def _carry_in(scheduler) -> None:
         kt_ledger.carry_in(torch.cuda.current_device(), rec.get("start"))
     except Exception as e:
         _say_once("prefill plan: the ledger's start was not carried", e)
-    print(f"[kt-plan] {len(pts)} forwards carried from an earlier launch: {len(TABLE)} chunk sizes up to "
+    print(f"[kt-plan] {len(pts) + len(fpts)} forwards carried from an earlier launch ({len(fpts)} of windows that made "
+          f"their scratch): {len(TABLE)} chunk sizes up to "
           f"{MEASURED['max_rows']} rows at {int(_own(MEASURED['max_rows'], longest())) >> 20} MiB", flush=True)
 
 
-def _lp_cost(req) -> float:
-    """A row's logprob cost for a request that asked for its input logprobs (LP), else 0."""
-    if LP <= 0 or not getattr(req, "return_logprob", False):
-        return 0.0
+def _lp_asked(req) -> bool:
+    """The request reads input logprobs (one at least)."""
+    if not getattr(req, "return_logprob", False):
+        return False
     start = int(getattr(req, "logprob_start_len", -1) or 0)
-    n = len(getattr(req, "origin_input_ids", ()) or ())
-    return LP if 0 <= start < n - 1 else 0.0
+    return 0 <= start < len(getattr(req, "origin_input_ids", ()) or ())
+
+
+def _lp_ahead(req) -> int:
+    """The rows, in whole aligned chunks, a request runs before it reaches the first row whose logprob it reads:
+    those chunks are plain ones. 0: its next chunk reads logprobs. -1: the request reads none."""
+    if not _lp_asked(req):
+        return -1
+    return max(0, (int(req.logprob_start_len) - _remaining(req)[1]) // ALIGN * ALIGN)
+
+
+# rid -> whether the request's plan priced its chunks as ones that read input logprobs
+LPK = {}
+
+
+def _lp_cost(req) -> float:
+    """A row's logprob cost for a request whose next chunk reads input logprobs (LP), else 0."""
+    return LP if LP > 0 and _lp_ahead(req) == 0 else 0.0
+
+
+def _lp_cap(chunk: int) -> int:
+    """The chunk of a request that reads input logprobs: twice the largest such forward measured, as online_cap
+    does for the plain ones; with none measured, the smallest forward that streams (its cost is what LP is then
+    read from)."""
+    if not ONLINE:
+        return chunk
+    big = max([r for r, _, _, _ in LP_PTS] or [0])
+    return max(ALIGN, min(chunk, max(_stream_from(), 2 * big)))
 
 
 def online_cap(chunk: int) -> int:
@@ -468,6 +539,75 @@ def _no_tail(c: int, rem: int) -> int:
     return c
 
 
+def _want_over(rid, over: int) -> None:
+    """What a window's chunk takes past the plan's: the lend frees it with the chunk's own (window_want,
+    loan_bytes)."""
+    b = WIN_BASE.setdefault(rid, (WANT.get(rid), SHORT.get(rid)))
+    if b[0] is not None:
+        WANT[rid] = int(b[0]) + int(over)
+    if b[1] is not None:
+        SHORT[rid] = int(b[1]) + int(over)
+
+
+def _live_room(scheduler):
+    """The room a window's chunk has as the card stands, None when it is not read (no scheduler, not in a window,
+    KT_PREFILL_PLAN_LIVE=0). The same on every rank."""
+    live = None
+    if scheduler is not None and LIVE:
+        from sglang.srt.layers.moe import kt_lend as _kl
+
+        if _kl.STATE.get("phase") == "prefill":
+            f = _free_now(scheduler)
+            if f > 0:
+                import torch
+
+                from sglang.srt.layers.moe import kt_ledger
+
+                # with what the hot slots that stayed through the window still give when a chunk wants it
+                # (the lend takes them out on window_want): the plan's free memory has their spare in it, and
+                # read without it a window's room came out 0.5 to 1.1 GiB under what its forward then grew
+                # in (Flash-Next NVFP4 on two cards: 4.53 GiB read, 5,601 MiB grown, 11-29)
+                try:
+                    from sglang.srt.layers.moe import kt_kv_hot_lend
+
+                    hot = int(kt_kv_hot_lend.STATE.get("spare_held", 0) or 0)
+                except ImportError:
+                    hot = 0
+                f += _reduce(scheduler, [hot], low=True)[0]
+                # less what the last chunks' forwards grew past the plan's word, the most over the ranks
+                live = f - _margin() - _max_over_ranks(scheduler, kt_ledger.chunk_short(torch.cuda.current_device()))
+    return live
+
+
+def _last_rows(req, c: int, rem: int, done: int, w, scheduler) -> None:
+    """A window that runs the plan's own chunk (the last of a prompt, or a cap at it): the rows its tokens bring to
+    the card (host KV) are added to what the lend frees for the window. The plan's chunk was fitted with what the
+    plan set aside for rows; a prompt prefilled beside its own cached copy used that up in its first windows, and
+    its last one, 32,768 rows, had 518 MiB free for 664 MiB of rows while the hot slots that stood through the
+    window held the rest: 19 chunks of rows were written in host memory, where attention runs at a quarter of
+    the speed (Qwen3.5 on one card, 11-30).
+    The chunk stays the plan's. Halved when the rows looked past the room, the last windows of 131K prompts fell
+    to 3,136, 1,600 and 1,216 rows for rows that were counted at their bound, 631 to 799 MiB, where the windows
+    before had brought 96 to 192 MiB (Flash-Next NVFP4 and GGUF on one card, 11-30)."""
+    if _live_room(scheduler) is None:
+        return
+    try:
+        from sglang.srt.layers.moe import kt_kv_vmm
+    except ImportError:
+        return
+    need_of = getattr(kt_kv_vmm, "prompt_rows_need", None)
+    if need_of is None:
+        return
+    need = _max_over_ranks(scheduler, need_of(min(c, rem), getattr(req, "prefix_indices", None)))
+    bound = getattr(kt_kv_vmm, "prompt_rows_bound", None)
+    if bound is not None:  # no more than the rows of this window's tokens (the need counts the card's first rows
+        need = min(need, int(bound(min(c, rem))))  # up to them when the pages to come are not known)
+    if need <= 0:
+        return
+    budget, carry, lpc = w
+    _want_over(req.rid, max(0, int(carry + _own(c, done + min(c, rem), lpc) + need - budget)))
+
+
 def _window_chunk(req, rem: int, done: int, cap: int, scheduler=None) -> int:
     """The chunk of one window of a planned request. The plan's chunk is the one that fits at the prompt's end, where
     a row costs most (the term a row a sequence token); a window nearer the start runs more rows in the same bytes.
@@ -496,10 +636,20 @@ def _window_chunk(req, rem: int, done: int, cap: int, scheduler=None) -> int:
         if e:
             _rows_later(req, rem)
             e = None
+        elif w is not None and scheduler is not None:
+            _last_rows(req, c, rem, done, w, scheduler)
     else:
         budget, carry, lpc = w
         spare = int(e[0]) if e else 0
         bound = getattr(kt_kv_vmm, "prompt_rows_bound", None) if e else None
+        # inside a window the room is read, not derived: the ledger's free memory on the base a forward's cost is
+        # measured on, the least over the ranks, less the margin. The rows the prompt has written, what torch kept
+        # from the earlier chunks and the rows still to come are in it as they stand. Derived from the plan (the
+        # bytes its chunk was fitted to at the prompt's end, and what was left of the rows set aside), every window
+        # of a 131K prompt ran the 6,912 rows that fit at its end while the card had 3.9 GiB unused at the first
+        # chunk's peak and 1.4 GiB at the last (Flash-Next NVFP4 on one card, 11-29)
+        live = _live_room(scheduler)
+        limit = budget + spare if live is None else live
 
         def cost(x: int) -> float:
             return carry + _own(x, done + min(x, rem), lpc)
@@ -510,13 +660,27 @@ def _window_chunk(req, rem: int, done: int, cap: int, scheduler=None) -> int:
         # chunk (Flash-Next NVFP4 on one card, 11-13)
         prefix = getattr(req, "prefix_indices", None)
         need_of = getattr(kt_kv_vmm, "prompt_rows_need", lambda t, p=None: 0) if e else None
-        most = _max_over_ranks(scheduler, need_of(min(cap, rem), prefix)) if e else 0
+        if live is not None and not e:
+            # a room that was read has no row of this window in it, set aside or not: its tokens' rows come to
+            # the card at its forward (kt_kv_vmm._rows_now) out of what the chunk leaves. A prompt prefilled
+            # beside its own cached copy had 0.50 GiB set aside for rows that came to 2.4 GiB; with that used up
+            # its last window took the whole room for a chunk of 32,768 rows, 518 MiB were left for 664 MiB of
+            # rows, and 19 chunks of them were written in host memory (Qwen3.5 on one card, 11-30)
+            try:
+                from sglang.srt.layers.moe import kt_kv_vmm as _vmm
+
+                need_of = getattr(_vmm, "prompt_rows_need", None)
+                bound = getattr(_vmm, "prompt_rows_bound", None)
+            except ImportError:
+                need_of = None
+        most = _max_over_ranks(scheduler, need_of(min(cap, rem), prefix)) if need_of is not None else 0
 
         def rows(x: int) -> int:
-            return min(spare, most, int(bound(min(x, rem)))) if bound is not None else min(spare, most)
+            r = min(most, int(bound(min(x, rem)))) if bound is not None else most
+            return r if live is not None else min(spare, r)
 
         c = base
-        while c + ALIGN <= cap and c < rem and cost(c + ALIGN) + rows(c + ALIGN) <= budget + spare:
+        while c + ALIGN <= cap and c < rem and cost(c + ALIGN) + rows(c + ALIGN) <= limit:
             c += ALIGN
         n = max(1, math.ceil(rem / c))
         even = _even(rem, n)
@@ -526,25 +690,33 @@ def _window_chunk(req, rem: int, done: int, cap: int, scheduler=None) -> int:
             # most over the ranks, within what is left of the plan's share
             cap_c = int(bound(min(c, rem))) if bound is not None else spare
             need = max(0, min(spare, cap_c, _max_over_ranks(scheduler, need_of(min(c, rem), prefix))))
-            while c - ALIGN >= base and cost(c) + need > budget + spare:  # the chunk's own rows are more than `most`
+            while c - ALIGN >= base and cost(c) + need > limit:  # the chunk's own rows are more than `most`
                 c -= ALIGN
             c = _no_tail(c, rem)
-            over = max(0, int(cost(c) - budget))
             if DEBUG == "1":
                 print(f"[kt-plan] window rows for {str(rid)[:8]}: {need >> 20} MiB of {spare >> 20} MiB set aside "
-                      f"(the largest window's {most >> 20}), chunk {c} against the plan's {base}, {over >> 20} MiB past "
-                      f"its cost", flush=True)
+                      f"(the largest window's {most >> 20}), chunk {c} against the plan's {base}, "
+                      f"{max(0, int(cost(c) - budget)) >> 20} MiB past its cost", flush=True)
             if need > 0:
                 getattr(kt_kv_vmm, "prompt_rows", lambda t, b, p=None: 0)(min(c, rem), need, prefix)
                 e[0] = spare - need
                 if e[0] <= 0:
                     ROWS_LATER.pop(rid, None)
+        if live is not None:
+            # the ledger keeps what was read and what the chunk was said to cost, and checks them when its forward
+            # closes (kt_ledger.check_chunk)
+            import torch
+
+            from sglang.srt.layers.moe import kt_ledger
+
+            kt_ledger.predict_chunk(torch.cuda.current_device(), live, cost(c), min(c, rem), done + min(c, rem))
+        if DEBUG == "1" and live is not None:
+            print(f"[kt-plan] window room for {str(rid)[:8]}: read {int(live) >> 20} MiB at {done} (the plan's "
+                  f"{int(budget + spare) >> 20}), chunk {c} costs {int(cost(c)) >> 20}", flush=True)
+        if e or live is not None:
             # the lend frees what the window runs in (window_want, loan_bytes): its chunk's cost past the plan's
-            b = WIN_BASE.setdefault(rid, (WANT.get(rid), SHORT.get(rid)))
-            if b[0] is not None:
-                WANT[rid] = int(b[0]) + over
-            if b[1] is not None:
-                SHORT[rid] = int(b[1]) + over
+            # and, in a room that was read, the rows its tokens bring (those set aside came at prompt_rows above)
+            _want_over(rid, max(0, int(cost(c) + (rows(c) if live is not None and not e else 0) - budget)))
         if c != base and WIN_SAID.get(rid) != c:
             WIN_SAID[rid] = c
             print(f"[kt-prefill-plan] a window of {c} rows at {done} of {done + rem} tokens (the plan's chunk "
@@ -652,15 +824,15 @@ def _free_now(scheduler) -> int:
 
     from sglang.srt.layers.moe import kt_lend
 
-    # the ledger's free memory alone: in decode at the next window's start, in a window for its
-    # chunks. What earlier windows kept in the scratch is mapped by then and not in it, as it is not in a forward's
-    # cost; before this launch's first window has left any, what the earlier launch's left comes out (scratch_ahead). The decode-to-window step (pf_delta, or KT_PREFILL_PLAN_DELTA_MB from an earlier launch),
-    # the in-window reading and the hot lend's spare are the ledger's holders now. Before a window start has been
-    # measured: the constant (FREE)
+    # the ledger's free memory alone: in decode at the next window's start, in a window for its chunks. What
+    # earlier windows kept in the scratch is mapped by then and not in it, as it is not in a forward's cost; a
+    # size measured over more than is kept now costs the difference more (OVER). The decode-to-window step, the
+    # in-window reading and the hot lend's spare are the ledger's holders. Before a window start has been measured:
+    # the constant (FREE)
     from sglang.srt.layers.moe import kt_ledger
 
     led = kt_ledger.window_free(torch.cuda.current_device())
-    mine = -1 if led is None else max(0, int(led) - scratch_ahead())
+    mine = -1 if led is None else max(0, int(led))
     t = torch.tensor([mine], dtype=torch.int64)
     group = getattr(scheduler, "tp_cpu_group", None)
     if group is not None and torch.distributed.is_initialized():
@@ -756,6 +928,11 @@ def chunk_for(scheduler, chunk: int) -> int:
     if ONLINE:
         _carry_in(scheduler)
         _sync(scheduler)  # same on every rank
+        # what the scratch holds now, the least over the ranks: a size measured over more costs the difference more
+        k = _reduce(scheduler, [int(_lend.STATE.get("scratch_kept", 0) or 0)], low=True)[0]
+        if k != KEPT[0]:
+            KEPT[0] = k
+            _CURVE.clear()
     if ONLINE and not TABLE:
         # no plain forward measured yet (none at all, or only ones with input logprobs): the lend's own chunk
         blind = min(chunk, SAFE) if SAFE > 0 else chunk
@@ -765,17 +942,24 @@ def chunk_for(scheduler, chunk: int) -> int:
     if not _ready():
         return chunk
     capped_at = online_cap(chunk)
+    ahead = _lp_ahead(req)
+    if ahead > 0:
+        capped_at = max(ALIGN, min(capped_at, ahead))  # plain chunks, up to the first row whose logprob is read
+    elif ahead == 0:
+        capped_at = _lp_cap(capped_at)
     capped = capped_at < chunk
     chunk = capped_at
     if req is scheduler.chunked_req and req.rid in PLAN and CAPPED.get(req.rid) != PLAN[req.rid]:
         # a later chunk keeps the request's plan: with the overlap scheduler this
         # runs while the previous chunk's forward still holds its activations, so
-        # the live free memory would be low by them
-        again = rid_ahead(req.rid, rem)
+        # the live free memory would be low by them. Not where its chunks begin to read input logprobs: the
+        # plan priced plain ones
+        flip = ahead == 0 and not LPK.get(req.rid, False)
+        again = flip or rid_ahead(req.rid, rem)
         if not again:
             return _window_chunk(req, rem, done, chunk, scheduler)
     else:
-        again = False
+        again = flip = False
     from sglang.srt.layers.moe import kt_kv_prefill_lend
 
     free = _free_now(scheduler)
@@ -882,7 +1066,10 @@ def chunk_for(scheduler, chunk: int) -> int:
                                                                         "page_size", 0) or 1))
     if n > 1:
         c = min(c, _even(rem, n))
-    if again:
+    if again and flip:
+        print(f"[kt-prefill-plan] {rem} tokens left of a prompt planned in chunks of {PLAN[req.rid]}: its chunks "
+              f"read input logprobs from here, planned again", flush=True)
+    elif again:
         # only a larger chunk replaces the plan's: the plan was the careful one
         if c <= PLAN[req.rid]:
             return _window_chunk(req, rem, done, chunk, scheduler)
@@ -929,7 +1116,9 @@ def chunk_for(scheduler, chunk: int) -> int:
         ISSUED.clear()
         WIN_SAID.clear()
         AHEAD.clear()
+        LPK.clear()
     PLAN[req.rid] = c
+    LPK[req.rid] = ahead == 0
     if done + rem > longest():
         AHEAD[req.rid] = longest()
     else:
