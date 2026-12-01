@@ -36,6 +36,7 @@ TABLE = {
     "model_runner_seams": ("tier 1 09, 13-17, 21 hicache, 24-26", NEED, "load and every forward: lend, hot cache, RoPE rows"),
     "swa_pool_guard": ("tier 1 10 pool-swa-guard", NEED, "a sliding-window pool that seats no request stops the launch"),
     "swa_chunk_in_flight": ("-", NEED, "SWA eviction between a prefill's chunks"),
+    "host_tensor_nodes": ("-", OPT, "owned host tensors over the nodes of the CPU pools a rank serves"),
     "kv_vmm_region": ("tier 1 12 kv-vmm", NEED, "the KV pool on remappable memory"),
     "kv_pool_seams": ("tier 1 13 prefill-lend, 15 kv-lend-plan, 17 host-kv", NEED, "the pool configurator's part"),
     "scheduler_seams": ("tier 1 13 prefill-lend, 15 kv-lend-plan, 17 host-kv", NEED, "the scheduler's part"),

@@ -1266,6 +1266,38 @@ def _rank() -> int:
     return STATE["rank"]
 
 
+def say_host_nodes() -> None:
+    """After the load: what each NUMA node holds that the kernel cannot take back (its total less what is free and
+    less the page cache: anonymous, shared and pinned memory and the kernel's own, of every process on the node),
+    beside what the launch plan counted for this server on the node (KT_PLAN_NODE_NEED) and what is left. Read from
+    the nodes' meminfo: a rank maps its arenas more than once, and its numa_maps counts those pages each time."""
+    try:
+        import glob
+
+        plan = {}
+        for item in os.environ.get("KT_PLAN_NODE_NEED", "").split(","):
+            if ":" in item:
+                n, v = item.split(":")
+                plan[int(n)] = int(v)
+        said = []
+        for path in sorted(glob.glob("/sys/devices/system/node/node[0-9]*/meminfo"),
+                           key=lambda q: int(q.split("/node")[-1].split("/")[0])):
+            n = int(path.split("/node")[-1].split("/")[0])
+            v = {}
+            with open(path) as f:
+                for line in f:
+                    w = line.split()
+                    v[w[2].rstrip(":")] = int(w[3]) << 10
+            cache = v.get("FilePages", 0) - v.get("Shmem", 0)
+            held = v["MemTotal"] - v["MemFree"] - cache
+            said.append(f"node {n} holds {held / 2**30:.1f} of {v['MemTotal'] / 2**30:.1f} GiB"
+                        + (f" (the plan counted {plan[n] / 2**30:.0f} for this server)" if n in plan else "")
+                        + f", {v['MemFree'] / 2**30:.1f} free and {cache / 2**30:.1f} page cache")
+        _log("host memory by node after the load: " + "; ".join(said))
+    except Exception as e:  # a report: nothing depends on it
+        _log(f"host memory by node: not read ({type(e).__name__}: {e})")
+
+
 def _logprob_rows(forward_batch) -> int:
     """The rows of a forward whose input logprobs are computed: their logits are vocabulary-wide, a cost a plain
     prefill row does not have."""

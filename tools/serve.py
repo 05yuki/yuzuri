@@ -739,6 +739,15 @@ def main():
     _nodes = [q["node"] for q in plan["cpu_pools"]][: vals["pools"]]
     if len(_nodes) == vals["pools"] and "KT_NUMA_NODES" not in env:
         env["KT_NUMA_NODES"] = ",".join(str(n) for n in _nodes)
+    # a rank that serves CPU pools on nodes other than its card's: the host tensors it owns (a pinned embedding
+    # table) go over the pools' nodes in turn. On the card's node alone a 95 GiB table left that node's half of the
+    # expert arenas, which kt-kernel binds there, without 2 MiB blocks, and the load stopped in compaction
+    if "KT_HOST_TENSOR_NODES" not in env and set(_nodes) - set(plan.get("gpu_nodes") or _nodes):
+        env["KT_HOST_TENSOR_NODES"] = ",".join(str(n) for n in sorted(set(_nodes)))
+    # what the plan counted for each node (a pool's part of the arenas, a rank's own, the token table): the rank
+    # prints what the node holds after the load beside it
+    if plan.get("node_need"):
+        env["KT_PLAN_NODE_NEED"] = ",".join(f"{n}:{v}" for n, v in plan["node_need"].items())
     manifest = {"profile": prof["name"], "command": cmd, "features": feat_on,
                 "env": {k: v for k, v in env.items() if k.startswith(("KT_", "SGLANG_", "CUDA_", "OMP_", "NCCL_", "TORCH"))},
                 "plan": plan, "host": {k: host[k] for k in ("hostname", "kernel", "driver", "cuda_toolkit")}, "packages": {}}

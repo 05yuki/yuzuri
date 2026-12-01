@@ -6,7 +6,7 @@ The launcher sets what a run needs. A variable here is a switch for a measuremen
 
 Default is the value the code falls back to. A dash means the code only checks whether it is set, or takes the default from elsewhere.
 
-310 names.
+312 names.
 
 ## KT_
 
@@ -104,6 +104,7 @@ Default is the value the code falls back to. A dash means the code only checks w
 | `KT_HOST_KV_MAX_BLOCKS` | `"1024"` | kt_kv_vmm.py |
 | `KT_HOST_KV_NODE_RESERVE_MB` | `"16384"` | kt_kv_vmm.py |
 | `KT_HOST_KV_PLACE` | `"after-extend"` | kt_kv_vmm.py |
+| `KT_HOST_TENSOR_NODES` | `""` | host_tensor_nodes.py |
 | `KT_HOT_ASYNC` | `"1"` | kt_hot_cache.py |
 | `KT_HOT_BANKS` | `"auto"` | kt_hot_cache.py |
 | `KT_HOT_CHECK` | - | kt_ep_methods.py |
@@ -200,6 +201,7 @@ Default is the value the code falls back to. A dash means the code only checks w
 | `KT_NVFP4_DECODE_G2` | `"16,4"` | kt_nvfp4_decode.py |
 | `KT_NVFP4_DECODE_ROWS` | `"4"` | kt_nvfp4_decode.py |
 | `KT_NVFP4_STREAM_W16` | `"0"` | kt_stream_prefill_nvfp4.py |
+| `KT_PLAN_NODE_NEED` | `""` | kt_lend.py |
 | `KT_PREFILL_KV_LEND` | `"0"` | kt_kv_prefill_lend.py |
 | `KT_PREFILL_KV_LEND_CHECK` | `"0"` | kt_kv_prefill_lend.py |
 | `KT_PREFILL_KV_LEND_FORCE` | `"0"` | kt_prefill_plan.py |

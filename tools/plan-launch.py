@@ -135,14 +135,56 @@ def plan(host, model, a):
     # the experts' arenas are bound to their pools' nodes: when the ranks' nodes hold less RAM than the experts take
     # (one card on a two-socket machine, 269 GiB of experts against a 251 GiB node: the kernel killed the rank at
     # 230 GiB, 11-17), the other usable nodes carry pools as well, in node order, until the experts fit
-    held = lambda: sum(by_node[q["node"]]["mem_total"] for q in pools) * 0.9
-    for x in usable:
-        if not e or ram_need <= held():
-            break
-        if x["node"] not in {q["node"] for q in pools}:
+    # Each node on its own, not the nodes' sum: kt-kernel splits the arenas evenly over the pools and binds each part
+    # to its pool's node, and a rank's own host memory (--host-reserve-gb, --host-extra-gb) is on its card's node
+    # beside that part. Four nodes of 198 GiB, one card, 269 GiB of experts passed "269 <= 0.9 x 396" with two
+    # pools; the card's node then had 135 GiB of arenas and the rank's own to hold and the kernel killed the rank
+    # at arena page faults (12-01). The token table is the ranks' unless the pools reach past the ranks' nodes,
+    # where it goes over the pools' nodes in turn (hooks/host_tensor_nodes.py).
+    rank_nodes = [(by_node.get(g["numa_node"]) or usable[0])["node"] for g in ranks]
+    own_rank = (a.host_reserve_gb + a.host_extra_gb) * GiB / max(1, len(rank_nodes))
+
+    def node_room(x):
+        return 0.9 * x["mem_total"] - x.get("mem_held", x.get("mem_kernel", 0)) - x.get("watermark_high", 0)
+
+    def node_need(ps):
+        on = [q["node"] for q in ps]
+        spread = bool(set(on) - set(rank_nodes))
+        need = {}
+        for n in set(on) | set(rank_nodes):
+            v = held_times * e["bytes_total"] / len(on) if e and n in on else 0.0
+            v += own_rank * rank_nodes.count(n)
+            if table:
+                v += table / len(on) if spread and n in on else (0.0 if spread else table * rank_nodes.count(n) / len(rank_nodes))
+            need[n] = v
+        return need
+
+    def short(ps):
+        need = node_need(ps)
+        return {n: v - node_room(by_node[n]) for n, v in need.items() if n in by_node and v > node_room(by_node[n])}
+
+    # kt-kernel takes a pool count that divides the experts' intermediate size
+    inter = int(c.get("moe_intermediate_size") or 0)
+    if e and short(pools):
+        first = [dict(q) for q in pools]
+        for x in usable:
+            if x["node"] in {q["node"] for q in pools}:
+                continue
             pools.append({"node": x["node"], "threads": max(4, x["physical_cores"] - 2),
                           "ram_free": x["mem_free"], "page_cache": x["file_pages"]})
-            notes.append(f"the experts take {ram_need / GiB:.0f} GiB of RAM, more than the ranks' nodes hold: node {x['node']} carries a CPU pool as well")
+            if inter and inter % len(pools):
+                continue
+            if not short(pools):
+                break
+        if short(pools) or (inter and inter % len(pools)):
+            # no set of nodes holds it: the pools stay the ranks' and the expert cache below (or the stop) answers
+            pools = first
+        else:
+            need = node_need(pools)
+            notes.append(f"the experts take {ram_need / GiB:.0f} GiB of RAM, and with the ranks' own "
+                         f"{own_rank / GiB:.0f} GiB a rank that is more than the ranks' nodes hold: CPU pools on nodes "
+                         f"{[q['node'] for q in pools]}, "
+                         + ", ".join(f"node {n} {need[n] / GiB:.0f} of {node_room(by_node[n]) / GiB:.0f} GiB" for n in sorted(need)))
     # the memory this server may take: its usable nodes, under the cgroup's limit when there is one
     # less what is held there now and cannot be reclaimed (mem_held: the kernel's own, and another server's
     # arenas, pinned buffers and anonymous memory when this one starts beside it)
@@ -174,7 +216,7 @@ def plan(host, model, a):
     # The server's own share: --host-reserve-gb (dense weights' host copies, pinned streamer buffers, host KV,
     # Python) and what the caller says it adds (--host-extra-gb: HiCache, a model's own tables)
     cache, repack = 0, False
-    if e and not stop and ram_need + park_host > ram_usable * 0.9:
+    if e and not stop and (ram_need + park_host > ram_usable * 0.9 or short(pools)):
         # and what no process can fill: the kernel's own memory on those nodes and their zones' high watermarks.
         # A cache sized to the last byte leaves the node at its low watermark with nothing reclaimable (shared and
         # pinned memory, no swap), and the next allocation there is an out-of-memory kill
@@ -230,7 +272,7 @@ def plan(host, model, a):
             # without the package's pool (kv-vmm, host KV off): the tokens of KV the card itself holds, and SGLang's
             # static share of the card that leaves the graphs and the decode's free memory
             "card_context": max(4096, min(a.context, fit)), "card_fraction": round(budget / vram, 3), "kv_bytes_per_token": kv_tok, "kv_dtype": a.kv_dtype, "mamba_slots": a.mamba_slots, "chunk": chunk,
-            "cpu_pools": pools, "threads": threads, "expert_cache_bytes": cache, "expert_cache_iq1m_copy": repack, "ram_usable": ram_usable, "ram_held_now": held_now, "ram_need_experts_ple": ram_need, "ram_park_host": park_host, "table_in_file": bool(a.table_in_file), "stop": stop, "notes": notes}
+            "cpu_pools": pools, "node_need": {str(n): int(v) for n, v in sorted(node_need(pools).items())}, "threads": threads, "expert_cache_bytes": cache, "expert_cache_iq1m_copy": repack, "ram_usable": ram_usable, "ram_held_now": held_now, "ram_need_experts_ple": ram_need, "ram_park_host": park_host, "table_in_file": bool(a.table_in_file), "stop": stop, "notes": notes}
 
 
 def table(p):
