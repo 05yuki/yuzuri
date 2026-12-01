@@ -26,6 +26,13 @@ def _method(marlin):
             if self.runner.config.gemm1_alpha is not None:
                 raise RuntimeError("SGLANG_MXFP4_MOE_FP32: gemm1_alpha (GPT-OSS SwiGLU) is not supported")
             layer._dsv4_mxfp4_backend = "mxfp4_fp32"
+            # the kernels' E2M1 table for this card, made here: made at the first forward it is a host-to-device copy,
+            # which a first forward inside CUDA graph capture cannot do
+            w = getattr(layer, "w13_weight", None)
+            if w is not None and w.is_cuda:
+                from sglang.srt.layers.moe.mxfp4_fp32_moe import _e2m1_pair_lut
+
+                _e2m1_pair_lut(w.device)
 
         def apply(self, layer, dispatch_output):
             from sglang.srt.layers.moe.mxfp4_fp32_moe import mxfp4_fp32_moe
