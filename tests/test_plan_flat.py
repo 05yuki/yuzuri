@@ -205,5 +205,66 @@ class PlannedAgain(unittest.TestCase):
         self.assertFalse(m.rid_ahead("q", 128000))
 
 
+class FakePrefixAndNodeHeadroom(unittest.TestCase):
+    def test_fake_prefix_rid_parsing(self):
+        m = plan()
+
+        class Req:
+            def __init__(self, rid):
+                self.rid = rid
+
+        self.assertEqual(m._probe_rows(Req("kt-probe-up-fake-114688")), 0)
+        self.assertEqual(m._fake_prefix_len(Req("kt-probe-up-fake-114688")), 114688)
+        self.assertEqual(m._probe_rows(Req("kt-probe-8192-fake-122880")), 8192)
+        self.assertEqual(m._fake_prefix_len(Req("kt-probe-8192-fake-122880")), 122880)
+        self.assertEqual(m._fake_prefix_len(Req("kt-probe-4096-0")), 0)
+        self.assertEqual(m._fake_prefix_len(Req("normal-req")), 0)
+
+    def test_seed_fake_prefix_skips_mamba_and_disabled(self):
+        m = plan()
+
+        class FakeTree:
+            def __init__(self, mamba=False, disable=False):
+                self.disable = disable
+                self._mamba = mamba
+                self.page_size = 16
+
+            def supports_mamba(self):
+                return self._mamba
+
+        class FakeAlloc:
+            def available_size(self):
+                return 200000
+
+        class FakeSched:
+            def __init__(self, tree):
+                self.tree_cache = tree
+                self.token_to_kv_pool_allocator = FakeAlloc()
+
+        class FakeReq:
+            def __init__(self, rid, n):
+                self.rid = rid
+                self.origin_input_ids = list(range(n))
+
+        self.assertEqual(m._seed_fake_prefix(FakeSched(FakeTree(mamba=True)), FakeReq("kt-probe-4096-fake-8192", 12288)), 0)
+        self.assertEqual(m._seed_fake_prefix(FakeSched(FakeTree(disable=True)), FakeReq("kt-probe-4096-fake-8192-d", 12288)), 0)
+
+    def test_node_headroom_caps_chunk_when_tight(self):
+        m = plan()
+        m.NODE_MARGIN = 4 << 30
+        m.NODE_SKEW = 1.0
+        m.NODE_STATE.update({"per_row": 0.0, "peak_bytes": 0, "peak_rows": 0})
+        # Observed 1 MiB/row host-node growth (8 GiB for 8192 rows)
+        m.observe_node_window(8192, 8 << 30)
+        self.assertAlmostEqual(m.NODE_STATE["per_row"], float(1 << 20))
+        # Ample headroom (20 GiB avail - 4 GiB margin = 16 GiB room): 8192 rows untouched
+        self.assertEqual(m._node_cap(None, 8192, avail_override=20 << 30), 8192)
+        # Tight headroom (8 GiB avail - 4 GiB margin = 4 GiB room): capped to 4096 rows
+        self.assertEqual(m._node_cap(None, 8192, avail_override=8 << 30), 4096)
+        # With skew=2.0: 4 GiB room / (2 MiB/row) = 2048 rows
+        m.NODE_SKEW = 2.0
+        self.assertEqual(m._node_cap(None, 8192, avail_override=8 << 30), 2048)
+
+
 if __name__ == "__main__":
     unittest.main()

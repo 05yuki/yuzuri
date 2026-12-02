@@ -129,21 +129,76 @@ def _install(m):
             for n, (size, chunk) in enumerate(((a, a), (2 * a, 2 * a), (3 * a, a))):
                 logger.info("Prefill plan: a probe of %d tokens in chunks of %d", size, chunk)
                 await one(size, f"kt-probe-{chunk}-{n}")
-            # then prompts the plan chunks as it chunks any (its rows, the sliding-window pages it maps back), each
-            # allowed one doubling past the largest window measured (kt_prefill_plan.online_cap, the name asks for
-            # it): three chunks' length each, so a size's first window and two later ones are measured. Up to the
-            # chunk ceiling, and no longer than the launch has taken so far
-            n, chunk = 0, 4 * a
-            while chunk <= ceiling and 3 * chunk <= limit:
-                if time.time() - t0 + 2 * last > budget:
-                    logger.info("Prefill plan: stopped before a probe of %d tokens (the launch took %.0f s)", 3 * chunk,
-                                budget)
-                    break
-                logger.info("Prefill plan: a probe of %d tokens, its chunks up to %d", 3 * chunk, chunk)
-                t1 = time.time()
-                await one(3 * chunk, f"kt-probe-up-{n}")
-                last = time.time() - t1
-                n, chunk = n + 1, 2 * chunk
+            # With KT_PREFILL_PLAN_FAKE_PREFIX=1 (default) on non-Mamba models, seed a zero-filled KV prefix into the
+            # prefix cache and measure the trailing window at the end of the context (DeepInfer profile_run style)
+            # instead of running multi-chunk prompts from 0. Using `kt-probe-up-fake-<prefix>` lets kt_prefill_plan
+            # size the trailing chunk against real free VRAM so it cannot OOM the scheduler worker.
+            def _has_mamba() -> bool:
+                mc = getattr(tokenizer_manager, "model_config", None)
+                if mc is not None:
+                    if getattr(mc, "is_hybrid", False) or getattr(mc, "is_hybrid_gdn", False):
+                        return True
+                    hf = getattr(mc, "hf_config", None)
+                    if hf is not None:
+                        tc = getattr(hf, "text_config", hf)
+                        ltypes = getattr(tc, "layer_types", None) or []
+                        if any("linear" in str(t).lower() or "mamba" in str(t).lower() for t in ltypes):
+                            return True
+                        if "mamba" in str(getattr(hf, "model_type", "")).lower():
+                            return True
+                return False
+
+            fake_prefix = os.environ.get("KT_PREFILL_PLAN_FAKE_PREFIX", "1") == "1"
+            align = max(1, int(os.environ.get("KT_PREFILL_PLAN_ALIGN", "1024") or 1024))
+            fake_done = False
+            if fake_prefix and not _has_mamba() and ceiling >= 4 * a:
+                fake_ctx_env = int(os.environ.get("KT_PREFILL_PLAN_FAKE_CTX", "0") or 0)
+                base_prefix = fake_ctx_env if fake_ctx_env > 0 else 16384
+                base_prefix = max(align, (base_prefix // align) * align)
+                max_tail = min(ceiling, 16384)
+                n, tail = 0, 4 * a
+                while tail <= max_tail and tail <= limit:
+                    if time.time() - t0 + 2 * last > budget:
+                        logger.info("Prefill plan: stopped before fake-prefix probe of %d tail tokens (budget %.0f s)",
+                                    tail, budget)
+                        break
+                    prefix = min(base_prefix, max(0, ((limit - tail) // align) * align))
+                    if prefix <= 0:
+                        break
+                    rid = f"kt-probe-up-fake-{prefix}-{n}"
+                    logger.info(
+                        "Prefill plan: 1-shot fake-prefix probe of %d tail tokens at seq=%d (prefix=%d)",
+                        tail,
+                        prefix + tail,
+                        prefix,
+                    )
+                    t1 = time.time()
+                    try:
+                        await one(prefix + tail, rid)
+                        last = time.time() - t1
+                        fake_done = True
+                    except Exception as e:
+                        logger.info("Prefill plan: fake-prefix probe failed (%s), falling back to ladder", e)
+                        try:
+                            await tokenizer_manager.flush_cache()
+                        except Exception:
+                            pass
+                        fake_done = False
+                        break
+                    n, tail = n + 1, 2 * tail
+            if not fake_done:
+                # fallback ladder: prompts the plan chunks as it chunks any, up to the chunk ceiling
+                n, chunk = 0, 4 * a
+                while chunk <= ceiling and 3 * chunk <= limit:
+                    if time.time() - t0 + 2 * last > budget:
+                        logger.info("Prefill plan: stopped before a probe of %d tokens (the launch took %.0f s)", 3 * chunk,
+                                    budget)
+                        break
+                    logger.info("Prefill plan: a probe of %d tokens, its chunks up to %d", 3 * chunk, chunk)
+                    t1 = time.time()
+                    await one(3 * chunk, f"kt-probe-up-{n}")
+                    last = time.time() - t1
+                    n, chunk = n + 1, 2 * chunk
         logger.info("Prefill plan: %.0f s", time.time() - t0)
 
 

@@ -72,6 +72,16 @@ DEBUG = os.environ.get("KT_PREFILL_PLAN_DEBUG", "")
 # rows that fit in the room left after the chunk and let the rest stay in host memory (host KV) instead of shrinking
 # the chunk. Set to 0 to reserve prompt KV rows before sizing the chunk.
 HOST_KV_AFTER = os.environ.get("KT_PREFILL_PLAN_HOST_KV_AFTER", "1") == "1"
+# KT_PREFILL_PLAN_FAKE_PREFIX=1 (default): warmup prefill_plan seeds a zero-filled fake KV prefix into the prefix cache
+# and measures a single chunk at the tail of the context in one forward instead of running a full prompt from 0.
+FAKE_PREFIX = os.environ.get("KT_PREFILL_PLAN_FAKE_PREFIX", "1") == "1"
+# KT_PREFILL_PLAN_NODE_MARGIN_GIB: host NUMA node free+reclaimable headroom (GiB) kept untouched when sizing a window
+# against observed per-row host-node growth (0 disables node-headroom capping).
+NODE_MARGIN = int(float(os.environ.get("KT_PREFILL_PLAN_NODE_MARGIN_GIB", "4.0")) * (1 << 30))
+# KT_PREFILL_PLAN_NODE_SKEW: multiplier on observed per-row host-node growth (e.g. 1.5-1.8 for skewed MoE routing).
+NODE_SKEW = float(os.environ.get("KT_PREFILL_PLAN_NODE_SKEW", "1.0"))
+NODE_STATE = {"per_row": 0.0, "peak_bytes": 0, "peak_rows": 0}
+_FAKE_SEEDED = set()
 
 TABLE = {}  # rows -> [(sequence, bytes grown)] by sequence, one forward size each: what the cost reads (_effective)
 # The forwards as measured, in two tables. A window that starts with nothing kept in the scratch has to make it, and
@@ -265,7 +275,7 @@ def _said(rows, seq, grown, kept) -> None:
 
 
 def _probe_rows(req) -> int:
-    """The chunk a warmup's probe asks for by its name (kt-probe-<rows>-<n>): windows of known sizes and ends."""
+    """The chunk a warmup's probe asks for by its name (kt-probe-<rows>-<n> or kt-probe-<rows>-fake-<prefix>)."""
     rid = str(getattr(req, "rid", "") or "")
     if not rid.startswith("kt-probe-"):
         return 0
@@ -273,6 +283,202 @@ def _probe_rows(req) -> int:
         return int(rid.split("-")[2])
     except (IndexError, ValueError):
         return 0
+
+
+def _fake_prefix_len(req) -> int:
+    """The fake zero-KV prefix length requested by kt-probe-up-fake-<prefix> (or kt-probe-<rows>-fake-<prefix>)."""
+    rid = str(getattr(req, "rid", "") or "")
+    parts = rid.split("-")
+    if len(parts) >= 5 and parts[0] == "kt" and parts[1] == "probe" and parts[3] == "fake":
+        try:
+            return max(0, int(parts[4]))
+        except ValueError:
+            return 0
+    return 0
+
+
+def _seed_fake_prefix(scheduler, req) -> int:
+    """Seed a zero-filled KV prefix into scheduler.tree_cache for a 1-shot fake-prefix probe.
+
+    Allocates `prefix` KV slots from `token_to_kv_pool_allocator` (spanning GPU + host KV via kt_kv_vmm),
+    zeros those slots when accessible, and inserts the prefix token IDs into `tree_cache` so `match_kv_cache`
+    skips computing the prefix and runs only the trailing chunk at `seq = prefix + chunk`.
+    Returns the seeded prefix length (0 if skipped / unsupported, e.g. Mamba or disabled prefix cache).
+    """
+    if not FAKE_PREFIX:
+        return 0
+    prefix = _fake_prefix_len(req)
+    if prefix <= 0:
+        return 0
+    rid = str(getattr(req, "rid", "") or "")
+    if rid in _FAKE_SEEDED:
+        return 0
+    _FAKE_SEEDED.add(rid)
+    if len(_FAKE_SEEDED) > 64:
+        _FAKE_SEEDED.clear()
+        _FAKE_SEEDED.add(rid)
+    tree_cache = getattr(scheduler, "tree_cache", None)
+    alloc = getattr(scheduler, "token_to_kv_pool_allocator", None)
+    if tree_cache is None or alloc is None or getattr(tree_cache, "disable", False):
+        return 0
+    if getattr(tree_cache, "supports_mamba", lambda: False)():
+        return 0
+    ids = getattr(req, "origin_input_ids", None)
+    if not ids or len(ids) <= 1:
+        return 0
+    chunk = _probe_rows(req) or ALIGN
+    page_size = max(1, int(getattr(tree_cache, "page_size", 1) or 1))
+    avail = int(getattr(alloc, "available_size", lambda: 0)())
+    # Clamp fake prefix to GPU-resident KV slots so the probe never reads host-RAM KV over PCIe.
+    card_cap = None
+    try:
+        import torch as _torch
+        from sglang.srt.layers.moe import kt_kv_vmm as _vmm
+
+        if _torch.cuda.is_available():
+            card_cap = _vmm._card_tokens(_torch.cuda.current_device())
+    except Exception:
+        card_cap = None
+    max_prefix = min(prefix, len(ids) - 1, max(0, avail - chunk - 256))
+    if card_cap is not None and card_cap > 0:
+        tail_est = max(chunk, len(ids) - prefix)
+        max_prefix = min(max_prefix, max(0, int(card_cap) - tail_est - 256))
+    prefix = (max_prefix // page_size) * page_size
+    if prefix <= 0:
+        return 0
+    try:
+        swa_evicted = 0
+        if hasattr(alloc, "full_attn_allocator") and hasattr(alloc, "swa_attn_allocator"):
+            kv_indices = alloc.full_attn_allocator.alloc(prefix)
+            if kv_indices is None or len(kv_indices) < prefix:
+                return 0
+            kv_indices = kv_indices[:prefix]
+            swa_keep = min(prefix, max(page_size, ((2048 + page_size - 1) // page_size) * page_size))
+            swa_indices = alloc.swa_attn_allocator.alloc(swa_keep)
+            if swa_indices is None or len(swa_indices) < swa_keep:
+                alloc.full_attn_allocator.free(kv_indices)
+                return 0
+            swa_indices = swa_indices[:swa_keep]
+            swa_evicted = max(0, prefix - swa_keep)
+            if hasattr(alloc, "clear_full_to_swa_mapping") and swa_evicted > 0:
+                alloc.clear_full_to_swa_mapping(kv_indices[:swa_evicted])
+            if hasattr(alloc, "set_full_to_swa_mapping"):
+                alloc.set_full_to_swa_mapping(kv_indices[swa_evicted:], swa_indices)
+        else:
+            kv_indices = alloc.alloc(prefix)
+            if kv_indices is None or len(kv_indices) < prefix:
+                return 0
+            kv_indices = kv_indices[:prefix]
+        kv_pool = getattr(alloc, "get_kvcache", lambda: None)()
+        if kv_pool is not None:
+            for attr in ("k_buffer", "v_buffer", "kv_buffer"):
+                bufs = getattr(kv_pool, attr, None)
+                if isinstance(bufs, (list, tuple)):
+                    for b in bufs:
+                        if b is not None and hasattr(b, "index_fill_"):
+                            try:
+                                b[kv_indices] = 0
+                            except Exception:
+                                break
+        from array import array
+        from sglang.srt.mem_cache.base_prefix_cache import InsertParams
+        from sglang.srt.mem_cache.radix_cache import RadixKey
+
+        key_ids = ids[:prefix] if isinstance(ids, array) else array("q", ids[:prefix])
+        params = InsertParams(key=RadixKey(key_ids), value=kv_indices)
+        if swa_evicted > 0 and hasattr(params, "set_evicted_seqlen"):
+            for comp in getattr(getattr(tree_cache, "tree_core", None), "components", None) or ():
+                if hasattr(comp, "sliding_window_size") and hasattr(comp, "component_type"):
+                    params.set_evicted_seqlen(comp.component_type, swa_evicted)
+        tree_cache.insert(params)
+        if DEBUG == "1":
+            print(f"[kt-plan] seeded fake zero-KV prefix of {prefix} tokens for {rid}", flush=True)
+        return prefix
+    except Exception as e:
+        _say_once("prefill plan: fake zero-KV prefix was not seeded", e)
+        return 0
+
+
+def _plan_nodes() -> list[int]:
+    """NUMA nodes used by this server (from KT_PLAN_NODE_NEED, or all online nodes)."""
+    nodes = []
+    for item in os.environ.get("KT_PLAN_NODE_NEED", "").split(","):
+        if ":" in item:
+            try:
+                nodes.append(int(item.split(":")[0]))
+            except ValueError:
+                pass
+    if nodes:
+        return sorted(set(nodes))
+    import glob
+
+    for path in glob.glob("/sys/devices/system/node/node[0-9]*/meminfo"):
+        try:
+            nodes.append(int(path.split("/node")[-1].split("/")[0]))
+        except ValueError:
+            pass
+    return sorted(set(nodes))
+
+
+def _node_avail_bytes(nodes=None) -> int:
+    """Minimum free + reclaimable page-cache bytes across the server's NUMA nodes (0 if unreadable)."""
+    if NODE_MARGIN <= 0:
+        return 0
+    ns = _plan_nodes() if nodes is None else list(nodes)
+    if not ns:
+        return 0
+    lowest = None
+    for n in ns:
+        path = f"/sys/devices/system/node/node{n}/meminfo"
+        try:
+            v = {}
+            with open(path) as f:
+                for line in f:
+                    w = line.split()
+                    if len(w) >= 4:
+                        v[w[2].rstrip(":")] = int(w[3]) << 10
+            if "MemFree" not in v:
+                continue
+            reclaim = max(0, v.get("FilePages", 0) - v.get("Shmem", 0))
+            avail = v["MemFree"] + reclaim
+            lowest = avail if lowest is None else min(lowest, avail)
+        except OSError:
+            continue
+    return int(lowest or 0)
+
+
+def observe_node_window(rows: int, node_used: int) -> None:
+    """Record host-node memory consumed during a prefill window (peak per-row growth)."""
+    if rows <= 0 or node_used <= 0:
+        return
+    per_row = float(node_used) / float(rows)
+    if per_row > NODE_STATE["per_row"]:
+        NODE_STATE["per_row"] = per_row
+    if node_used > NODE_STATE["peak_bytes"]:
+        NODE_STATE["peak_bytes"] = int(node_used)
+        NODE_STATE["peak_rows"] = int(rows)
+
+
+def _node_cap(scheduler, cap: int, avail_override: int | None = None) -> int:
+    """Cap `cap` against live NUMA node headroom and observed per-row host-node growth."""
+    if NODE_MARGIN <= 0 or cap <= ALIGN:
+        return cap
+    per_row = NODE_STATE["per_row"] * max(1.0, NODE_SKEW)
+    if per_row <= 0.0:
+        return cap
+    avail = _node_avail_bytes() if avail_override is None else int(avail_override)
+    if avail <= 0:
+        return cap
+    if scheduler is not None and avail_override is None:
+        avail = _reduce(scheduler, [avail], low=True)[0]
+    room = max(0, avail - NODE_MARGIN)
+    if room >= cap * per_row:
+        return cap
+    fit = max(ALIGN, (int(room / per_row) // ALIGN) * ALIGN)
+    if fit < cap and DEBUG == "1":
+        print(f"[kt-plan] node headroom cap: {fit} rows (avail={avail >> 20} MiB, "
+              f"margin={NODE_MARGIN >> 20} MiB, per_row={per_row / 1024:.1f} KiB)", flush=True)
+    return min(cap, fit)
 
 
 def _fold(rows, seq, grown, lp_rows, kept=None) -> None:
@@ -951,6 +1157,7 @@ def chunk_for(scheduler, chunk: int) -> int:
     if req is None:
         return chunk
     if req is not scheduler.chunked_req:
+        _seed_fake_prefix(scheduler, req)
         # a queued request: the prefix the radix cache already holds is not work
         # (the same read-only match the scheduling policy makes; the adder
         # matches again when it takes the request)
@@ -1002,6 +1209,7 @@ def chunk_for(scheduler, chunk: int) -> int:
         capped_at = max(ALIGN, min(capped_at, ahead))  # plain chunks, up to the first row whose logprob is read
     elif ahead == 0:
         capped_at = _lp_cap(capped_at)
+    capped_at = _node_cap(scheduler, capped_at)
     capped = capped_at < chunk
     chunk = capped_at
     if req is scheduler.chunked_req and req.rid in PLAN and CAPPED.get(req.rid) != PLAN[req.rid]:

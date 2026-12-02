@@ -6,7 +6,7 @@ The launcher sets what a run needs. A variable here is a switch for a measuremen
 
 Default is the value the code falls back to. A dash means the code only checks whether it is set, or takes the default from elsewhere.
 
-313 names.
+317 names.
 
 ## KT_
 
@@ -201,7 +201,7 @@ Default is the value the code falls back to. A dash means the code only checks w
 | `KT_NVFP4_DECODE_G2` | `"16,4"` | kt_nvfp4_decode.py |
 | `KT_NVFP4_DECODE_ROWS` | `"4"` | kt_nvfp4_decode.py |
 | `KT_NVFP4_STREAM_W16` | `"0"` | kt_stream_prefill_nvfp4.py |
-| `KT_PLAN_NODE_NEED` | `""` | kt_lend.py |
+| `KT_PLAN_NODE_NEED` | `""` | kt_lend.py, kt_prefill_plan.py |
 | `KT_PREFILL_KV_LEND` | `"0"` | kt_kv_prefill_lend.py |
 | `KT_PREFILL_KV_LEND_CHECK` | `"0"` | kt_kv_prefill_lend.py |
 | `KT_PREFILL_KV_LEND_FORCE` | `"0"` | kt_prefill_plan.py |
@@ -234,10 +234,14 @@ Default is the value the code falls back to. A dash means the code only checks w
 | `KT_PREFILL_PLAN_COST` | `""` | kt_prefill_plan.py |
 | `KT_PREFILL_PLAN_DEBUG` | `""` | kt_prefill_plan.py |
 | `KT_PREFILL_PLAN_DELTA_MB` | `"0"` | kt_prefill_plan.py |
+| `KT_PREFILL_PLAN_FAKE_CTX` | `"0"` | warmup_prefill.py |
+| `KT_PREFILL_PLAN_FAKE_PREFIX` | `"1"` | kt_prefill_plan.py, warmup_prefill.py |
 | `KT_PREFILL_PLAN_FREE_MB` | `"0"` | kt_prefill_plan.py |
 | `KT_PREFILL_PLAN_HOST_KV_AFTER` | `"1"` | kt_prefill_plan.py |
 | `KT_PREFILL_PLAN_LIVE` | `"1"` | kt_prefill_plan.py |
 | `KT_PREFILL_PLAN_MARGIN_MB` | - | kt_prefill_plan.py |
+| `KT_PREFILL_PLAN_NODE_MARGIN_GIB` | `"4.0"` | kt_prefill_plan.py |
+| `KT_PREFILL_PLAN_NODE_SKEW` | `"1.0"` | kt_prefill_plan.py |
 | `KT_PREFILL_PLAN_ROW_KB` | `"0"` | kt_prefill_plan.py |
 | `KT_PREFILL_PLAN_SAFE` | `"0"` | kt_kv_prefill_lend.py, kt_lend.py, kt_prefill_plan.py, kt_stream_threshold.py, warmup_prefill.py |
 | `KT_PREFILL_PLAN_TAIL_STEPS` | `"2" if _GGUF else "0"` | kt_prefill_plan.py |

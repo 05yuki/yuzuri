@@ -1370,9 +1370,16 @@ def _logprob_rows(forward_batch) -> int:
 def _fw_open(rows: int, seq: int, lp: int = 0) -> None:
     dev = STATE["device"]
     torch.cuda.reset_peak_memory_stats(dev)
+    na0 = 0
+    try:
+        from sglang.srt.layers.moe import kt_prefill_plan
+
+        na0 = kt_prefill_plan._node_avail_bytes()
+    except Exception:
+        pass
     # where this forward starts
     STATE["fw"] = {"rows": int(rows), "seq": int(seq), "lp": int(lp), "r0": torch.cuda.memory_reserved(dev),
-                   "a0": torch.cuda.memory_allocated(dev)}
+                   "a0": torch.cuda.memory_allocated(dev), "na0": int(na0)}
 
 
 def _fw_close() -> None:
@@ -1400,6 +1407,11 @@ def _fw_close() -> None:
                                        int(alloc - STATE.get("pf_abase", 0) + STATE.get("kept_at_start", 0)),
                                        int(STATE.get("to_prefill", 0)), fw.get("lp", 0),
                                        kept=int(STATE.get("kept_at_start", 0)))
+        na0 = int(fw.get("na0", 0) or 0)
+        if na0 > 0:
+            na1 = kt_prefill_plan._node_avail_bytes()
+            if 0 < na1 < na0:
+                kt_prefill_plan.observe_node_window(fw["rows"], na0 - na1)
         from sglang.srt.layers.moe import kt_ledger
 
         # on the base the plan prices a chunk on: without what earlier windows left in the scratch
