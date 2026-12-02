@@ -47,7 +47,7 @@ def _install(m):
     async def prefill_plan(disaggregation_mode: str, tokenizer_manager):
         """A setup's first launch: the prefill plan (kt_prefill_plan) has no forwards of an earlier launch to plan the
         first window from. Fresh prompts before the server reports ready, each twice the last, from two of the first
-        chunk (KT_PREFILL_PLAN_SAFE) to two of the chunk ceiling (KT_PREFILL_LEND_MAX_CHUNK): the plan measures its
+        chunk (KT_PREFILL_PLAN_SAFE) to the chunk ceiling (KT_PREFILL_LEND_MAX_CHUNK): the plan measures its
         chunks on them, equal chunks along one sequence among them, and leaves them to the next launch in the lend's hint
         file. No longer than the launch has taken so far (the next prompt is skipped when twice the last one's time would
         pass that), and the prompts leave the cache after."""
@@ -76,11 +76,13 @@ def _install(m):
             budget = 600.0
         rng = np.random.default_rng(1)
 
-        def request(size: int, new: int) -> GenerateReqInput:
+        def request(size: int, new: int, rid=None) -> GenerateReqInput:
             r = GenerateReqInput(
                 input_ids=rng.integers(1000, 2**16, size=[size]).tolist(),
                 sampling_params={"max_new_tokens": new, "temperature": 0.0},
             )
+            if rid:
+                r.rid = rid
             if disaggregation_mode != "null":
                 r.bootstrap_room = 0
                 r.bootstrap_host = FAKE_BOOTSTRAP_HOST
@@ -93,11 +95,15 @@ def _install(m):
             pass
         t0, last = time.time(), 0.0
 
-        async def one(size: int) -> None:
+        async def one(size: int, rid=None) -> None:
             """A prompt alone in the pool, as a served one is: read to its end, then out of the cache. Left in, the
             ladder's prompts stacked up (4,096 to 65,536: 127K tokens held) and the later ones wrote their KV past the
             card's rows, in host memory (a 1M pool, 11-11: 8 forwards)."""
-            async for _ in tokenizer_manager.generate_request(request(size, 1), None):
+            # two tokens: the second is a decode step, after which the lend keeps the scratch its window made, as it
+            # does between served prompts. With one token every probe's windows made their scratch, and a served
+            # prompt's windows (which find it kept) were priced from them: Gemma 4 26B's 35K prompt ran 2,389 tok/s
+            # against 2,908 (12-02)
+            async for _ in tokenizer_manager.generate_request(request(size, 2, rid), None):
                 pass
             try:
                 await tokenizer_manager.flush_cache()
@@ -114,14 +120,30 @@ def _install(m):
                 for size in sizes:
                     await one(size)
             logger.info("Prefill plan: a window's cost on prompts of %s tokens, %.0f s", sizes, time.time() - t0)
-        for size in lengths:
-            if time.time() - t0 + 2 * last > budget:
-                logger.info("Prefill plan: stopped before %d tokens (the launch took %.0f s)", size, budget)
-                break
-            logger.info("Prefill plan: a prompt of %d tokens", size)
-            t1 = time.time()
-            await one(size)
-            last = time.time() - t1
+        # The plan's first windows, of known sizes and ends: a rows and 2a rows without a prefix, then one prompt of
+        # 3a tokens in chunks of a (the name asks for the chunk), whose windows end at a, 2a and 3a. a is twice the
+        # smallest prompt that streams, so every probe runs the streamed path
+        a = 2 * min([n for n in kt_stream_threshold.calibration_lengths() if n > 0]
+                    or [int(os.environ.get("KT_PREFILL_PLAN_ALIGN", "1024"))])
+        if 3 * a <= limit:
+            for n, (size, chunk) in enumerate(((a, a), (2 * a, 2 * a), (3 * a, a))):
+                logger.info("Prefill plan: a probe of %d tokens in chunks of %d", size, chunk)
+                await one(size, f"kt-probe-{chunk}-{n}")
+            # then prompts the plan chunks as it chunks any (its rows, the sliding-window pages it maps back), each
+            # allowed one doubling past the largest window measured (kt_prefill_plan.online_cap, the name asks for
+            # it): three chunks' length each, so a size's first window and two later ones are measured. Up to the
+            # chunk ceiling, and no longer than the launch has taken so far
+            n, chunk = 0, 4 * a
+            while chunk <= ceiling and 3 * chunk <= limit:
+                if time.time() - t0 + 2 * last > budget:
+                    logger.info("Prefill plan: stopped before a probe of %d tokens (the launch took %.0f s)", 3 * chunk,
+                                budget)
+                    break
+                logger.info("Prefill plan: a probe of %d tokens, its chunks up to %d", 3 * chunk, chunk)
+                t1 = time.time()
+                await one(3 * chunk, f"kt-probe-up-{n}")
+                last = time.time() - t1
+                n, chunk = n + 1, 2 * chunk
         logger.info("Prefill plan: %.0f s", time.time() - t0)
 
 

@@ -125,9 +125,10 @@ class Sizes(unittest.TestCase):
             self.assertGreaterEqual(v, last)
             last = v
 
-    def test_the_cap_is_twice_the_largest_measured(self):
+    def test_the_cap_is_the_largest_measured(self):
+        # a larger size is tried by the probes before ready only, one doubling at a time
         m = plan([PROBE])
-        self.assertEqual(m.online_cap(65536), 16384)
+        self.assertEqual(m.online_cap(65536), 8192)
 
     def test_many_sizes_fold_into_the_next_larger(self):
         m = plan([[(1024 * k, 1024 * k, 100 * k, 0) for k in range(1, 80)]])
@@ -160,8 +161,9 @@ class Carried(unittest.TestCase):
         n._table_in(rec)
         self.assertEqual(n.TABLE, m.TABLE)
         self.assertEqual(n.LP, m.LP)
+        # the table's price (a launch's line is its own windows' and is not written out)
         for c, s in ((16384, 65536), (22016, 524288), (19456, 131072)):
-            self.assertEqual(n._own(c, s), m._own(c, s))
+            self.assertEqual(n._table_own(c, s), m._table_own(c, s))
 
     def test_a_forward_that_grew_more_raises_its_size(self):
         m = plan([R131])

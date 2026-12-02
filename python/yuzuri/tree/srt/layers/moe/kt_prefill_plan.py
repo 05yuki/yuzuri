@@ -68,6 +68,10 @@ SAFE = int(os.environ.get("KT_PREFILL_PLAN_SAFE", "0") or 0)
 # no cost in the environment: measured from the forwards this server runs
 ONLINE = not _cost and ROW_KB == 0
 DEBUG = os.environ.get("KT_PREFILL_PLAN_DEBUG", "")
+# KT_PREFILL_PLAN_HOST_KV_AFTER=1 (default): size the chunk on the layers' own cost first; move only the prompt's KV
+# rows that fit in the room left after the chunk and let the rest stay in host memory (host KV) instead of shrinking
+# the chunk. Set to 0 to reserve prompt KV rows before sizing the chunk.
+HOST_KV_AFTER = os.environ.get("KT_PREFILL_PLAN_HOST_KV_AFTER", "1") == "1"
 
 TABLE = {}  # rows -> [(sequence, bytes grown)] by sequence, one forward size each: what the cost reads (_effective)
 # The forwards as measured, in two tables. A window that starts with nothing kept in the scratch has to make it, and
@@ -151,7 +155,7 @@ def _curve(s):
     return got
 
 
-def _own(c, s, lpc=0.0):
+def _table_own(c, s, lpc=0.0):
     """What a forward of c rows that ends at sequence s costs, lpc more a row for its input logprobs."""
     if not ONLINE:
         return FIXED + (ROW + lpc) * c + SEQ * s
@@ -175,6 +179,16 @@ def _own(c, s, lpc=0.0):
         (ra, ga), (rb, gb) = curve[i - 1], curve[i]
         v = ga + (gb - ga) * (c - ra) / (rb - ra)
     return v + lpc * c
+
+
+def _own(c, s, lpc=0.0):
+    """What a forward of c rows that ends at sequence s costs, lpc more a row for its input logprobs: the table of
+    this launch's own windows (_table_own). A window of a prompt that has run one before costs what the window before
+    it of the same size did, to the MiB (Flash-Next on one card, 12-02: 4,429 to 4,431 MiB for nine windows of 11,200
+    rows), and the table reads that; a size between two measured ones is read on the line between them, one past the
+    largest from its cost a row. The probes before ready walk the sizes to the chunk ceiling, and online_cap keeps a
+    served chunk within what was measured."""
+    return _table_own(c, s, lpc)
 
 
 cost = _own  # kt_kv_vmm: a forward's own memory
@@ -233,12 +247,41 @@ def _refresh() -> None:
     LP = max([0.0] + [max(0.0, g - _own(r, s)) / r for r, s, g, _ in LP_PTS if 2 * r >= big]) if TABLE else 0.0
 
 
+def _said(rows, seq, grown, kept) -> None:
+    """A plain window: what the windows before it said of it, and what it grew (a log line)."""
+    try:
+        if TABLE:
+            was = KEPT[0]
+            KEPT[0] = int(kept or 0)
+            try:
+                pred = _own(rows, seq)
+            finally:
+                KEPT[0] = was
+            print(f"[kt-plan] {rows} rows ending at {seq}{'' if kept else ', making its scratch'}: the windows before "
+                  f"said {pred / 2**20:.0f} MiB, it grew {grown / 2**20:.0f} MiB "
+                  f"({100 * (pred - grown) / max(grown, 1):+.0f} %)", flush=True)
+    except Exception as e:
+        _say_once("prefill plan: a window's estimate was not said", e)
+
+
+def _probe_rows(req) -> int:
+    """The chunk a warmup's probe asks for by its name (kt-probe-<rows>-<n>): windows of known sizes and ends."""
+    rid = str(getattr(req, "rid", "") or "")
+    if not rid.startswith("kt-probe-"):
+        return 0
+    try:
+        return int(rid.split("-")[2])
+    except (IndexError, ValueError):
+        return 0
+
+
 def _fold(rows, seq, grown, lp_rows, kept=None) -> None:
     MEASURED["windows"] += 1
     if lp_rows > 0:
         LP_PTS.append((rows, seq, grown, lp_rows))
         del LP_PTS[:-64]
         return
+    _said(rows, seq, grown, kept)
     # kept: what the scratch held at the forward's start; 0 for a window that made its scratch
     table = FIRST if kept == 0 else STEADY
     if kept:
@@ -372,6 +415,7 @@ def _carry_in(scheduler) -> None:
     if MEASURED.get("carry_tried"):
         return
     MEASURED["carry_tried"] = True
+    return  # a launch plans from its own windows (the probes before ready): nothing is carried
     if not (ONLINE and CARRY_ON and CARRY_HINT) or TABLE:
         return
     rec = {}
@@ -448,13 +492,20 @@ def _lp_cap(chunk: int) -> int:
     return max(ALIGN, min(chunk, max(_stream_from(), 2 * big)))
 
 
+PROBING = [False]  # the request being planned is a probe before ready (its rid starts kt-probe-up)
+
+
 def online_cap(chunk: int) -> int:
-    """The chunk the table allows now: twice the largest forward measured. What a larger chunk costs enters the
-    table one doubling at a time instead of one extrapolation (a 4,096-row first window planned a 1M-context Vision
-    into an OOM at once, 11-05)."""
+    """The chunk the table allows now: the largest forward measured. A larger chunk is tried only by the probes
+    before ready, one doubling at a time (a 4,096-row first window planned a 1M-context Vision into an OOM at once,
+    11-05)."""
     if not ONLINE or MEASURED["max_rows"] <= 0:
         return chunk
-    return max(ALIGN, min(chunk, 2 * MEASURED["max_rows"]))
+    # a probe before ready: one doubling past the largest size measured, planned as any prompt is (its rows, the
+    # sliding-window pages it maps back). A served prompt: no size this launch has not measured. A probe's own
+    # estimate of a larger window ran Gemma 4 26B out of memory twice: the line said 6,305 MiB for 32,768 rows,
+    # and 28,672 rows mapped 2.5 GB of SWA pages back first, which the estimate did not count (12-02)
+    return max(ALIGN, min(chunk, (2 if PROBING[0] else 1) * MEASURED["max_rows"]))
 STATS = {"plans": 0, "last": None}
 # what a request's own forward puts back on the GPU before its rows run, by name (bytes):
 # a model that keeps its vision tower on the host between images registers it
@@ -589,7 +640,7 @@ def _last_rows(req, c: int, rem: int, done: int, w, scheduler) -> None:
     The chunk stays the plan's. Halved when the rows looked past the room, the last windows of 131K prompts fell
     to 3,136, 1,600 and 1,216 rows for rows that were counted at their bound, 631 to 799 MiB, where the windows
     before had brought 96 to 192 MiB (Flash-Next NVFP4 and GGUF on one card, 11-30)."""
-    if _live_room(scheduler) is None:
+    if HOST_KV_AFTER or _live_room(scheduler) is None:
         return
     try:
         from sglang.srt.layers.moe import kt_kv_vmm
@@ -659,8 +710,8 @@ def _window_chunk(req, rem: int, done: int, cap: int, scheduler=None) -> int:
         # (the pages a prompt is given are mostly on the card already), and the later windows fell to the plan's
         # chunk (Flash-Next NVFP4 on one card, 11-13)
         prefix = getattr(req, "prefix_indices", None)
-        need_of = getattr(kt_kv_vmm, "prompt_rows_need", lambda t, p=None: 0) if e else None
-        if live is not None and not e:
+        need_of = getattr(kt_kv_vmm, "prompt_rows_need", lambda t, p=None: 0) if (e and not HOST_KV_AFTER) else None
+        if live is not None and not e and not HOST_KV_AFTER:
             # a room that was read has no row of this window in it, set aside or not: its tokens' rows come to
             # the card at its forward (kt_kv_vmm._rows_now) out of what the chunk leaves. A prompt prefilled
             # beside its own cached copy had 0.50 GiB set aside for rows that came to 2.4 GiB; with that used up
@@ -933,6 +984,10 @@ def chunk_for(scheduler, chunk: int) -> int:
         if k != KEPT[0]:
             KEPT[0] = k
             _CURVE.clear()
+    probe = _probe_rows(req)
+    if probe > 0:
+        return max(ALIGN, min(chunk, probe))
+    PROBING[0] = str(getattr(req, "rid", "") or "").startswith("kt-probe-up")
     if ONLINE and not TABLE:
         # no plain forward measured yet (none at all, or only ones with input logprobs): the lend's own chunk
         blind = min(chunk, SAFE) if SAFE > 0 else chunk
@@ -985,7 +1040,7 @@ def chunk_for(scheduler, chunk: int) -> int:
     kv_need = idle = kv_later = 0
     new_prompt = (req is not scheduler.chunked_req and req.rid not in ROWS_UP
                   and rem >= _stream_from())  # a forward of exactly that many rows streams (kt_lend._streamed)
-    if new_prompt:
+    if new_prompt and not HOST_KV_AFTER:
         from sglang.srt.layers.moe import kt_kv_vmm
 
         kv_need = kv_asked = _max_over_ranks(scheduler, getattr(kt_kv_vmm, "prompt_rows_need", lambda t, p=None: 0)(
@@ -1089,6 +1144,20 @@ def chunk_for(scheduler, chunk: int) -> int:
         # the loan test below reads is less by them, the same on every rank)
         from sglang.srt.layers.moe import kt_kv_vmm
 
+        if HOST_KV_AFTER:
+            # chunk was sized on the layers' own cost; move only the rows that fit in the leftover room
+            own_cost = (CARRY if n > 1 else 0) + _own(c, done + rem, lpc) + swa_cost(c)
+            kv_budget = max(0, int(room - own_cost))
+            kv_need = _max_over_ranks(scheduler, getattr(kt_kv_vmm, "prompt_rows_need", lambda t, p=None: 0)(
+                rem, getattr(req, "prefix_indices", None)))
+            idle = max(0, -_max_over_ranks(scheduler, -getattr(kt_kv_vmm, "prompt_rows_idle", lambda: 0)()))
+            kv_need = max(0, min(kv_need, kv_budget + idle))
+            if kv_need and kt_lend.STATE.get("phase") == "prefill":
+                left = int(kt_lend.STATE.get("dec_free", 0) or 0) + kt_lend.hot_standing() - kt_kv_vmm.margin_standing() - int(
+                    kt_lend.STATE.get("rows_in_window", 0) or 0)
+                kv_need = max(0, min(kv_need, -_max_over_ranks(scheduler, -left) + idle))
+            elif kv_need:
+                kv_need = max(0, min(kv_need, -_max_over_ranks(scheduler, -kt_kv_vmm.prompt_rows_room()) + idle))
         ROWS_UP.add(req.rid)
         if kv_later > 0 and n > 1:
             ROWS_LATER[req.rid] = [kv_later, 2]

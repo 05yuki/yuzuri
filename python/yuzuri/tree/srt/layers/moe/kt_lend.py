@@ -1298,6 +1298,63 @@ def say_host_nodes() -> None:
         _log(f"host memory by node: not read ({type(e).__name__}: {e})")
 
 
+def return_loose_segments(model) -> None:
+    """After the load: a parameter or buffer of the model that sits in an allocator segment more than half free
+    goes to host memory, the segment goes back to the driver, and the tensor comes back to the card. The loading
+    frees large blocks (a weight repacked, a span laid out again) and what is made next takes the best fit in one:
+    a 1.27 MiB plane then holds 82 MiB. Read-only weights: a second holder of the old storage keeps valid data.
+    The lend's own spans and the scratch are whole segments and are not touched."""
+    device = STATE.get("device")
+    if device is None or not ENABLED:
+        return
+    torch.cuda.synchronize(device)
+    torch.cuda.empty_cache()
+    idx = device.index or 0
+    loose = [(g["address"], g["address"] + g["total_size"], g["total_size"], g["allocated_size"])
+             for g in torch.cuda.memory_snapshot()
+             if g["device"] == idx and 0 < g["allocated_size"] * 2 < g["total_size"]]
+    if not loose:
+        return
+    spans = [(d.data_ptr(), d.data_ptr() + d.numel()) for d in STATE.get("dev_spans", ())]
+    moved, seen, nbytes = [], set(), 0
+    for mod in model.modules():
+        for store in (mod._parameters, mod._buffers):
+            for name, t in list(store.items()):
+                if t is None or not t.is_cuda or t.device != device or t.numel() == 0 or id(t) in seen:
+                    continue
+                st = t.untyped_storage()
+                a0 = st.data_ptr()
+                if any(lo <= a0 < hi for lo, hi in spans) or not any(lo <= a0 < hi for lo, hi, _, _ in loose):
+                    continue
+                if t.data_ptr() != a0 or st.nbytes() != _nbytes(t):
+                    continue  # a view into a larger storage: its other holders would keep the segment
+                seen.add(id(t))
+                host = t.detach().to("cpu")
+                nbytes += _nbytes(t)
+                if isinstance(t, torch.nn.Parameter):
+                    t.data = torch.empty((0,), dtype=t.dtype, device=device)
+                    moved.append((t, None, None, host))
+                else:
+                    store[name] = None
+                    moved.append((None, store, name, host))
+    t = st = None
+    torch.cuda.synchronize(device)
+    torch.cuda.empty_cache()
+    free0 = torch.cuda.mem_get_info(device)[0]
+    for par, store, name, host in moved:
+        if par is not None:
+            par.data = host.to(device)
+        else:
+            store[name] = host.to(device)
+    del moved
+    torch.cuda.synchronize(device)
+    left = sum(1 for g in torch.cuda.memory_snapshot()
+               if g["device"] == idx and 0 < g["allocated_size"] * 2 < g["total_size"])
+    _log(f"{len(loose)} allocator segments were more than half free ({sum(x[2] - x[3] for x in loose) >> 20} MiB "
+         f"free in them): {len(seen)} tensors ({nbytes >> 20} MiB) put down again, {left} such segments left, "
+         f"driver free {free0 >> 20} MiB with them out")
+
+
 def _logprob_rows(forward_batch) -> int:
     """The rows of a forward whose input logprobs are computed: their logits are vocabulary-wide, a cost a plain
     prefill row does not have."""

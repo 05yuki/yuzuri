@@ -535,9 +535,8 @@ def main():
         # outside prefill
         plan_env["KT_PREFILL_SWA_LEND"] = "auto"
         tree_srt = os.path.join(PACKAGE_TREE if a.package else os.path.join(a.tree, "python", "sglang"), "srt")
-        carried = not prof.get("plan_cost_prior") and plan_carried(
-            a.cache_dir, key, os.path.join(tree_srt, "layers", "moe"),
-            stream_auto=prof.get("env", {}).get("KT_GPU_STREAM_PREFILL") == "auto")
+        # a launch plans from its own windows (kt_prefill_plan.LINE): no plan is carried from an earlier one
+        carried = False
         # nothing to carry: the plan measures on prompts of the launch's own before the server reports ready
         # (the prefill_plan warmup), when the tree has it
         has_warmup = False

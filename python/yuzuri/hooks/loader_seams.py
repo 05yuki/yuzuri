@@ -127,6 +127,7 @@ def _install(m):
                         nb = move_embedding_to_host(mod)
                         logger.info("token embedding %s on host: %.1f MiB moved to pinned host memory", name, nb / 2**20)
             kt_lend.after_load()
+            kt_lend.return_loose_segments(model)
             kt_lend.say_host_nodes()
             return got
 
