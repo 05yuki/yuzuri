@@ -6,7 +6,7 @@ The launcher sets what a run needs. A variable here is a switch for a measuremen
 
 Default is the value the code falls back to. A dash means the code only checks whether it is set, or takes the default from elsewhere.
 
-317 names.
+316 names.
 
 ## KT_
 
@@ -240,8 +240,7 @@ Default is the value the code falls back to. A dash means the code only checks w
 | `KT_PREFILL_PLAN_HOST_KV_AFTER` | `"1"` | kt_prefill_plan.py |
 | `KT_PREFILL_PLAN_LIVE` | `"1"` | kt_prefill_plan.py |
 | `KT_PREFILL_PLAN_MARGIN_MB` | - | kt_prefill_plan.py |
-| `KT_PREFILL_PLAN_NODE_MARGIN_GIB` | `"4.0"` | kt_prefill_plan.py |
-| `KT_PREFILL_PLAN_NODE_SKEW` | `"1.0"` | kt_prefill_plan.py |
+| `KT_PREFILL_PLAN_NODE_MARGIN_GIB` | `""` | kt_prefill_plan.py |
 | `KT_PREFILL_PLAN_ROW_KB` | `"0"` | kt_prefill_plan.py |
 | `KT_PREFILL_PLAN_SAFE` | `"0"` | kt_kv_prefill_lend.py, kt_lend.py, kt_prefill_plan.py, kt_stream_threshold.py, warmup_prefill.py |
 | `KT_PREFILL_PLAN_TAIL_STEPS` | `"2" if _GGUF else "0"` | kt_prefill_plan.py |

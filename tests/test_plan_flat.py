@@ -251,19 +251,47 @@ class FakePrefixAndNodeHeadroom(unittest.TestCase):
 
     def test_node_headroom_caps_chunk_when_tight(self):
         m = plan()
-        m.NODE_MARGIN = 4 << 30
-        m.NODE_SKEW = 1.0
+        m.NODE_ON, m.NODE_MARGIN = True, 4 << 30
         m.NODE_STATE.update({"per_row": 0.0, "peak_bytes": 0, "peak_rows": 0})
-        # Observed 1 MiB/row host-node growth (8 GiB for 8192 rows)
+        # a window of 8192 rows took 8 GiB on its fullest node at its peak: 1 MiB a row
         m.observe_node_window(8192, 8 << 30)
         self.assertAlmostEqual(m.NODE_STATE["per_row"], float(1 << 20))
-        # Ample headroom (20 GiB avail - 4 GiB margin = 16 GiB room): 8192 rows untouched
+        # 20 GiB the node can give less 4 GiB kept: 16 GiB, room for 8192 rows
         self.assertEqual(m._node_cap(None, 8192, avail_override=20 << 30), 8192)
-        # Tight headroom (8 GiB avail - 4 GiB margin = 4 GiB room): capped to 4096 rows
+        # 8 GiB less 4 GiB: 4096 rows
         self.assertEqual(m._node_cap(None, 8192, avail_override=8 << 30), 4096)
-        # With skew=2.0: 4 GiB room / (2 MiB/row) = 2048 rows
-        m.NODE_SKEW = 2.0
-        self.assertEqual(m._node_cap(None, 8192, avail_override=8 << 30), 2048)
+
+    def test_node_margin_is_the_min_watermark_unless_set(self):
+        m = plan()
+        m.NODE_ON, m.NODE_MARGIN = True, -1
+        m.NODE_STATE.pop("watermark", None)
+        m._node_min_watermark = lambda: 300 << 20
+        m.NODE_STATE.update({"per_row": float(1 << 20), "peak_bytes": 0, "peak_rows": 0})
+        self.assertEqual(m._node_margin(), 300 << 20)
+        # 4 GiB + 300 MiB the node can give: 4096 rows fit, the watermark kept
+        self.assertEqual(m._node_cap(None, 8192, avail_override=(4 << 30) + (300 << 20)), 4096)
+
+    def test_node_room_leaves_out_locked_and_dirty_file_pages(self):
+        m = plan()
+        m.NODE_ON = True
+        info = {"MemFree": 10 << 30, "FilePages": 50 << 30, "Shmem": 20 << 30, "Unevictable": 25 << 30,
+                "Dirty": 1 << 30, "Writeback": 0}
+        m._node_meminfo = lambda n: dict(info)
+        self.assertEqual(m._node_avail_map([0]), {0: (10 << 30) + (4 << 30)})
+        info["Unevictable"] = 40 << 30
+        self.assertEqual(m._node_avail_map([0]), {0: 10 << 30})
+
+    def test_node_watch_takes_the_peak_inside_a_window(self):
+        m = plan()
+        m.NODE_ON = True
+        reads = iter([{0: 100, 1: 100}, {0: 40, 1: 90}, {0: 95, 1: 97}])
+        m._node_avail_map = lambda nodes=None: next(reads)
+        w = m.NodeWatch()
+        w._thread = object()  # no sampling thread: the readings are folded by hand
+        self.assertTrue(w.open())
+        w._fold(m._node_avail_map())  # a reading while the window runs: node 0 down by 60
+        # at the end node 0 is back to 95: the ends alone would say 5
+        self.assertEqual(w.close(), 60)
 
 
 if __name__ == "__main__":

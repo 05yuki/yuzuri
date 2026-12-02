@@ -75,11 +75,13 @@ HOST_KV_AFTER = os.environ.get("KT_PREFILL_PLAN_HOST_KV_AFTER", "1") == "1"
 # KT_PREFILL_PLAN_FAKE_PREFIX=1 (default): warmup prefill_plan seeds a zero-filled fake KV prefix into the prefix cache
 # and measures a single chunk at the tail of the context in one forward instead of running a full prompt from 0.
 FAKE_PREFIX = os.environ.get("KT_PREFILL_PLAN_FAKE_PREFIX", "1") == "1"
-# KT_PREFILL_PLAN_NODE_MARGIN_GIB: host NUMA node free+reclaimable headroom (GiB) kept untouched when sizing a window
-# against observed per-row host-node growth (0 disables node-headroom capping).
-NODE_MARGIN = int(float(os.environ.get("KT_PREFILL_PLAN_NODE_MARGIN_GIB", "4.0")) * (1 << 30))
-# KT_PREFILL_PLAN_NODE_SKEW: multiplier on observed per-row host-node growth (e.g. 1.5-1.8 for skewed MoE routing).
-NODE_SKEW = float(os.environ.get("KT_PREFILL_PLAN_NODE_SKEW", "1.0"))
+# The window is also sized against the host memory of the server's NUMA nodes: what a window took on a node at its
+# peak (sampled while it runs, NodeWatch), against what the node has free when the next window is planned, less the
+# node's min watermark (below it an allocation waits on the kernel's reclaim, or the process is killed). KT_PREFILL_PLAN_NODE_MARGIN_GIB=<GiB> keeps that much
+# instead of the watermark; 0 turns the node side off.
+_NODE_MARGIN_ENV = os.environ.get("KT_PREFILL_PLAN_NODE_MARGIN_GIB", "")
+NODE_MARGIN = int(float(_NODE_MARGIN_ENV) * (1 << 30)) if _NODE_MARGIN_ENV.strip() else -1  # -1: the watermark
+NODE_ON = NODE_MARGIN != 0
 NODE_STATE = {"per_row": 0.0, "peak_bytes": 0, "peak_rows": 0}
 _FAKE_SEEDED = set()
 
@@ -420,40 +422,137 @@ def _plan_nodes() -> list[int]:
     return sorted(set(nodes))
 
 
-def _node_avail_bytes(nodes=None) -> int:
-    """Minimum free + reclaimable page-cache bytes across the server's NUMA nodes (0 if unreadable)."""
-    if NODE_MARGIN <= 0:
-        return 0
-    ns = _plan_nodes() if nodes is None else list(nodes)
-    if not ns:
-        return 0
-    lowest = None
-    for n in ns:
-        path = f"/sys/devices/system/node/node{n}/meminfo"
+def _node_meminfo(n: int) -> dict:
+    v = {}
+    with open(f"/sys/devices/system/node/node{n}/meminfo") as f:
+        for line in f:
+            w = line.split()
+            if len(w) >= 4:
+                v[w[2].rstrip(":")] = int(w[3]) << 10
+    return v
+
+
+def _node_avail_map(nodes=None) -> dict:
+    """node -> bytes a window can take there: free, and the page cache the kernel can drop at once (not shmem, not
+    locked: an mlocked mapping of a file is file pages that never go back; not dirty or under writeback)."""
+    out = {}
+    for n in _plan_nodes() if nodes is None else list(nodes):
         try:
-            v = {}
-            with open(path) as f:
-                for line in f:
-                    w = line.split()
-                    if len(w) >= 4:
-                        v[w[2].rstrip(":")] = int(w[3]) << 10
-            if "MemFree" not in v:
-                continue
-            reclaim = max(0, v.get("FilePages", 0) - v.get("Shmem", 0))
-            avail = v["MemFree"] + reclaim
-            lowest = avail if lowest is None else min(lowest, avail)
-        except OSError:
+            v = _node_meminfo(n)
+        except (OSError, ValueError):
             continue
-    return int(lowest or 0)
+        if "MemFree" not in v:
+            continue
+        drop = v.get("FilePages", 0) - v.get("Shmem", 0) - v.get("Unevictable", 0) - v.get("Dirty", 0) \
+            - v.get("Writeback", 0)
+        out[n] = v["MemFree"] + max(0, drop)
+    return out
+
+
+def _node_avail_bytes(nodes=None) -> int:
+    """The least a window can take on any of the server's NUMA nodes (0 if unreadable or the node side is off)."""
+    if not NODE_ON:
+        return 0
+    m = _node_avail_map(nodes)
+    return int(min(m.values())) if m else 0
+
+
+def _node_min_watermark() -> int:
+    """The largest of the server's nodes' min watermarks (the sum of its zones'), in bytes: the page cache counted as
+    room is dropped in the background down to it; below it an allocation reclaims itself or the process is killed."""
+    nodes, page = set(_plan_nodes()), os.sysconf("SC_PAGE_SIZE")
+    per, node = {}, None
+    try:
+        with open("/proc/zoneinfo") as f:
+            for line in f:
+                w = line.split()
+                if len(w) >= 2 and w[0] == "Node":
+                    node = int(w[1].rstrip(","))
+                elif len(w) == 2 and w[0] == "min" and node in nodes:
+                    per[node] = per.get(node, 0) + int(w[1]) * page
+    except (OSError, ValueError):
+        return 0
+    return max(per.values()) if per else 0
+
+
+def _node_margin() -> int:
+    if NODE_MARGIN >= 0:
+        return NODE_MARGIN
+    if "watermark" not in NODE_STATE:
+        NODE_STATE["watermark"] = _node_min_watermark()
+    return NODE_STATE["watermark"]
+
+
+class NodeWatch:
+    """A window's peak on each node: the nodes' room read at the window's start, then every INTERVAL s by a thread
+    while it runs, and at its end. A window's host allocations that come and go inside it (a kt-kernel buffer for
+    its rows) are seen by their lowest reading, which the readings at the two ends alone miss; one shorter than the
+    interval can still pass between two readings."""
+
+    INTERVAL = 0.02
+
+    def __init__(self):
+        import threading
+
+        self._lock = threading.Lock()
+        self._go = threading.Event()
+        self._thread = None
+        self.start, self.low = {}, {}
+
+    def _fold(self, snap):
+        with self._lock:
+            for n, a in snap.items():
+                if n in self.low and a < self.low[n]:
+                    self.low[n] = a
+
+    def _run(self):
+        import time
+
+        while True:
+            self._go.wait()
+            snap = _node_avail_map()
+            if self._go.is_set():
+                self._fold(snap)
+            time.sleep(self.INTERVAL)
+
+    def open(self) -> bool:
+        if not NODE_ON:
+            return False
+        snap = _node_avail_map()
+        if not snap:
+            return False
+        with self._lock:
+            self.start, self.low = dict(snap), dict(snap)
+        if self._thread is None:
+            import threading
+
+            self._thread = threading.Thread(target=self._run, name="kt-plan-nodes", daemon=True)
+            self._thread.start()
+        self._go.set()
+        return True
+
+    def close(self) -> int:
+        """The most the window took on one node at its peak, in bytes."""
+        self._go.clear()
+        self._fold(_node_avail_map())
+        with self._lock:
+            took = [self.start[n] - self.low[n] for n in self.start if n in self.low]
+            self.start, self.low = {}, {}
+        return int(max(took)) if took else 0
+
+
+NODE_WATCH = NodeWatch()
 
 
 def observe_node_window(rows: int, node_used: int) -> None:
-    """Record host-node memory consumed during a prefill window (peak per-row growth)."""
+    """Record what a prefill window took on its fullest node at its peak (NodeWatch), and the most a row took."""
     if rows <= 0 or node_used <= 0:
         return
     per_row = float(node_used) / float(rows)
     if per_row > NODE_STATE["per_row"]:
         NODE_STATE["per_row"] = per_row
+        print(f"[kt-plan] host node: a window of {rows} rows took {node_used >> 20} MiB on its fullest node at its peak, "
+              f"{per_row / 1024:.1f} KiB a row (the most so far)", flush=True)
     if node_used > NODE_STATE["peak_bytes"]:
         NODE_STATE["peak_bytes"] = int(node_used)
         NODE_STATE["peak_rows"] = int(rows)
@@ -461,9 +560,9 @@ def observe_node_window(rows: int, node_used: int) -> None:
 
 def _node_cap(scheduler, cap: int, avail_override: int | None = None) -> int:
     """Cap `cap` against live NUMA node headroom and observed per-row host-node growth."""
-    if NODE_MARGIN <= 0 or cap <= ALIGN:
+    if not NODE_ON or cap <= ALIGN:
         return cap
-    per_row = NODE_STATE["per_row"] * max(1.0, NODE_SKEW)
+    per_row = NODE_STATE["per_row"]
     if per_row <= 0.0:
         return cap
     avail = _node_avail_bytes() if avail_override is None else int(avail_override)
@@ -471,13 +570,14 @@ def _node_cap(scheduler, cap: int, avail_override: int | None = None) -> int:
         return cap
     if scheduler is not None and avail_override is None:
         avail = _reduce(scheduler, [avail], low=True)[0]
-    room = max(0, avail - NODE_MARGIN)
+    margin = _node_margin()
+    room = max(0, avail - margin)
     if room >= cap * per_row:
         return cap
     fit = max(ALIGN, (int(room / per_row) // ALIGN) * ALIGN)
-    if fit < cap and DEBUG == "1":
+    if fit < cap:
         print(f"[kt-plan] node headroom cap: {fit} rows (avail={avail >> 20} MiB, "
-              f"margin={NODE_MARGIN >> 20} MiB, per_row={per_row / 1024:.1f} KiB)", flush=True)
+              f"margin={margin >> 20} MiB, per_row={per_row / 1024:.1f} KiB)", flush=True)
     return min(cap, fit)
 
 
