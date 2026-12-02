@@ -155,7 +155,7 @@ def _install(m):
                 fake_ctx_env = int(os.environ.get("KT_PREFILL_PLAN_FAKE_CTX", "0") or 0)
                 base_prefix = fake_ctx_env if fake_ctx_env > 0 else 16384
                 base_prefix = max(align, (base_prefix // align) * align)
-                max_tail = min(ceiling, 16384)
+                max_tail = min(ceiling, 32768)
                 n, tail = 0, 4 * a
                 while tail <= max_tail and tail <= limit:
                     if time.time() - t0 + 2 * last > budget:
@@ -185,7 +185,8 @@ def _install(m):
                             pass
                         fake_done = False
                         break
-                    n, tail = n + 1, 2 * tail
+                    n += 1
+                    tail = tail + 4 * a if tail >= 8 * a else 2 * tail
             if not fake_done:
                 # fallback ladder: prompts the plan chunks as it chunks any, up to the chunk ceiling
                 n, chunk = 0, 4 * a
