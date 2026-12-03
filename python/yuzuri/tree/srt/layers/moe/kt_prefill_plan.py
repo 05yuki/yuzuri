@@ -82,7 +82,7 @@ FAKE_PREFIX = os.environ.get("KT_PREFILL_PLAN_FAKE_PREFIX", "1") == "1"
 _NODE_MARGIN_ENV = os.environ.get("KT_PREFILL_PLAN_NODE_MARGIN_GIB", "")
 NODE_MARGIN = int(float(_NODE_MARGIN_ENV) * (1 << 30)) if _NODE_MARGIN_ENV.strip() else -1  # -1: the watermark
 NODE_ON = NODE_MARGIN != 0
-NODE_STATE = {"per_row": 0.0, "peak_bytes": 0, "peak_rows": 0}
+NODE_STATE = {"pts": {}}  # rows -> the most a window of that size took on one node
 _FAKE_SEEDED = set()
 
 TABLE = {}  # rows -> [(sequence, bytes grown)] by sequence, one forward size each: what the cost reads (_effective)
@@ -545,25 +545,42 @@ NODE_WATCH = NodeWatch()
 
 
 def observe_node_window(rows: int, node_used: int) -> None:
-    """Record what a prefill window took on its fullest node at its peak (NodeWatch), and the most a row took."""
+    """Record what a prefill window took on its fullest node at its peak (NodeWatch), the most for each size."""
     if rows <= 0 or node_used <= 0:
         return
-    per_row = float(node_used) / float(rows)
-    if per_row > NODE_STATE["per_row"]:
-        NODE_STATE["per_row"] = per_row
-        print(f"[kt-plan] host node: a window of {rows} rows took {node_used >> 20} MiB on its fullest node at its peak, "
-              f"{per_row / 1024:.1f} KiB a row (the most so far)", flush=True)
-    if node_used > NODE_STATE["peak_bytes"]:
-        NODE_STATE["peak_bytes"] = int(node_used)
-        NODE_STATE["peak_rows"] = int(rows)
+    pts = NODE_STATE.setdefault("pts", {})
+    if node_used > pts.get(rows, 0):
+        pts[rows] = int(node_used)
+        print(f"[kt-plan] host node: a window of {rows} rows took {node_used >> 20} MiB on its fullest node at its peak "
+              f"(the most for that size)", flush=True)
+
+
+def _node_need(rows: int) -> int:
+    """What a window of `rows` takes on a node at its peak, from the windows measured. A size measured, or a larger
+    one, is its own price (more rows take no less). Past the largest, the line through the two largest sizes, never
+    below the largest's peak: a window has a part that does not grow with its rows (V4.1 on two cards: 897 MiB at
+    1,024 rows), so the largest window's cost a row, which carries least of it, would still price large windows too
+    high from small ones."""
+    pts = NODE_STATE.get("pts") or {}
+    if not pts:
+        return 0
+    sizes = sorted(pts)
+    at = [r for r in sizes if r >= rows]
+    if at:
+        # the next size measured up, and no less than a smaller size took
+        return max(pts[r] for r in sizes if r <= at[0])
+    r2 = sizes[-1]
+    if len(sizes) == 1:
+        return int(pts[r2] * rows / r2)
+    r1 = sizes[-2]
+    slope = max(0.0, (pts[r2] - pts[r1]) / float(r2 - r1))
+    return int(pts[r2] + slope * (rows - r2))
 
 
 def _node_cap(scheduler, cap: int, avail_override: int | None = None) -> int:
-    """Cap `cap` against live NUMA node headroom and observed per-row host-node growth."""
-    if not NODE_ON or cap <= ALIGN:
-        return cap
-    per_row = NODE_STATE["per_row"]
-    if per_row <= 0.0:
+    """The largest window up to `cap` whose peak on a node, from the windows measured, fits the room the fullest
+    node has now less its watermark."""
+    if not NODE_ON or cap <= ALIGN or not NODE_STATE.get("pts"):
         return cap
     avail = _node_avail_bytes() if avail_override is None else int(avail_override)
     if avail <= 0:
@@ -572,12 +589,18 @@ def _node_cap(scheduler, cap: int, avail_override: int | None = None) -> int:
         avail = _reduce(scheduler, [avail], low=True)[0]
     margin = _node_margin()
     room = max(0, avail - margin)
-    if room >= cap * per_row:
+    if _node_need(cap) <= room:
         return cap
-    fit = max(ALIGN, (int(room / per_row) // ALIGN) * ALIGN)
-    if fit < cap:
-        print(f"[kt-plan] node headroom cap: {fit} rows (avail={avail >> 20} MiB, "
-              f"margin={margin >> 20} MiB, per_row={per_row / 1024:.1f} KiB)", flush=True)
+    lo, hi = 1, cap // ALIGN  # in steps of ALIGN: lo fits or is the floor, hi does not fit
+    while hi - lo > 1:
+        mid = (lo + hi) // 2
+        if _node_need(mid * ALIGN) <= room:
+            lo = mid
+        else:
+            hi = mid
+    fit = lo * ALIGN
+    print(f"[kt-plan] node headroom cap: {fit} rows (room {avail >> 20} MiB on the fullest node, "
+          f"{margin >> 20} MiB kept, {_node_need(fit) >> 20} MiB a window of {fit} rows)", flush=True)
     return min(cap, fit)
 
 

@@ -252,21 +252,34 @@ class FakePrefixAndNodeHeadroom(unittest.TestCase):
     def test_node_headroom_caps_chunk_when_tight(self):
         m = plan()
         m.NODE_ON, m.NODE_MARGIN = True, 4 << 30
-        m.NODE_STATE.update({"per_row": 0.0, "peak_bytes": 0, "peak_rows": 0})
-        # a window of 8192 rows took 8 GiB on its fullest node at its peak: 1 MiB a row
+        m.NODE_STATE["pts"] = {}
+        # windows of 4096 and 8192 rows took 4 and 8 GiB on their fullest node at their peak
+        m.observe_node_window(4096, 4 << 30)
         m.observe_node_window(8192, 8 << 30)
-        self.assertAlmostEqual(m.NODE_STATE["per_row"], float(1 << 20))
         # 20 GiB the node can give less 4 GiB kept: 16 GiB, room for 8192 rows
         self.assertEqual(m._node_cap(None, 8192, avail_override=20 << 30), 8192)
         # 8 GiB less 4 GiB: 4096 rows
         self.assertEqual(m._node_cap(None, 8192, avail_override=8 << 30), 4096)
+        # less than the smallest size measured needs: nothing says a smaller window fits, the floor
+        self.assertEqual(m._node_cap(None, 8192, avail_override=7 << 30), m.ALIGN)
+
+    def test_node_need_keeps_a_window_s_fixed_part_out_of_the_rows(self):
+        m = plan()
+        m.NODE_STATE["pts"] = {}
+        # 1 GiB fixed, 64 KiB a row: 1024 rows 1.0625 GiB, 8192 rows 1.5 GiB
+        for rows in (1024, 8192):
+            m.observe_node_window(rows, (1 << 30) + rows * (64 << 10))
+        # 32768 rows: the line through the two sizes, 1 GiB + 2 GiB; not 1024 rows' cost a row (34 GiB)
+        self.assertEqual(m._node_need(32768), (1 << 30) + 32768 * (64 << 10))
+        # a size below a measured one is priced by it
+        self.assertEqual(m._node_need(4096), (1 << 30) + 8192 * (64 << 10))
 
     def test_node_margin_is_the_min_watermark_unless_set(self):
         m = plan()
         m.NODE_ON, m.NODE_MARGIN = True, -1
         m.NODE_STATE.pop("watermark", None)
         m._node_min_watermark = lambda: 300 << 20
-        m.NODE_STATE.update({"per_row": float(1 << 20), "peak_bytes": 0, "peak_rows": 0})
+        m.NODE_STATE["pts"] = {4096: 4 << 30}
         self.assertEqual(m._node_margin(), 300 << 20)
         # 4 GiB + 300 MiB the node can give: 4096 rows fit, the watermark kept
         self.assertEqual(m._node_cap(None, 8192, avail_override=(4 << 30) + (300 << 20)), 4096)
