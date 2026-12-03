@@ -20,6 +20,7 @@ pool), or with P = 0 anywhere. Called from dispatch_event_loop
 (hooks/scheduler_seams.py); the lend must be on.
 """
 
+import inspect
 import logging
 import os
 import time
@@ -30,6 +31,12 @@ import torch
 logger = logging.getLogger(__name__)
 # chunks per probe point, the last one at the point's prefix
 STEPS = int(os.environ.get("KT_PREFILL_LEND_PROBE_STEPS", "4"))
+
+
+def _no_overlap(init_new) -> dict:
+    """The probe's batches run without the overlap scheduler: ScheduleBatch.init_new took enable_overlap up to
+    SGLang #54508, which moved the switch to the schedule."""
+    return {"enable_overlap": False} if "enable_overlap" in inspect.signature(init_new).parameters else {}
 
 
 def _spec():
@@ -126,8 +133,8 @@ def run(scheduler) -> None:
                     token_to_kv_pool_allocator=alloc,
                     tree_cache=tree,
                     model_config=mr.model_config,
-                    enable_overlap=False,
                     spec_algorithm=SpeculativeAlgorithm.NONE,
+                    **_no_overlap(ScheduleBatch.init_new),
                 )
                 batch.prepare_for_extend()
                 if (

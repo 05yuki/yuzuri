@@ -12,10 +12,15 @@ _IN = threading.local()
 
 
 def _install(m):
+    def _overlap(batch):
+        # the batch's own switch up to SGLang #54508; after it, the schedule's launches_before_result
+        flag = getattr(batch, "enable_overlap", None)
+        return flag if flag is not None else m.get_schedule().launches_before_result
+
     def make_outer(orig):
         def maybe_evict_swa(self):
             # the one call of _evict_swa that subtracts the launch chunk: an extend batch, overlap on, no prefix sharing
-            _IN.on = bool(self.tree_cache.supports_swa() and self.forward_mode.is_extend() and self.enable_overlap
+            _IN.on = bool(self.tree_cache.supports_swa() and self.forward_mode.is_extend() and _overlap(self)
                           and not self.tree_cache.supports_prefix_sharing())
             try:
                 return orig(self)
