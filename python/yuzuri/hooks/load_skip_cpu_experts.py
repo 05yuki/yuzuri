@@ -11,6 +11,7 @@
       goes to the GGUF config (SGLang passes none).
 """
 import concurrent.futures
+import inspect
 import json
 import os
 import re
@@ -183,6 +184,21 @@ class _Safetensors:
         return getattr(self._real, name)
 
 
+def _quant_body(m, needs) -> str:
+    """The function that builds the quantization config from the checkpoint: get_quant_config, or since SGLang #34302
+    the _get_quant_config it delegates to (get_quant_config then adjusts an online NVFP4 config). The one whose source
+    holds what the hook relies on; get_quant_config when neither does (wrap then says what is missing)."""
+    for name in ("get_quant_config", "_get_quant_config"):
+        fn = getattr(m, name, None)
+        try:
+            src = inspect.getsource(fn) if fn is not None else ""
+        except (OSError, TypeError):
+            src = ""
+        if all(n in src for n in needs):
+            return name
+    return "get_quant_config"
+
+
 def _install(m):
     import safetensors
 
@@ -215,8 +231,10 @@ def _install(m):
     wrap(m, "buffered_multi_thread_safetensors_weights_iterator", ["hf_weights_files", "max_workers", "..."],
          make_iter, adds=("_kt_cpu_expert_key", "_prefetch_dense_tensors"),
          needs=('safetensors.safe_open(st_file, framework="pt", device="cpu")', "for k in f.keys()"))
-    wrap(m, "get_quant_config", ["model_config", "..."], make_quant, adds=("quant_cls.from_config(spec)", "from_config(model_config.hf_config.quantization_config"),
-         needs=("quant_cls.from_config({})", "get_quantization_config(model_config.quantization)"))
+    quant_needs = ("quant_cls.from_config({})", "get_quantization_config(model_config.quantization)")
+    wrap(m, _quant_body(m, quant_needs), ["model_config", "..."], make_quant,
+         adds=("quant_cls.from_config(spec)", "from_config(model_config.hf_config.quantization_config"),
+         needs=quant_needs)
     m.safetensors = _Safetensors(safetensors, m.logger)
 
 
