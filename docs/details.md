@@ -1,7 +1,7 @@
 # Yuzuri: details
 
-What the [README](../README.md) leaves out: how the package sits in SGLang, what the server sizes and when, each
-mechanism, the variables the tools set, and how to report a machine.
+What the [README](../README.md) leaves out: how the package sits in SGLang, `p12` lossless BF16 packing, each
+mechanism, multi-model parking, benchmark methodology, tested SGLang commits, and diagnostics.
 
 ## The package
 
@@ -25,11 +25,30 @@ It does nothing unless `YUZURI_PACKAGE=1`, which `serve.py --package` sets.
 - Your own patches elsewhere in SGLang are left as they are.
 - Once the model has loaded, the server log lists every hook under `[yuzuri-features]`.
   `on` is Yuzuri's hook, `tree` is the tree's own mechanism, `off` names the reason, `gone` is a needed hook whose
-  SGLang module is not in the tree.
+  SGLang module is not in the tree, `idle` attaches to a module this model never loaded.
+  The same table is written to `hooks-<pid>.json` beside `manifest.json` in the run directory.
   Each line carries the legacy patch name from the earlier standalone DeepSeek-V4.1 tree so the two can be read side by side.
   `PYTHONPATH=python python3 -m yuzuri._features` prints the whole table.
 - `manifest.json` records the SGLang commit the hooks were checked on (`sglang_checked`). Nothing compares it.
-- `csrc/kv_vmm.c` is the KV library; `setup.sh --package` builds it next to `kt_kv_vmm.py`.
+- `csrc/kv_vmm.c` is the KV library (`libkv_vmm.so`), built by `setup.sh --package` next to `kt_kv_vmm.py`.
+- `csrc/p12_v2.cu` and `csrc/p12_moe.cu` are the `p12` CUDA kernels (`libyuzuri_p12.so`), built by `setup.sh --package`
+  next to `p12_runtime.py` whenever `nvcc` is available.
+
+### Install mechanics and undo
+
+- **No in-place edits.** Six kt-kernel and FlashInfer Python files need Yuzuri's edits (`patches/`). A launch makes
+  edited copies under `~/.cache/yuzuri` (`YUZURI_CACHE`) and loads those. An edit that does not fit stops `setup.sh`
+  and any launch, naming the line it looked for.
+- **kt-kernel C++ extension.** Not rebuilt by `setup.sh`. `tools/check-kt-kernel.py` reports what the installed build
+  lacks (such as NVFP4 one-byte scale codes for CPU decode or GGUF weight types) and what Yuzuri turns off for it.
+- **Reusing an older standalone venv.** If you reuse a venv from the standalone tree
+  [deepseek-v4.1-flash-1017-ktransformers](https://github.com/05yuki/deepseek-v4.1-flash-1017-ktransformers)
+  (tag `2026-11-05-0936`), its SGLang already carries mechanisms Yuzuri brings itself; put an unpatched SGLang checkout
+  ahead of it (`PYTHONPATH=<sglang checkout>/python`) for `setup.sh` and for the launch.
+- **Undo.** `yuzuri.pth` is the only file written into the venv and is inert unless started through
+  `tools/serve.py --package`. Run `tools/install-pth.py <venv> --remove` to remove it, optionally
+  `pip uninstall nvidia-cuda-tileiras`, and delete `~/.cache/yuzuri`. If the Yuzuri checkout is moved or deleted, the
+  venv starts cleanly without Yuzuri.
 
 ## What is sized, and when
 
@@ -38,13 +57,13 @@ It does nothing unless `YUZURI_PACKAGE=1`, which `serve.py --package` sets.
 | context and KV pool | the model's config (`max_position_embeddings`) | the launch, never cut |
 | the pool's rows on the card | the memory free after the weights | after the first decode, and before each prompt |
 | resident hot experts | the minimum, one a layer | the launch |
-| lent hot experts | the pool's free pages | every lend, following the routing |
+| lent hot experts | the pool's free pages and free driver VRAM | every lend, following the routing |
 | prefill chunk | the memory free at that moment | every request |
 | the chunk ceiling SGLang sizes its buffers by | what a window on these cards held in an earlier launch | the launch |
 | CPU threads | the cores of each rank's NUMA node | the launch |
 | memory fraction | 1.0, pages mapped as used | fixed |
 
-`plan-launch.py` prints the arithmetic: VRAM, CUDA graphs, weights, KV a token, the hot slot size.
+`tools/plan-launch.py` prints the arithmetic: VRAM, CUDA graphs, weights, KV a token, the hot slot size.
 It decides the resident hot count and the threads, and nothing else.
 
 ## The mechanisms
@@ -79,13 +98,14 @@ A long prompt takes fewer, larger chunks, and each chunk streams the experts to 
 A hybrid model's sliding-window pool is sized for the largest planned chunk and lent outside prefill too.
 
 **Hot lend** (`kt_kv_hot_lend.py`).
-Outside prefill the pool's free pages hold more experts a layer on the GPU, and their routes go to the GPU.
+Outside prefill, free KV pool pages and free card VRAM hold more experts a layer on the GPU, and their routes go to the GPU.
 Every expert has a slot in address space; how many hold memory follows the free memory at each lend.
 Every 32 decode steps, outside the CUDA graph, each layer swaps up to 16 of its slots for experts routed more often.
 The copies come straight from kt-kernel's expert memory, on a side stream.
 Every slot is given back when a prefill starts or the pool needs its pages.
 A lent expert runs in the GPU kernel instead of kt-kernel's, so decode differs from the CPU's by rounding.
-The slot formats: bf16, NVFP4 on cuTile (ModelOpt and compressed-tensors names), MXFP4 on Marlin, GGUF rows.
+The slot formats: bf16 (`p12` by default when `libyuzuri_p12.so` is built), NVFP4 on cuTile (ModelOpt and
+compressed-tensors names), MXFP4 on Marlin, GGUF rows.
 
 **Host KV** (`kt_kv_vmm.py`).
 The pool is made at the model's context in host memory, mapped into the GPU's address space.
@@ -106,6 +126,59 @@ A prompt above 512 tokens runs every expert on the GPU, in groups copied from kt
 The groups are the checkpoint's bytes: bf16, NVFP4 with its e4m3 block scales, MXFP4, GGUF rows.
 NVFP4 groups run on FlashInfer's cuTile MoE at the checkpoint's precision.
 
+## Lossless 12-bit BF16 (`p12`)
+
+`p12` (`p12_runtime.py`, `hooks/p12_linear.py`, `hooks/p12_moe.py`, `kt_kv_hot_lend.py`, `csrc/p12_v2.cu`,
+`csrc/p12_moe.cu`) integrates [LLM-Fold12](https://github.com/05yuki/LLM-Fold12)'s exact 12-bit BF16 weight packing
+into Yuzuri's BF16 paths.
+
+### Format
+
+A BF16 value has 1 sign bit, 8 exponent bits, and 7 mantissa bits (16 bits). Because nearly all non-zero weights in a
+neural-network matrix concentrate in 15 exponent values, `p12` splits each matrix into:
+
+- **`sm`** (`uint8 [rows, cols]`): sign bit (bit 7) + 7-bit mantissa (bits 0..6) — 8 bits per element.
+- **`ex`** (`uint8 [rows, cols // 2]`): two packed 4-bit exponent codes per byte — 4 bits per element (`0..14` map to
+  an exponent, `15` marks zero or an escaped value).
+- **Sparse escapes** (~0.01%–0.03% of elements): exact BF16 values for any non-zero weight whose exponent falls outside
+  the 15 encoded exponents.
+  - Static weights (`hooks/p12_linear.py`, `hooks/p12_moe.py`) pick the densest contiguous 15-exponent window
+    `base..base+14` and store escapes in CSR (`rowptr`, `ecol`, `ev`).
+  - Dynamic BF16 `hot-lend` slots (`kt_kv_hot_lend.py`) pick each matrix's **top-15 most frequent exponents** into a
+    16-byte LUT (`luts`), handling bimodal exponent distributions cleanly, and pack each expert asynchronously on GPU
+    with zero host sync into a self-contained VMM slot blob plus a per-layer escape ring buffer (`esc_ring`) that
+    compacts atomically when stale entries accumulate.
+
+Total storage is ~12 bits/weight (~25% smaller than BF16) with bit-exact reconstruction (`-0.0` normalizes to `+0.0`).
+
+### Paths and interactions
+
+- **Dense linears and `lm_head`** (`hooks/p12_linear.py`): hooks `UnquantizedLinearMethod` and
+  `LogitsProcessor._compute_lm_head`. Packs 2D CUDA BF16 weights on GPU in memory-bounded row chunks after loading,
+  frees the original BF16 tensor, and registers `p12_sm`/`p12_ex` as `nn.Parameter` so `prefill-lend` lends and
+  restores them automatically. Automatically skips small matrices (`< SGLANG_P12_MIN_ELEMS`, default 131,072), tied
+  embeddings, `enable_fp32_lm_head`, and any child weight read directly as `.weight` by a custom runtime method.
+- **BF16 hot-lend expert slots** (`kt_kv_hot_lend.py`): when `KT_KV_HOT_P12` is active (default when `libyuzuri_p12.so`
+  is built), BF16 experts copied from kt-kernel's arenas are staged and packed into `p12` VMM slots on GPU on the side
+  stream, allowing ~1/3 more BF16 experts to fit in the same lent VRAM. Decode runs the CUDA-graph-safe fused 2-kernel
+  MoE GEMV (`p12_moe_hot_fwd_bf16`: `w13` + SwiGLU/GeGLU then `w2` + top-k weighted reduction).
+- **Standalone GPU BF16 MoE** (`hooks/p12_moe.py`): packs 3D GPU BF16 MoE weights when not managed by `hot-lend`.
+- **Decode vs prefill**:
+  - `M <= SGLANG_P12_GEMV_MAX_M` (default `16`): fused CUDA GEMV / MoE GEMV decodes exact BF16 in registers and
+    accumulates in FP32, transferring 25% fewer bytes from VRAM.
+  - `M > 16`: unpacks into a bounded scratch buffer (allocated inside `kt_lend.scratch_region()` during prefill so it
+    holds 0 physical VRAM during decode, and chunked for large matrices such as `lm_head`) and calls cuBLAS BF16 GEMM.
+
+### Build and switches
+
+- Built automatically by `setup.sh --package` into `python/yuzuri/tree/srt/layers/quantization/libyuzuri_p12.so` when
+  `nvcc` is present (override library path with `YUZURI_P12_LIB`).
+- Active by default on BF16 checkpoints whenever `libyuzuri_p12.so` is present.
+- Global off: `YUZURI_P12=0` or `serve.py ... --without p12-bf16`.
+- Per-path overrides: `SGLANG_P12_LINEAR=0|1`, `SGLANG_P12_MOE=0|1`, `KT_KV_HOT_P12=0|1`.
+- Tuning: `SGLANG_P12_GEMV_MAX_M` (`16`), `SGLANG_P12_MIN_ELEMS` (`131072`), `SGLANG_P12_SKIP_LM_HEAD` (`0`),
+  `KT_KV_HOT_P12_RING_CAP` (`524288`).
+
 ## NVFP4 on cuTile
 
 `kt_cutile_nvfp4.py` runs a layer's NVFP4 GPU experts on FlashInfer's cuTile MoE from the checkpoint's bytes.
@@ -115,7 +188,8 @@ NVFP4 groups run on FlashInfer's cuTile MoE at the checkpoint's precision.
 - `setup.sh` patches FlashInfer's cuTile FP4 MoE: row-major block scales, negative expert ids skipped, split-K for
   few-row GEMMs, and the K tile that pads K least.
   The scale and expert-id parts are [flashinfer-ai/flashinfer#9129](https://github.com/flashinfer-ai/flashinfer/pull/9129).
-- cuTile compiles with the `tileiras` wheel of the venv's own `nvcc` version, which `setup.sh` installs.
+- cuTile compiles with the `tileiras` wheel of the venv's own `nvcc` version, which `setup.sh` installs. The first
+  launch of an NVFP4 model compiles the cuTile kernels.
 - `KT_CUTILE_NVFP4=0` gives the layers back to SGLang's own NVFP4 method.
 
 ## Serving a model
@@ -132,10 +206,10 @@ tools/serve.py --package --venv <the server's venv> --config-dir <model dir> \
 - `--recipe <checkout>` adds the recipe's `prebuilt/lib`, its toolkit wheels and its cache directory.
 - `--list-features` prints the features, what each needs and what is always on.
 - A feature off has its switches set to their off values over the profile's; `--env` still overrides both.
-
 - `--profile auto`, the default, builds the profile from the checkpoint (`auto_profile.py`): the experts' format
   from one expert's tensor dtypes and scale names, the GPU MoE runner for it, the linear-attention slots when the
-  model has linear layers, and the streamed group size.
+  model has linear layers, and the streamed group size. A GGUF pack's dense weights are the exception: their tensor
+  names follow the converter, and two layouts are known (`kt_gguf_dense_*.py`).
 - The repository keeps no profile of a named model.
 - `tools/profile-from-launch.py --pid <launch_server pid>` writes a JSON from a launch running on your own machine,
   with every path and sized value as a placeholder; `--profile FILE.json` launches from it.
@@ -146,13 +220,37 @@ A hot-expert placement file (`--placement`) chooses the resident experts.
 Without one the loader's trivial placement serves.
 Which experts are resident moves the NLL by about 0.01 nat; compare NLL only at the same placement and hot count.
 
+## Several models on the same cards
+
+Servers take turns on the GPUs: the requested model runs on all cards and sockets while the others wait in host memory
+with their sessions and prefix caches intact.
+
+```sh
+yuzuri/tools/front.py --port 8000 --serve-arg "--package --venv <the server's venv> --tp 2" \
+    --model <checkpoint dir A> --model <checkpoint dir B>
+```
+
+- The front starts one server at a time and parks each before starting the next.
+- Incoming OpenAI-compatible requests name their model. When the target model is parked, the front lets in-flight
+  requests finish, parks the active server, and resumes the target while preserving request order.
+- A parked server keeps its prefix cache: previously seen prompts are not recomputed after resume.
+- Switching between Flash-Next NVFP4 and Gemma 4 26B on two 16 GB cards adds ~2 s to TTFT (park 0.8–1.1 s, resume
+  0.4 s). The first park of a server takes longer while it allocates pinned host buffers once.
+- A parked server leaves 1.0–1.9 GiB on a card (CUDA context, kernels, library workspaces).
+- Host RAM determines which models coexist, as every server keeps its experts in RAM while parked; launching beside
+  other servers that exceed host RAM stops with the numbers.
+- `--model` also accepts per-model `serve.py` arguments after the directory, or a custom launcher (`tools/front.py --help`).
+  `--backend <url>` puts the front in front of manually launched servers started with `YUZURI_PARK=1`.
+- A server started with `YUZURI_PARK=1` parks and resumes via `POST /yuzuri/park` and `/yuzuri/resume`, returning HTTP
+  503 while parked.
+
 ## Variables the tools set
 
 A user sets none of these: `serve.py` fills them from the profile and the plan.
-They are listed so a log can be read.
+They are listed so a log can be read; see [docs/env.md](env.md) for the complete generated table.
 
 - `KT_PREFILL_LEND=1`, `KT_PREFILL_LEND_HINT` (the measured chunk's file).
-- `KT_KV_VMM=1`, `KT_KV_VMM_LIB` (the recipe's `build/libkv_vmm.so`).
+- `KT_KV_VMM=1`, `KT_KV_VMM_LIB` (the built `libkv_vmm.so`).
 - `KT_KV_HOT_LEND=1`, `KT_KV_HOT_EXTRA=auto`, `KT_KV_HOT_DYNAMIC_SLOTS=1`, `KT_KV_HOT_DYNAMIC_RESIDENT=1`,
   `KT_KV_HOT_SPARE_FLOOR_MB` (1,024). No free pages are kept aside for new requests: an allocation that needs
   pages the hot slots took gets back those pages and no more (`KT_KV_HOT_PARTIAL=0` gives the whole lend back
@@ -160,20 +258,95 @@ They are listed so a log can be read.
   runs that way).
 - `KT_GPU_STREAM_PREFILL=auto`: the prompt length the streamed prefill starts from is measured (where a window's
   fixed cost, timed at the first launch, meets the resident path's cost a token, read from the prompts the server is
-  given) and carried to the next launch; a number sets it, `0` turns streaming off. The format's streamer switches.
+  given) and carried to the next launch; a number sets it, `0` turns streaming off.
 - `KT_GPU_STREAM_DROP_CACHE` (the model directory: its page cache dropped before the host KV is made).
 - `SGLANG_UNBALANCED_LOAD_TIMEOUT_S` (1,800: a rank pinning its experts can take minutes longer than the other).
 - Diagnosis only: `KT_PREFILL_LEND_DEBUG=1`, `KT_HOST_KV_DEBUG=1`, `KT_PREFILL_PLAN_DEBUG=1`,
   `KT_KV_HOT_CHECK=<n>` (a lent layer's output against the CPU's every n eager calls).
 
+## Benchmark methodology
+
+Details for the [README Results](../README.md#results) table:
+
+- **Decode:** 1,024 tokens after a 384-token prompt, timed first token to last, over 5 Japanese prose prompts
+  (`tools/nll-text/`, temperature 1.0, top-p 0.95, ignore EOS); the first is discarded and the median of the remaining
+  four is reported.
+- **35K prefill:** second of two distinct 35,000-token prompts (tok/s).
+- **131K prefill & long decode:** 131,072-token prompt followed by 1,024 greedy decode tokens in one request.
+- **NLL:** mean over 24 public-domain pieces (`tools/nll.py`, nats/token). Gemma expects a chat template, so its bare
+  text NLL compares `on` against `off` only.
+- **Hot slots:** total GPU-resident expert slots across all layers and cards at first decode (`on` borrows free KV
+  pages and free card VRAM; `off` uses a fixed `--hot` count per layer).
+- **Launches:** `on` rows are single launches on 2026-12-05–06 with `p12` active on BF16 checkpoints and cached
+  first-launch prefill memory records. Qwen4 rows run on SGLang PR #55182 (`b69214f35e`). Qwen4 and Flash-Next BF16
+  `off` rows are launches on 2026-12-05 (`--features base --free-min-gb 2.5 --hot 1`, `YUZURI_P12=0`). Other `off`
+  rows take decode/NLL from 2026-11-17 and pool/hot/prefill/long-decode from 2026-11-16 on the same host (MiMo `off`
+  uses 2026-11-16 in all columns with FP8 KV and `--swa-full-tokens-ratio 0.0657`, while `on` keeps BF16 KV).
+- **Comparing on another machine:**
+  1. `tools/check.py --json after.json` against the default server.
+  2. `tools/check.py --json before.json` against `serve.py --features base`.
+  3. `tools/check.py --compare before.json after.json`.
+- **Concurrent requests (measured):** Qwen3.5-35B-A3B bf16, four 512-token Japanese prose requests (tokens over wall
+  time) with `serve.py --max-running-requests 4`:
+  - TP=2: 93.9 tok/s sequential, 198.2 tok/s together.
+  - TP=1: 53.1 tok/s sequential, 85.2 tok/s together.
+  - A 52,000-token prompt arriving while three streams decode completes alongside all three with no KV row left in host
+    memory during that prefill.
+
+## Checked against
+
+Yuzuri pins no SGLang version. Tested SGLang commits on two RTX 5070 Ti (SM120):
+
+| SGLang commit | Tree | Date |
+|---|---|---|
+| `58484246d2` | DeepSeek-V4.1 recipe's patched tree | 2026-11-04 |
+| `d193c34ae4` | upstream main, no patches | 2026-11-13 |
+| `8c7ec05287` | upstream main with recipe tier 0 patches | 2026-11-15 |
+| `8c7ec05287` | upstream main with demo recipe's five model patches | 2026-11-18 |
+| `401d0c7929` | upstream main with demo recipe's six model patches | 2026-11-20 |
+| `a9a27e9255` | upstream main with demo recipe's six model patches | 2026-11-27 |
+| `b69214f35e` | upstream PR #55182 (Qwen4 day-0 support) | 2026-12-05 |
+
+Because hooks inspect the target function's signature rather than source line numbers, unrelated upstream edits to the
+same file do not break them (for example, SGLang `5e5e0d7904`, 456 commits past `401d0c7929`, changed 25 of 39 hooked
+files and all 40 hooks attached unchanged). Check any SGLang commit on CPU before launch:
+
+```sh
+<server venv>/bin/python tools/check-hooks.py
+```
+
+It imports every hooked SGLang module, prints the startup report, and exits 1 if any hook is `off` or `gone`.
+
 ## Requirements and limits
 
-- Linux and NVIDIA GPUs, one or more, of any memory size; the toolkit the base server was built with.
-- Host memory for the experts, plus the host KV: the whole pool at the model's context.
-- `expandable_segments` is refused by torch_memory_saver.
-- One request runs at a time by default; `serve.py --max-running-requests` raises it (README, Limits).
-- Measured on one host with SM120 cards of 16 GB: TP=2 over two sockets, TP=1 on one card and one socket.
-- Not tested: EP, DP attention, PP.
+- **NVIDIA CUDA only.** AMD and Intel GPUs are not supported: the KV pool, lends, and hot slots rely on CUDA VMM
+  (`cuMemAddressReserve`, `cuMemMap`), and GPU experts run on FlashInfer/p12 CUDA kernels.
+- **GPU generation.** Yuzuri imposes no compute-capability minimum beyond the base server (and widens DSV4-family
+  sparse attention to SM89 and pre-SM80). Only SM120 16 GB has been measured so far.
+- **Concurrency.** One request runs at a time by default; `serve.py --max-running-requests N` captures decode CUDA
+  graphs for each batch size up to `N` so no step pads CPU rows. Long prompts hold other streams while prefilling; hot
+  slots shrink as active requests fill KV pages; linear-attention models reserve state slots for `N` requests.
+- **Host memory and launch time.** Host KV at 1M context requires host RAM for the full pool. Launch takes minutes
+  while kt-kernel pins experts in host RAM.
+- **First launch on new cards.** Measures prefill memory cost before reporting ready (sizing SGLang's initial buffers
+  for a 36,864-row chunk) and caches the record for subsequent launches.
+- **Allocator.** `expandable_segments` is refused by `torch_memory_saver`.
+- **GGUF experts.** Require a kt-kernel build with CPU kernels for the checkpoint's weight types (`setup.sh --package`
+  reports what is missing).
+- **Not tested:** EP, DP attention, PP, or card counts beyond TP=1 and TP=2.
+
+## Tests
+
+- **CPU unit tests (no SGLang, no GPU):** `python -m unittest discover -s tests` tests hook seams against stand-in
+  modules, feature/manifest/license/doc-file tables, `docs/env.md` parity, prefill planning, hot-lend rank logic, and
+  `p12` linear safety checks.
+- **Reference NLL:** `tools/ref-nll-hf.py` scores the same 24 pieces as `tools/nll.py` directly in `transformers`
+  (sharing no code with the server) so `tools/nll.py compare ref.json served.json` checks numerical parity. ModelOpt
+  NVFP4 experts use `--modelopt <dir>`.
+- **GPU tests:** `tests/gpu/test_kv_vmm.py` and `tools/test_gpu_parts.py` verify the VMM library and Yuzuri's GPU
+  primitives against plain PyTorch.
+- **Hook check against a new SGLang:** `setup.sh --package` imports the venv's SGLang with hooks active before changing
+  anything; `tools/check-hooks.py` checks every hooked module.
 
 ## Reporting your hardware
 
