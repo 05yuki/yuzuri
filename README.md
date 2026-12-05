@@ -274,7 +274,7 @@ TP=1 is one card and the socket next to it.
   Gemma answers in a chat template, so its number on bare text only compares on with off.
 
 Each on row is one launch on 2026-12-05 with p12 active by default where LLM-Fold12 is installed, `tools/check.py --prompt 35000 --long 131072`.
-The Flash-Next BF16 off rows are one launch on 2026-12-05 (`--features base --free-min-gb 2.5 --hot 1`, `YUZURI_P12=0`).
+The Qwen4 and Flash-Next BF16 off rows are one launch on 2026-12-05 (`--features base --free-min-gb 2.5 --hot 1`, `YUZURI_P12=0`).
 Each other off row's decode and NLL are one launch on 2026-11-17, on the same host.
 Its pool, hot count, prefill and long decode are the same settings' launch on 2026-11-16.
 The MiMo off row is the 2026-11-16 launch in every column: FP8 KV and `--swa-full-tokens-ratio 0.0657`, where on keeps the bf16 KV `--profile auto` reads.
@@ -283,16 +283,18 @@ TP=2:
 
 | model | experts | | pool | hot slots | decode | 35K prefill | 131K prefill | long decode | NLL |
 |---|---|---|---|---|---|---|---|---|---|
-| Qwen3.5-35B-A3B | bf16 (p12) | on | 262,144 | 4,823 (120–121 a layer) | 119.6 tok/s | 9,141 tok/s | 6,475 tok/s | 76.1 tok/s | 1.7764 |
-| | bf16 | off | 262,144 | 54 a layer | 55.0 tok/s | 440 tok/s | 435 tok/s | 49.6 tok/s | 1.7766 |
-| Gemma 4 26B-A4B | bf16 (p12) | on | 262,144 | 1,705 (56–57 a layer) | 110.0 tok/s | 5,107 tok/s | 2,449 tok/s | 39.9 tok/s | 10.1901 |
-| | bf16 | off | 88,859 | 1 a layer | 36.2 tok/s | 223 tok/s | does not fit the pool | | 10.1520 |
+| Qwen4-35B-A3B | bf16 (p12) | on | 1,048,576 | 4,120 (103 a layer) | 110.6 tok/s | 6,458 tok/s | 7,316 tok/s | 70.4 tok/s | 1.6462 |
+| | bf16 | off | 760,448 | 1 a layer | 40.3 tok/s | 351 tok/s | 357 tok/s | 40.4 tok/s | 1.6484 |
 | Qwen3.8-Flash-Next | NVFP4 (ModelOpt, W4A4) | on | 262,144 | 5,538 (115–116 a layer) | 71.3 tok/s | 4,655 tok/s | 4,318 tok/s | 58.0 tok/s | 1.5974 |
 | | | off | 262,144 | 27 a layer | 46.6 tok/s | 287 tok/s | 283 tok/s | 46.0 tok/s | 1.5882 |
 | Qwen3.8-Flash-Next | GGUF IQ3_S | on | 262,144 | 4,591 (95–96 a layer) | 81.2 tok/s | 4,424 tok/s | 4,064 tok/s | 62.5 tok/s | 1.5955 |
 | | | off | 262,144 | 28 a layer | 54.0 tok/s | 437 tok/s | 438 tok/s | 53.7 tok/s | 1.5973 |
 | Qwen3.8-Flash-Next | bf16 (p12) | on | 262,144 | 1,990 (41–42 a layer) | 35.0 tok/s | 2,555 tok/s | 2,620 tok/s | 27.6 tok/s | 1.5821 |
 | | bf16 | off | 262,144 | 1 a layer | 22.2 tok/s | 144 tok/s | 144 tok/s | 22.0 tok/s | 1.5794 |
+| Qwen3.5-35B-A3B | bf16 (p12) | on | 262,144 | 4,823 (120–121 a layer) | 119.6 tok/s | 9,141 tok/s | 6,475 tok/s | 76.1 tok/s | 1.7764 |
+| | bf16 | off | 262,144 | 54 a layer | 55.0 tok/s | 440 tok/s | 435 tok/s | 49.6 tok/s | 1.7766 |
+| Gemma 4 26B-A4B | bf16 (p12) | on | 262,144 | 1,705 (56–57 a layer) | 110.0 tok/s | 5,107 tok/s | 2,449 tok/s | 39.9 tok/s | 10.1901 |
+| | bf16 | off | 88,859 | 1 a layer | 36.2 tok/s | 223 tok/s | does not fit the pool | | 10.1520 |
 | MiMo-V2.6-Flash | MXFP4 | on | 1,048,576 | 1,346 (28–29 a layer) | 54.6 tok/s | 1,956 tok/s | 1,213 tok/s | 41.1 tok/s | 1.2320 |
 | | | off | 637,143 | 1 a layer | 27.3 tok/s | 95 tok/s | 94 tok/s | 22.0 tok/s | 1.2334 |
 | GLM-5.3-Flash | NVFP4, FP8 dense | on | 1,048,576 | none | 25.7 tok/s | 2,072 tok/s | 2,249 tok/s | 25.7 tok/s | 1.0697 |
@@ -302,16 +304,18 @@ TP=1:
 
 | model | experts | | pool | hot slots | decode | 35K prefill | 131K prefill | long decode | NLL |
 |---|---|---|---|---|---|---|---|---|---|
-| Qwen3.5-35B-A3B | bf16 (p12) | on | 262,144 | 1,977 (49–50 a layer) | 63.4 tok/s | 7,035 tok/s | 4,170 tok/s | 40.6 tok/s | 1.7757 |
-| | bf16 | off | 262,144 | 3 a layer | 36.2 tok/s | 227 tok/s | 223 tok/s | 32.2 tok/s | 1.7755 |
-| Gemma 4 26B-A4B | bf16 (p12) | on | 262,144 | 719 (23–24 a layer) | 54.3 tok/s | 2,914 tok/s | 1,441 tok/s | 28.4 tok/s | 10.1808 |
-| | bf16 | off | 31,762 | 1 a layer | 28.5 tok/s | 132 tok/s (30,762 tokens) | does not fit the pool | | 10.1983 |
+| Qwen4-35B-A3B | bf16 (p12) | on | 1,048,576 | 1,601 (40–41 a layer) | 66.1 tok/s | 5,285 tok/s | 5,172 tok/s | 44.3 tok/s | 1.6507 |
+| | bf16 | off | 242,560 | 1 a layer | 33.1 tok/s | 219 tok/s | 220 tok/s | 32.8 tok/s | 1.6488 |
 | Qwen3.8-Flash-Next | NVFP4 (ModelOpt, W4A4) | on | 262,144 | 1,135 (23–24 a layer) | 44.2 tok/s | 4,023 tok/s | 3,779 tok/s | 33.2 tok/s | 1.5948 |
 | | | off | 18,240 | 1 a layer | 33.2 tok/s | 166 tok/s (17,240 tokens) | does not fit the pool | | 1.5902 |
 | Qwen3.8-Flash-Next | GGUF IQ3_S | on | 262,144 | 3,612 (75–76 a layer) | 56.7 tok/s | 3,010 tok/s | 2,830 tok/s | 41.4 tok/s | 1.5957 |
 | | | off | 196,416 | 1 a layer | 39.5 tok/s | 267 tok/s | 269 tok/s | 39.2 tok/s | 1.5947 |
 | Qwen3.8-Flash-Next | bf16 (p12) | on | 262,144 | 340 (7–8 a layer) | 24.6 tok/s | 1,187 tok/s | 1,392 tok/s | 21.1 tok/s | 1.5796 |
 | | bf16 | off | 6,784 | 1 a layer | 21.1 tok/s | does not fit the pool | does not fit the pool | | 1.5775 |
+| Qwen3.5-35B-A3B | bf16 (p12) | on | 262,144 | 1,977 (49–50 a layer) | 63.4 tok/s | 7,035 tok/s | 4,170 tok/s | 40.6 tok/s | 1.7757 |
+| | bf16 | off | 262,144 | 3 a layer | 36.2 tok/s | 227 tok/s | 223 tok/s | 32.2 tok/s | 1.7755 |
+| Gemma 4 26B-A4B | bf16 (p12) | on | 262,144 | 719 (23–24 a layer) | 54.3 tok/s | 2,914 tok/s | 1,441 tok/s | 28.4 tok/s | 10.1808 |
+| | bf16 | off | 31,762 | 1 a layer | 28.5 tok/s | 132 tok/s (30,762 tokens) | does not fit the pool | | 10.1983 |
 
 - The long decode is at or below the decode in every row, on and off.
   Attention reads 131K tokens of KV at each step.
@@ -401,6 +405,7 @@ These are the SGLang commits it has been launched on, on two RTX 5070 Ti (SM120)
 | `8c7ec05287` | upstream main with the [demo recipe](#demo-recipe)'s five model patches | 2026-11-18 |
 | `401d0c7929` | upstream main with the [demo recipe](#demo-recipe)'s six model patches | 2026-11-20 |
 | `a9a27e9255` | upstream main with the [demo recipe](#demo-recipe)'s six model patches | 2026-11-27 |
+| `b69214f35e` | upstream PR #55182 (Qwen4 day-0 support) | 2026-12-05 |
 
 The hooks check the function they replace, not a line of SGLang's source.
 So an upstream change to the same file does not stop them.
