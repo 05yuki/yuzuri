@@ -489,15 +489,20 @@ def _rows_now(index: int, loc, seq: int = 0) -> None:
     if got < cost:
         # and what the card has free past this forward's own memory as the plan measured it (nothing measured at
         # a launch's first prompts: 4,096 rows against the 80 MiB of spots a flushed 1,024-token prompt left,
-        # Gemma 4, 11-12)
+        # Gemma 4, 11-12). p.cost(rows, seq) is measured from kt_lend's pf_abase (same base as kt_ledger.window_free),
+        # so allocations already live above pf_abase are already counted in own; cap at _room_now so placement never
+        # exceeds free driver VRAM.
         try:
-            from sglang.srt.layers.moe import kt_prefill_plan as p
+            from sglang.srt.layers.moe import kt_lend as _kl, kt_prefill_plan as p
 
             rows = int(loc.numel())
             own = int(p.cost(rows, seq))
+            abase = _kl.STATE.get("pf_abase")
+            above = max(0, int(torch.cuda.memory_allocated(index) - abase)) if abase is not None else 0
         except Exception:
-            own = 0
-        got += max(0, min(cost - got, _room_now(index) - own))
+            own, above = 0, 0
+        avail = _room_now(index)
+        got += max(0, min(cost - got, avail, avail + above - own))
     if got <= 0:
         return
     used = _spot_place(index, first, gen, int(loc.numel()), "a window's rows", got) if first else 0

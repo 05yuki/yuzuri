@@ -398,6 +398,160 @@ class FakePrefixAndNodeHeadroom(unittest.TestCase):
         self.assertGreaterEqual(m._entry(24576, 35000), 6800 * M)
         self.assertGreaterEqual(m._own(17536, 35000), m._own(17536, 17536))
 
+    def test_window_chunk_shrinks_below_base_when_live_room_short_for_window_rows(self):
+        # fn1-on / fnbf-on / q41-on regression: when live room cannot fit cost(base) + rows(base),
+        # _window_chunk must shrink below base so this window leaves room for its own host-KV rows,
+        # even when the remaining prompt's total KV exceeds 1 window's leftover room.
+        import sys
+        import types
+
+        m = plan([[
+            (4096, 65536, 1500, 0),
+            (8192, 65536, 2800, 0),
+            (16384, 65536, 4700, 0),
+        ]])
+        m.STEP[0] = 64
+        m.PLAN["r1"] = 16384
+        m.WIN["r1"] = (4800 * M, 0, 0.0)
+        m._live_room = lambda s: 4800 * M
+        m._stream_from = lambda: 1024
+        m._max_over_ranks = lambda s, v: int(v)
+        # 16K window needs 400 MiB of host-KV rows (4700 + 400 > 4800), total rem=65536 needs 1600 MiB
+        fake_vmm = types.SimpleNamespace(
+            prompt_rows_need=lambda t, p=None: int((t / 16384) * 400 * M),
+            prompt_rows_bound=lambda t: int((t / 16384) * 400 * M),
+        )
+        fake_ledger = types.SimpleNamespace(predict_chunk=lambda *a, **k: None)
+        fake_torch = types.SimpleNamespace(cuda=types.SimpleNamespace(current_device=lambda: 0))
+        fake_moe = types.SimpleNamespace(kt_kv_vmm=fake_vmm, kt_ledger=fake_ledger)
+        saved = {k: sys.modules.get(k) for k in ("torch", "sglang", "sglang.srt", "sglang.srt.layers", "sglang.srt.layers.moe")}
+        sys.modules["torch"] = fake_torch
+        sys.modules["sglang"] = types.SimpleNamespace()
+        sys.modules["sglang.srt"] = types.SimpleNamespace()
+        sys.modules["sglang.srt.layers"] = types.SimpleNamespace()
+        sys.modules["sglang.srt.layers.moe"] = fake_moe
+
+        class FakeReq:
+            rid = "r1"
+            prefix_indices = None
+
+        try:
+            c = m._window_chunk(FakeReq(), rem=65536, done=32768, cap=16384, scheduler=object())
+            self.assertLess(c, 16384)
+            self.assertLessEqual(m._own(c, 32768 + c) + fake_vmm.prompt_rows_bound(c), 4800 * M)
+            # Also when rem <= base (final window): must still shrink if cost(rem) + rows(rem) > live
+            c_last = m._window_chunk(FakeReq(), rem=16384, done=49152, cap=16384, scheduler=object())
+            self.assertLess(c_last, 16384)
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    sys.modules.pop(k, None)
+                else:
+                    sys.modules[k] = v
+
+    def test_replan_shrinks_for_chunk_host_kv_rows_under_host_kv_after(self):
+        # fnbf1-on regression: when replanning mid-prompt (again=True, new_prompt=False) under
+        # HOST_KV_AFTER=1, chunk_for must still reserve room for the next chunk's host-KV rows
+        # so it does not jump up to a chunk size that leaves too little room for spots.
+        import sys
+        import types
+
+        m = plan([[
+            (4096, 55808, 1400, 0),
+            (8192, 55808, 2800, 0),
+            (12544, 55808, 4180, 0),
+            (14336, 55808, 4830, 0),
+            (15104, 55808, 5085, 0),
+            (16384, 55808, 5500, 0),
+        ]])
+        m.PLAN["r_replan"] = 14336
+        m.AHEAD["r_replan"] = 30720  # longest() == 55808 > 30720 triggers replan (again=True)
+        m.WIN["r_replan"] = (5329 * M, 0, 0.0)
+        m.ROWS_UP.add("r_replan")
+        m._free_now = lambda s: 5329 * M
+        m._live_room = lambda s: 5329 * M
+        m._stream_from = lambda: 1024
+        m._max_over_ranks = lambda s, v: int(v)
+        m._node_cap = lambda s, c: c
+        m._carry_in = lambda s: None
+        m._sync = lambda s: None
+        m._reduce = lambda s, v, **k: list(v)
+        m.ENABLED = True
+        m.LIVE = True
+
+        fake_lend = types.SimpleNamespace(
+            STATE={"phase": "prefill", "fw": None, "scratch_kept": 0, "dec_free": 0, "rows_in_window": 0},
+            MARGIN=0,
+            hot_standing=lambda: 0,
+        )
+        fake_kpl = types.SimpleNamespace(
+            loan_estimate=lambda s, r: 0,
+            swa_terms=lambda: None,
+            bind_tree=lambda s: None,
+            swa_room=lambda *a, **k: None,
+        )
+        fake_vmm = types.SimpleNamespace(
+            prompt_rows_need=lambda t, p=None: int((t / 15104) * 560 * M),
+            prompt_rows_bound=lambda t: int((t / 15104) * 560 * M),
+            prompt_rows_idle=lambda: 0,
+            prompt_rows_room=lambda: 0,
+            prompt_rows=lambda *a, **k: 0,
+            margin_standing=lambda: 0,
+        )
+        fake_ledger = types.SimpleNamespace(predict_chunk=lambda *a, **k: None)
+        fake_torch = types.SimpleNamespace(cuda=types.SimpleNamespace(current_device=lambda: 0))
+        fake_moe = types.SimpleNamespace(
+            kt_lend=fake_lend, kt_kv_prefill_lend=fake_kpl, kt_kv_vmm=fake_vmm, kt_ledger=fake_ledger
+        )
+        saved = {
+            k: sys.modules.get(k)
+            for k in (
+                "torch",
+                "sglang",
+                "sglang.srt",
+                "sglang.srt.layers",
+                "sglang.srt.layers.moe",
+                "sglang.srt.mem_cache",
+                "sglang.srt.mem_cache.common",
+            )
+        }
+        sys.modules["torch"] = fake_torch
+        sys.modules["sglang"] = types.SimpleNamespace()
+        sys.modules["sglang.srt"] = types.SimpleNamespace()
+        sys.modules["sglang.srt.layers"] = types.SimpleNamespace()
+        sys.modules["sglang.srt.layers.moe"] = fake_moe
+        sys.modules["sglang.srt.mem_cache"] = types.SimpleNamespace()
+        sys.modules["sglang.srt.mem_cache.common"] = types.SimpleNamespace(match_kv_cache=lambda *a, **k: None)
+
+        class FakeReq:
+            rid = "r_replan"
+            origin_input_ids = list(range(131072))
+            output_ids = []
+            prefix_len = 55808
+            prefix_indices = list(range(55808))
+            extend_input_len = 75264
+            return_logprob = False
+            fill_ids = list(range(131072))
+
+        req = FakeReq()
+
+        class FakeSched:
+            chunked_req = req
+            waiting_queue = []
+            page_size = 64
+            tree_cache = None
+
+        try:
+            c = m.chunk_for(FakeSched(), 16384)
+            self.assertLess(c, 15104)
+            self.assertLessEqual(m._own(c, 55808 + c) + fake_vmm.prompt_rows_bound(c), 5329 * M)
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    sys.modules.pop(k, None)
+                else:
+                    sys.modules[k] = v
+
 
 if __name__ == "__main__":
     unittest.main()

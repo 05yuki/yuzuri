@@ -1013,7 +1013,8 @@ def _window_chunk(req, rem: int, done: int, cap: int, scheduler=None) -> int:
 
         if kt_lend.STATE.get("phase") != "prefill":
             e = None
-    if w is None or cap <= base or rem <= base:
+    live = _live_room(scheduler) if w is not None else None
+    if w is None or (live is None and (cap <= base or rem <= base)):
         c = _no_tail(min(cap, base), rem)
         if e:
             _rows_later(req, rem)
@@ -1030,7 +1031,6 @@ def _window_chunk(req, rem: int, done: int, cap: int, scheduler=None) -> int:
         # bytes its chunk was fitted to at the prompt's end, and what was left of the rows set aside), every window
         # of a 131K prompt ran the 6,912 rows that fit at its end while the card had 3.9 GiB unused at the first
         # chunk's peak and 1.4 GiB at the last (Flash-Next NVFP4 on one card, 11-29)
-        live = _live_room(scheduler)
         limit = budget + spare if live is None else live
 
         def cost(x: int) -> float:
@@ -1042,7 +1042,7 @@ def _window_chunk(req, rem: int, done: int, cap: int, scheduler=None) -> int:
         # chunk (Flash-Next NVFP4 on one card, 11-13)
         prefix = getattr(req, "prefix_indices", None)
         need_of = getattr(kt_kv_vmm, "prompt_rows_need", lambda t, p=None: 0) if (e and not HOST_KV_AFTER) else None
-        if live is not None and not e and not HOST_KV_AFTER:
+        if live is not None and not e:
             # a room that was read has no row of this window in it, set aside or not: its tokens' rows come to
             # the card at its forward (kt_kv_vmm._rows_now) out of what the chunk leaves. A prompt prefilled
             # beside its own cached copy had 0.50 GiB set aside for rows that came to 2.4 GiB; with that used up
@@ -1061,34 +1061,24 @@ def _window_chunk(req, rem: int, done: int, cap: int, scheduler=None) -> int:
             r = min(most, int(bound(min(x, rem)))) if bound is not None else most
             return r if live is not None else min(spare, r)
 
-        c = base
+        c = min(cap, base, rem) if live is not None else base
+        if c < base:
+            c = max(ALIGN, (c // STEP[0]) * STEP[0]) if c >= ALIGN else c
         while c + ALIGN <= cap and c < rem and cost(c + ALIGN) + rows(c + ALIGN) <= limit:
             c += ALIGN
-        if live is not None and cost(c) > limit:
-            # live room is smaller than the plan's base chunk itself (e.g. an extend's rows
-            # moved spots before the window opened): shrink below base only when the smaller
-            # chunk leaves room for the remaining prompt's KV rows (avoids a shrink feedback
-            # loop when a prompt's total KV exceeds the card regardless of chunk size)
+        if live is not None and cost(c) + rows(c) > limit:
+            # live room cannot cover both this window's activations and its own host-KV rows:
+            # shrink below base so this forward leaves room for its own rows and never writes
+            # KV to host memory or hits allocator OOM
             c_try = c
-            while c_try - ALIGN >= ALIGN and cost(c_try) > limit:
+            while c_try - ALIGN >= ALIGN and cost(c_try) + rows(c_try) > limit:
                 c_try -= ALIGN
             n_try = max(1, math.ceil(rem / c_try))
-            c_try = _no_tail(min(c_try, _even(rem, n_try)), rem)
-            _need = need_of
-            if _need is None:
-                try:
-                    from sglang.srt.layers.moe import kt_kv_vmm as _vmm
-
-                    _need = getattr(_vmm, "prompt_rows_need", None)
-                except ImportError:
-                    _need = None
-            rem_rows = _max_over_ranks(scheduler, _need(rem, prefix)) if _need is not None else 0
-            if rem_rows <= limit - cost(c_try):
-                c = c_try
+            c = _no_tail(min(c_try, _even(rem, n_try)), rem)
         n = max(1, math.ceil(rem / c))
         even = _even(rem, n)
-        floor = base if c >= base else ALIGN
-        c = _no_tail(max(floor, min(c, even)), rem)
+        floor = base if (c >= base and (live is None or cost(base) + rows(base) <= limit)) else ALIGN
+        c = _no_tail(max(floor, min(c, even)), rem) if rem > ALIGN else rem
         if e:
             # this window's rows: the chunks of the pages its tokens are given that the card does not hold, the
             # most over the ranks, within what is left of the plan's share
@@ -1474,6 +1464,26 @@ def chunk_for(scheduler, chunk: int) -> int:
     n = max(1, math.ceil(rem / c))  # the launch chunk may cap it (V4.1's SWA pool)
     if n > 1:
         c = min(c, _even(rem, n))
+    if HOST_KV_AFTER:
+        # chunk was sized on the layers' own cost; still ensure at least this next chunk's own
+        # host-KV rows fit alongside its activations on both initial plan and replan so prefill
+        # never writes host rows
+        from sglang.srt.layers.moe import kt_kv_vmm
+
+        need_of = getattr(kt_kv_vmm, "prompt_rows_need", lambda t, p=None: 0)
+        bound_of = getattr(kt_kv_vmm, "prompt_rows_bound", None)
+        idle_c1 = max(0, -_max_over_ranks(scheduler, -getattr(kt_kv_vmm, "prompt_rows_idle", lambda: 0)())) if new_prompt else 0
+        while c - ALIGN >= ALIGN:
+            own_c1 = (CARRY if n > 1 else 0) + _own(c, done + min(c, rem), lpc) + swa_cost(c)
+            c1_need = _max_over_ranks(scheduler, need_of(min(c, rem), getattr(req, "prefix_indices", None)))
+            if bound_of is not None:
+                c1_need = min(c1_need, int(bound_of(min(c, rem))))
+            if own_c1 + max(0, c1_need - idle_c1) <= room:
+                break
+            c -= ALIGN
+            n = max(1, math.ceil(rem / c))
+            if n > 1:
+                c = min(c, _even(rem, n))
     if again and flip:
         print(f"[kt-prefill-plan] {rem} tokens left of a prompt planned in chunks of {PLAN[req.rid]}: its chunks "
               f"read input logprobs from here, planned again", flush=True)
@@ -1498,11 +1508,9 @@ def chunk_for(scheduler, chunk: int) -> int:
         from sglang.srt.layers.moe import kt_kv_vmm
 
         if HOST_KV_AFTER:
-            # chunk was sized on the layers' own cost; move only the rows that fit in the leftover room
             own_cost = (CARRY if n > 1 else 0) + _own(c, done + rem, lpc) + swa_cost(c)
             kv_budget = max(0, int(room - own_cost))
-            kv_need = _max_over_ranks(scheduler, getattr(kt_kv_vmm, "prompt_rows_need", lambda t, p=None: 0)(
-                rem, getattr(req, "prefix_indices", None)))
+            kv_need = _max_over_ranks(scheduler, getattr(kt_kv_vmm, "prompt_rows_need", lambda t, p=None: 0)(rem, getattr(req, "prefix_indices", None)))
             idle = max(0, -_max_over_ranks(scheduler, -getattr(kt_kv_vmm, "prompt_rows_idle", lambda: 0)()))
             kv_need = max(0, min(kv_need, kv_budget + idle))
             if kv_need and kt_lend.STATE.get("phase") == "prefill":
