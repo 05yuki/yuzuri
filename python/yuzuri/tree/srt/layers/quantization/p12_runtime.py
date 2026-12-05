@@ -37,6 +37,27 @@ def _find_lib_path() -> str:
     )
 
 
+def present() -> bool:
+    """libyuzuri_p12.so is where _lib loads it from (setup.sh builds it where nvcc is)."""
+    try:
+        _find_lib_path()
+        return True
+    except FileNotFoundError:
+        return False
+
+
+def switched_on(own: Optional[str] = None) -> bool:
+    """p12 for a path: its own variable's value when set (own), else YUZURI_P12 when set, else on where the library
+    is installed. p12 holds every BF16 weight exactly (the same products as BF16), so it needs no opt-in;
+    YUZURI_P12=0 turns it off."""
+    if own is not None:
+        return own == "1"
+    v = os.environ.get("YUZURI_P12")
+    if v is not None:
+        return v == "1"
+    return present()
+
+
 def _lib():
     global _LIB
     if _LIB is not None:
@@ -252,8 +273,10 @@ def _get_lend_scratch(dev: torch.device, need_elems: int, dtype: torch.dtype) ->
     idx = dev.index if dev.index is not None else torch.cuda.current_device()
     buf = _LEND_SCRATCH.get(idx)
     if buf is None or buf.numel() < need_elems or buf.dtype != dtype:
-        cap = max(need_elems, 32 * 1024 * 1024)
-        buf = torch.empty(cap, dtype=dtype, device=dev)
+        if buf is not None:
+            _LEND_SCRATCH.pop(idx, None)
+            del buf
+        buf = torch.empty(need_elems, dtype=dtype, device=dev)
         _LEND_SCRATCH[idx] = buf
     return buf
 

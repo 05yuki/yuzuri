@@ -237,7 +237,7 @@
   },
   {
    "name": "p12-bf16",
-   "for": "LLM-Fold12 12-bit exact lossless BF16 linear and MoE weights (opt-in via YUZURI_P12=1)",
+   "for": "LLM-Fold12 12-bit exact lossless BF16 linear and MoE weights (on where libyuzuri_p12.so is built; YUZURI_P12=0 turns it off)",
    "requires": [],
    "off": {
     "YUZURI_P12": "0",

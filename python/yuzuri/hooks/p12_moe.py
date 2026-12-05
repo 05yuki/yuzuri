@@ -1,6 +1,6 @@
 """LLM-Fold12 (p12) 12-bit exact lossless BF16 MoE weights for Yuzuri.
 
-Opt-in via SGLANG_P12_MOE=1 or YUZURI_P12=1.
+On where libyuzuri_p12.so is installed; SGLANG_P12_MOE=0 or YUZURI_P12=0 turns it off.
 Hooks UnquantizedFusedMoEMethod.{process_weights_after_loading, apply}:
 - Packs 3D CUDA BF16 MoE expert weights (w13_weight, w2_weight) into 12-bit exact p12 planes (~25% VRAM reduction).
 - Leaves kt_kv_hot_lend shadow modules untouched so dynamic hot-slot lending keeps working cleanly.
@@ -17,10 +17,9 @@ _STATS = {"layers": 0, "experts": 0, "bf16_bytes": 0, "p12_bytes": 0, "esc": 0, 
 
 
 def _enabled() -> bool:
-    v = os.environ.get("SGLANG_P12_MOE")
-    if v is not None:
-        return v == "1"
-    return os.environ.get("YUZURI_P12", "0") == "1"
+    from yuzuri.tree.srt.layers.quantization import p12_runtime
+
+    return p12_runtime.switched_on(os.environ.get("SGLANG_P12_MOE"))
 
 
 def _install(m):

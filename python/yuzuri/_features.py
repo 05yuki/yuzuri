@@ -62,8 +62,8 @@ TABLE = {
     "pre_sm80_sparse_decode": ("tier 0 13 sm89-attention", NEED, "the fused sparse decode below SM80"),
     "gguf_dense": ("tier 0.5 01 gguf", NEED, "GGUF dense weights"),
     "gguf_grouped": ("tier 0.5 01 gguf", NEED, "grouped GGUF products"),
-    "p12_linear": ("-", OPT, "LLM-Fold12 12-bit exact lossless BF16 linear weights (SGLANG_P12_LINEAR=1 or YUZURI_P12=1)"),
-    "p12_moe": ("-", OPT, "LLM-Fold12 12-bit exact lossless BF16 MoE weights (SGLANG_P12_MOE=1 or YUZURI_P12=1)"),
+    "p12_linear": ("-", OPT, "LLM-Fold12 12-bit exact lossless BF16 linear weights (off: SGLANG_P12_LINEAR=0 or YUZURI_P12=0)"),
+    "p12_moe": ("-", OPT, "LLM-Fold12 12-bit exact lossless BF16 MoE weights (off: SGLANG_P12_MOE=0 or YUZURI_P12=0)"),
     "language_model_only_any": ("-", OPT, "--language-model-only for any model that reads it"),
 }
 

@@ -1138,8 +1138,9 @@ def host_yield(device: int, need: int, why: str = "the weights", held_too: bool 
                       flush=True)
         if got >= need:
             break
-    if got < need and held_too:
-        got += _spots_out(device)
+    if got < need:
+        # held_too=False (hot lend): evict only dead spots not read by any request in flight
+        got += _spots_out(device, keep=None if held_too else _flight_locs())
     torch.cuda.synchronize(device)
     if not got and not held_too:
         return 0

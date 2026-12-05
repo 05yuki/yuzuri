@@ -182,6 +182,20 @@ def plan(host, model, a):
             # no set of nodes holds it: the pools stay the ranks' and the expert cache below (or the stop) answers
             pools = first
         else:
+            # past the ranks' nodes, every usable node that still fits takes a pool: a pool's threads and its node's
+            # memory channels serve the CPU experts' decode. The fewest nodes that fit made the count turn on what the
+            # nodes held at the launch: one card on four nodes was given two pools at one boot and three at another,
+            # 42.1 against 50.2 to 53.0 tok/s (05yuki/yuzuri-deepseek-v4.1-flash-1017#4, 12-04)
+            wider = list(pools)
+            for x in usable:
+                if x["node"] in {q["node"] for q in wider}:
+                    continue
+                wider = wider + [{"node": x["node"], "threads": max(4, x["physical_cores"] - 2),
+                                  "ram_free": x["mem_free"], "page_cache": x["file_pages"]}]
+                if short(wider):
+                    break
+                if not inter or inter % len(wider) == 0:
+                    pools = list(wider)
             need = node_need(pools)
             notes.append(f"the experts take {ram_need / GiB:.0f} GiB of RAM, and with the ranks' own "
                          f"{own_rank / GiB:.0f} GiB a rank that is more than the ranks' nodes hold: CPU pools on nodes "

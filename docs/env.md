@@ -324,7 +324,7 @@ Default is the value the code falls back to. A dash means the code only checks w
 | `YUZURI_CACHE` | - | _patched.py |
 | `YUZURI_FEATURES_OFF` | `""` | _features.py |
 | `YUZURI_HOOKS_OFF` | `""` | _finder.py |
-| `YUZURI_P12` | `"0"` | kt_kv_hot_lend.py, p12_linear.py, p12_moe.py |
+| `YUZURI_P12` | - | p12_runtime.py |
 | `YUZURI_P12_LIB` | - | p12_runtime.py |
 | `YUZURI_PACKAGE` | `"0"` | _boot.py, check-hooks.py |
 | `YUZURI_PARK` | - | kt_park.py, park.py, serve.py |

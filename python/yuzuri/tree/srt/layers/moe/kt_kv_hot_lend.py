@@ -216,8 +216,8 @@ def _cap(wrapper) -> int:
 _FIXED_BYTES = 1024
 
 LAYERS: List["_Layer"] = []
-STATE = {"k": None, "want": True, "since": 0, "lent_slots": 0, "lends": 0, "releases": 0, "hooked": False,
-         "calls": 0, "checks": 0}
+STATE = {"k": None, "want": True, "since": 0, "lent_slots": 0, "any_lent": False, "lends": 0, "releases": 0,
+         "hooked": False, "calls": 0, "checks": 0}
 
 
 def _log(msg: str) -> None:
@@ -339,10 +339,9 @@ class _Layer:
 
 
 def _p12_hot_on() -> bool:
-    v = os.environ.get("KT_KV_HOT_P12")
-    if v is not None:
-        return v == "1"
-    return os.environ.get("YUZURI_P12", "0") == "1"
+    from yuzuri.tree.srt.layers.quantization import p12_runtime
+
+    return p12_runtime.switched_on(os.environ.get("KT_KV_HOT_P12"))
 
 
 def _p12_act_type(L) -> int:
@@ -2959,7 +2958,7 @@ def tick(runner) -> None:
         ripe = now - STATE.setdefault("stood_t", now) >= STATE.get("fill_s", 0.0)
         regrow = bool(_over_ranks([1 if ripe else 0])[0])
         if not regrow:
-            if DYNAMIC and DYN["on"] and LAYERS[0].k:
+            if DYNAMIC and DYN["on"] and STATE.get("any_lent", bool(STATE["lent_slots"])):
                 _dyn_round(LAYERS[0].slots[LAYERS[0].names[0][1]].device)
             return
     STATE.pop("stood", None)
@@ -2970,7 +2969,7 @@ def tick(runner) -> None:
         _spread_step(LAYERS[0].slots[LAYERS[0].names[0][1]].device)
         return
     if more and not regrow:
-        if DYNAMIC and DYN["on"] and LAYERS[0].k:
+        if DYNAMIC and DYN["on"] and STATE.get("any_lent", bool(STATE["lent_slots"])):
             _dyn_round(LAYERS[0].slots[LAYERS[0].names[0][1]].device)
         # the lend stands: pages freed since (a request ended) join it, and slots are added for them
         if not (STATE["hooked"] and getattr(m, "more_room", None) and m.more_room(RESERVE, MIN_MB << 20)):
@@ -3136,10 +3135,12 @@ def tick(runner) -> None:
                 for _, nm in L.names:
                     L.slots[nm][b:k].copy_(L.banks[nm][b:k], non_blocking=True)
         L.k = k
+    if _ep(LAYERS[0]) and _world() > 1:
+        spread = bool(_over_ranks([1 if spread else 0], torch.distributed.ReduceOp.MAX)[0])
     if spread:  # also with nothing waiting on this rank: under EP another rank's share may wait
         later.sort()  # the highest score last: _spread_step pops from the end
         STATE["backlog"], STATE["backlog_t"] = later, time.perf_counter()
-        STATE["backlog_n"] = -(-len(later) // FILL_SPREAD)
+        STATE["backlog_n"] = max(1, -(-len(later) // FILL_SPREAD))
     if PHASES:
         ev1.record()
     ph("fill issued")
@@ -3156,6 +3157,8 @@ def tick(runner) -> None:
     if PHASES:
         ph.parts.append(("fill on the GPU", ev0.elapsed_time(ev1)))
     STATE["lent_slots"] = sum(ks)
+    has_lent = int(bool(STATE["lent_slots"]))
+    STATE["any_lent"] = bool(_over_ranks([has_lent], torch.distributed.ReduceOp.MAX)[0]) if _world() > 1 else bool(has_lent)
     # what the slots hold beyond the KV pages: back at the window's start, so the
     # prefill plan counts it as free
     STATE["spare_held"] = max(0, sum(_cost(L, k) for L, k in zip(LAYERS, ks)) - int(m.STATE["bytes"]))
@@ -3273,7 +3276,15 @@ def shrink(need: int, why: str, exact: bool = False, slots=None, keep: bool = Fa
         exact, need = True, 0
         if slots <= 0:
             return 0
-    if not LAYERS or not STATE["lent_slots"] or (need <= 0 and slots is None):
+    if not LAYERS or (need <= 0 and slots is None):
+        return 0
+    # Every TP rank calls shrink() together, but ranks can hold different slot counts (different free VRAM at lend).
+    # If any rank still has lent slots, every rank must stay on the collective path (_over_ranks and _union) instead
+    # of returning early when its own lent_slots hit 0, or the other ranks time out in _union's device all_reduce.
+    has_lent = int(bool(STATE["lent_slots"]))
+    any_lent = _over_ranks([has_lent], torch.distributed.ReduceOp.MAX)[0] if _world() > 1 else has_lent
+    if not any_lent:
+        STATE["any_lent"] = False
         return 0
     from sglang.srt.layers.moe import kt_kv_prefill_lend as m
 
@@ -3304,64 +3315,68 @@ def shrink(need: int, why: str, exact: bool = False, slots=None, keep: bool = Fa
             break
         freed += _cost(LAYERS[i], ks[i]) - _cost(LAYERS[i], ks[i] - 1)
         ks[i] -= 1
-    if DYNAMIC and DYN["on"]:
-        _dyn_settle(dev)
-        tbl, sc = STATE["tbl"], DYN["scores"]
-        out, moved = [], []
+    if sum(old) > sum(ks):
+        if DYNAMIC and DYN["on"]:
+            _dyn_settle(dev)
+            tbl, sc = STATE["tbl"], DYN["scores"]
+            out, moved = [], []
+            for L, k in zip(LAYERS, ks):
+                if k >= L.k:
+                    continue
+                held = L.held
+                order = sorted(range(L.k), key=lambda j: (held[j] >= 0, float(sc[L.idx][held[j]]) if held[j] >= 0 else 0.0, -j))
+                drop = set(order[: L.k - k])
+                if keep:  # the highest-scored last, after what an earlier chunk of the window sent out (lower still)
+                    L.back = (L.__dict__.get("back") or []) + [held[j] for j in order[: L.k - k] if held[j] >= 0]
+                out += [L.idx * tbl.shape[1] + held[j] for j in drop if held[j] >= 0]
+                holes = [j for j in range(k) if j in drop]
+                stay = [j for j in range(k, L.k) if j not in drop]
+                for h, t in zip(holes, stay):
+                    for _, nm in L.names:
+                        L.slots[nm][h].copy_(L.slots[nm][t])
+                    held[h] = held[t]
+                    moved.append((L.idx, held[h], h))
+                for j in range(k, L.x):
+                    held[j] = -1
+            if out:
+                tbl.view(-1).index_fill_(0, _to_dev(out, dev), -1)
+            if moved:
+                t = _to_dev(moved, dev)
+                tbl[t[:, 0], t[:, 1]] = t[:, 2]
+        elif DYNAMIC:
+            # no rounds (the slots hold what the banks gave them): the slots that go leave the table
+            tbl = STATE["tbl"]
+            out = [L.idx * tbl.shape[1] + L.held[j] for L, k in zip(LAYERS, ks) for j in range(k, L.k) if L.held[j] >= 0]
+            for L, k in zip(LAYERS, ks):
+                for j in range(k, L.x):
+                    L.held[j] = -1
+            if out:
+                tbl.view(-1).index_fill_(0, _to_dev(out, dev), -1)
+        kd = _k_dev(dev)
+        kd.copy_(torch.tensor(ks, dtype=torch.int64))
+        torch.cuda.synchronize(dev)
         for L, k in zip(LAYERS, ks):
-            if k >= L.k:
-                continue
-            held = L.held
-            order = sorted(range(L.k), key=lambda j: (held[j] >= 0, float(sc[L.idx][held[j]]) if held[j] >= 0 else 0.0, -j))
-            drop = set(order[: L.k - k])
-            if keep:  # the highest-scored last, after what an earlier chunk of the window sent out (lower still)
-                L.back = (L.__dict__.get("back") or []) + [held[j] for j in order[: L.k - k] if held[j] >= 0]
-            out += [L.idx * tbl.shape[1] + held[j] for j in drop if held[j] >= 0]
-            holes = [j for j in range(k) if j in drop]
-            stay = [j for j in range(k, L.k) if j not in drop]
-            for h, t in zip(holes, stay):
+            if k < L.k:
                 for _, nm in L.names:
-                    L.slots[nm][h].copy_(L.slots[nm][t])
-                held[h] = held[t]
-                moved.append((L.idx, held[h], h))
-            for j in range(k, L.x):
-                held[j] = -1
-        if out:
-            tbl.view(-1).index_fill_(0, _to_dev(out, dev), -1)
-        if moved:
-            t = _to_dev(moved, dev)
-            tbl[t[:, 0], t[:, 1]] = t[:, 2]
-    elif DYNAMIC:
-        # no rounds (the slots hold what the banks gave them): the slots that go leave the table
-        tbl = STATE["tbl"]
-        out = [L.idx * tbl.shape[1] + L.held[j] for L, k in zip(LAYERS, ks) for j in range(k, L.k) if L.held[j] >= 0]
-        for L, k in zip(LAYERS, ks):
-            for j in range(k, L.x):
-                L.held[j] = -1
-        if out:
-            tbl.view(-1).index_fill_(0, _to_dev(out, dev), -1)
-    kd = _k_dev(dev)
-    kd.copy_(torch.tensor(ks, dtype=torch.int64))
-    torch.cuda.synchronize(dev)
-    for L, k in zip(LAYERS, ks):
-        if k < L.k:
-            for _, nm in L.names:
-                a, b = _span(L, nm, k), _span(L, nm, L.k)
-                if b > a:
-                    kt_kv_vmm.release(L.slots[nm], a, b - a)
-            L.k = k
+                    a, b = _span(L, nm, k), _span(L, nm, L.k)
+                    if b > a:
+                        kt_kv_vmm.release(L.slots[nm], a, b - a)
+                L.k = k
     if DYNAMIC:
         _union()
     STATE["lent_slots"] = sum(ks)
+    has_lent = int(bool(STATE["lent_slots"]))
+    STATE["any_lent"] = bool(_over_ranks([has_lent], torch.distributed.ReduceOp.MAX)[0]) if _world() > 1 else bool(has_lent)
     STATE["spare_held"] = max(0, sum(_cost(L, k) for L, k in zip(LAYERS, ks)) - max(0, int(m.STATE["bytes"]) - want))
     if keep:
         STATE["owed"] = int(STATE.get("owed", 0) or 0) + freed
-    STATE["shrinks"] = STATE.get("shrinks", 0) + 1
-    if STATE["shrinks"] in (1, 2, 3, 10, 100, 1000, 10000) or CHECK or PHASES:
-        _log(f"shrink {STATE['shrinks']} ({why}): {sum(old) - sum(ks)} of {sum(old)} slots out for "
-             + ("the rows the card is short of" if slots is not None else
-                f"the {need / 2**20:.0f} MiB the card is short" if exact else f"{want / 2**20:.0f} MiB of K/V")
-             + f" ({freed / 2**20:.0f} MiB freed) in {(time.perf_counter() - t0) * 1e3:.1f} ms")
+    if sum(old) > sum(ks):
+        STATE["shrinks"] = STATE.get("shrinks", 0) + 1
+        if STATE["shrinks"] in (1, 2, 3, 10, 100, 1000, 10000) or CHECK or PHASES:
+            _log(f"shrink {STATE['shrinks']} ({why}): {sum(old) - sum(ks)} of {sum(old)} slots out for "
+                 + ("the rows the card is short of" if slots is not None else
+                    f"the {need / 2**20:.0f} MiB the card is short" if exact else f"{want / 2**20:.0f} MiB of K/V")
+                 + f" ({freed / 2**20:.0f} MiB freed) in {(time.perf_counter() - t0) * 1e3:.1f} ms")
     return freed
 
 
@@ -3407,4 +3422,5 @@ def release(why: str) -> None:
         _log(f"release {STATE['releases']} ({why}): {STATE['lent_slots']} slots out in "
              f"{(time.perf_counter() - t0) * 1e3:.1f} ms" + (f" [{ph}]" if PHASES else ""))
     STATE["lent_slots"] = 0
+    STATE["any_lent"] = False
     STATE["spare_held"] = 0

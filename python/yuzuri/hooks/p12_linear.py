@@ -1,6 +1,6 @@
 """LLM-Fold12 (p12) 12-bit exact lossless BF16 linear weights for Yuzuri.
 
-Opt-in via SGLANG_P12_LINEAR=1 or YUZURI_P12=1.
+On where libyuzuri_p12.so is installed; SGLANG_P12_LINEAR=0 or YUZURI_P12=0 turns it off.
 Hooks UnquantizedLinearMethod.{process_weights_after_loading, apply}:
 - Packs 2D CUDA BF16 linear weights on GPU into 12-bit exact p12 planes (~25% VRAM reduction, 0 bit loss).
 - Registers p12_sm / p12_ex as nn.Parameter so kt_lend (prefill-lend) automatically lends and restores them.
@@ -15,12 +15,64 @@ from yuzuri.hooks._seam import wrap
 REPLACES = ["srt/layers/quantization/unquant.py"]
 _STATS = {"layers": 0, "bf16_bytes": 0, "p12_bytes": 0, "esc": 0, "elems": 0, "logged": False}
 _MODEL = [None]  # the model while the loader processes its weights
+_DIRECT_WEIGHT_CACHE = {}  # module class -> {child attr name: "Class.method"} for runtime direct .weight reads
+_SETUP_METHOD_NAMES = frozenset({
+    "__init__",
+    "__post_init__",
+    "load_weights",
+    "post_load_weights",
+    "process_weights_after_loading",
+    "get_embed_and_head",
+})
+_SETUP_METHOD_PREFIXES = ("setup_", "_setup_", "_fold_", "_prewarm_", "_load_", "load_")
+_META_ATTRS = frozenset({"dtype", "device", "is_cuda", "requires_grad"})
 
 
-def _read_elsewhere(w):
-    """The module attribute through which the model also reads w's bytes (a stack of several weights the model made
-    and multiplies by itself), or None. Such a weight is not packed: its BF16 bytes stay for that tensor, and planes
-    beside them would hold the rows twice."""
+def _direct_weight_reads(cls):
+    """Child submodule attribute names whose `.weight` tensor is read directly by runtime methods of `cls`
+    (bypassing the child linear module's forward / apply), cached per class."""
+    cached = _DIRECT_WEIGHT_CACHE.get(cls)
+    if cached is not None:
+        return cached
+    import dis
+    import inspect
+
+    hits = {}
+    for base in cls.__mro__:
+        if base.__module__.startswith(("torch.", "builtins")):
+            continue
+        for mname, fn in base.__dict__.items():
+            if mname in _SETUP_METHOD_NAMES or mname.startswith(_SETUP_METHOD_PREFIXES):
+                continue
+            if isinstance(fn, (staticmethod, classmethod)):
+                fn = fn.__func__
+            elif isinstance(fn, property):
+                fn = fn.fget
+            if fn is None:
+                continue
+            try:
+                fn = inspect.unwrap(fn)
+            except Exception:
+                pass
+            code = getattr(fn, "__code__", None)
+            if code is None:
+                continue
+            ins = list(dis.get_instructions(code))
+            for i in range(len(ins) - 1):
+                a, b = ins[i], ins[i + 1]
+                if a.opname == "LOAD_ATTR" and b.opname == "LOAD_ATTR" and b.argval == "weight":
+                    if i + 2 < len(ins) and ins[i + 2].opname == "LOAD_ATTR" and ins[i + 2].argval in _META_ATTRS:
+                        continue
+                    hits.setdefault(a.argval, f"{base.__name__}.{mname}")
+    _DIRECT_WEIGHT_CACHE[cls] = hits
+    return hits
+
+
+def _read_elsewhere(w, layer=None):
+    """The module attribute or runtime method through which the model also reads w's bytes (a stack of several weights
+    the model made and multiplies by itself, or a parent module whose runtime method passes `self.<child>.weight`
+    directly to a kernel), or None. Such a weight is not packed: its BF16 bytes stay for that caller, and planes beside
+    them would hold the rows twice."""
     import torch
 
     model = _MODEL[0]
@@ -28,6 +80,12 @@ def _read_elsewhere(w):
         return None
     lo, hi = w.data_ptr(), w.data_ptr() + w.numel() * w.element_size()
     for mod in model.modules():
+        if layer is not None and mod is not layer:
+            reads = _direct_weight_reads(type(mod))
+            if reads:
+                for attr, child in mod._modules.items():
+                    if child is layer and attr in reads:
+                        return f"{reads[attr]} ({attr}.weight)"
         for attr, val in vars(mod).items():
             if not torch.is_tensor(val) or isinstance(val, torch.nn.Parameter) or not val.is_cuda or val.numel() == 0:
                 continue
@@ -38,10 +96,9 @@ def _read_elsewhere(w):
 
 
 def _enabled() -> bool:
-    v = os.environ.get("SGLANG_P12_LINEAR")
-    if v is not None:
-        return v == "1"
-    return os.environ.get("YUZURI_P12", "0") == "1"
+    from yuzuri.tree.srt.layers.quantization import p12_runtime
+
+    return p12_runtime.switched_on(os.environ.get("SGLANG_P12_LINEAR"))
 
 
 def _install(m):
@@ -74,7 +131,7 @@ def _install(m):
         if type(layer).__name__ in ("ParallelLMHead", "VocabParallelEmbedding") or getattr(layer, "org_vocab_size", None) is not None:
             return
 
-        held = _read_elsewhere(w)
+        held = _read_elsewhere(w, layer)
         if held is not None:
             _STATS.setdefault("kept", {}).setdefault(held, [0, 0])
             _STATS["kept"][held][0] += 1

@@ -306,6 +306,98 @@ class FakePrefixAndNodeHeadroom(unittest.TestCase):
         # at the end node 0 is back to 95: the ends alone would say 5
         self.assertEqual(w.close(), 60)
 
+    def test_chunk_for_checks_fits_on_page_evened_chunk(self):
+        # 35,000 tokens with page_size=64: 2 evened chunks are 17,536 (not ALIGN-rounded 18,432).
+        # When 17,536 fits the room (including hot memory) and 18,432 does not, chunk_for must pick 2 x 17,536.
+        import sys
+        import types
+
+        m = plan([[
+            (16384, 16384, 4228, 0),
+            (16384, 32768, 4985, 0),
+            (16384, 49152, 4985, 0),
+            (18432, 30720, 5518, 0),
+        ]])
+        m.ENABLED = True
+        m.LIVE = False
+        m.FREE = 6200 * M
+        m._margin = lambda: 128 * M
+        m._stream_from = lambda: 1024
+        m._sync = lambda s: None
+        m._reduce = lambda s, vals, low=False: list(vals)
+        m._max_over_ranks = lambda s, v: int(v)
+        m._node_cap = lambda s, c: c
+
+        fake_lend = types.SimpleNamespace(STATE={"phase": "decode", "fw": None, "scratch_kept": 0},
+                                          hot_standing=lambda: 0)
+        fake_kpl = types.SimpleNamespace(loan_estimate=lambda s, r: 0, swa_terms=lambda: None,
+                                         bind_tree=lambda s: None, swa_room=lambda *a, **k: None)
+        fake_vmm = types.SimpleNamespace(prompt_rows_need=lambda t, p=None: 0,
+                                         prompt_rows_idle=lambda: 0,
+                                         prompt_rows_room=lambda: 0,
+                                         prompt_rows=lambda *a, **k: 0)
+        fake_moe = types.SimpleNamespace(kt_lend=fake_lend, kt_kv_prefill_lend=fake_kpl, kt_kv_vmm=fake_vmm)
+        saved = {k: sys.modules.get(k) for k in ("sglang", "sglang.srt", "sglang.srt.layers", "sglang.srt.layers.moe", "sglang.srt.mem_cache", "sglang.srt.mem_cache.common")}
+        sys.modules["sglang"] = types.SimpleNamespace()
+        sys.modules["sglang.srt"] = types.SimpleNamespace()
+        sys.modules["sglang.srt.layers"] = types.SimpleNamespace()
+        sys.modules["sglang.srt.layers.moe"] = fake_moe
+        sys.modules["sglang.srt.mem_cache"] = types.SimpleNamespace()
+        sys.modules["sglang.srt.mem_cache.common"] = types.SimpleNamespace(match_kv_cache=lambda *a, **k: None)
+
+        class FakeReq:
+            rid = "r35k"
+            origin_input_ids = list(range(35000))
+            output_ids = []
+            prefix_len = 0
+            prefix_indices = None
+            return_logprob = False
+
+        class FakeSched:
+            chunked_req = None
+            waiting_queue = [FakeReq()]
+            page_size = 64
+            tree_cache = None
+
+        try:
+            c = m.chunk_for(FakeSched(), 35840)
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    sys.modules.pop(k, None)
+                else:
+                    sys.modules[k] = v
+        # 18,432 priced ~6370 MiB > 6072 MiB room, while evened 17,536 priced <= 6072 MiB room
+        self.assertEqual(c, 17536)
+
+    def test_extrapolated_entry_bounded_by_nearby_size_measured_at_sequence(self):
+        # 35K #1 measured 17,536 at seq 17,536 (4,632 MiB) and 17,464 at seq 35,000 (5,060 MiB),
+        # while 16,384 jumped 4,228 -> 4,985. At seq 35,000, 17,536 must stay near 5,060 * (17536/17464) ~ 5,081 MiB,
+        # not jump to 5,442 MiB and knock 35K #2 back to 3 chunks.
+        m = plan([[
+            (16384, 16384, 4228, 0),
+            (16384, 32768, 4985, 0),
+            (16384, 49152, 4985, 0),
+            (17536, 17536, 4632, 0),
+            (17464, 35000, 5060, 0),
+        ]])
+        self.assertLessEqual(m._own(17536, 35000), 5090 * M)
+        self.assertGreaterEqual(m._own(17536, 35000), 5060 * M)
+
+    def test_extrapolated_entry_preserves_monotonicity_for_superlinear_larger_size(self):
+        # fngguf1 regression: 24,576 measured superlinearly at seq 24,576 (6,800 MiB) while 16,384 was
+        # measured to seq 49,152 (3,980 MiB). Extrapolating 24,576 to seq 35,000 must NEVER clamp down
+        # using 16,384's linear slope below 24,576's own measured peak, nor drag 17,536 at 35,000 below
+        # its own cost at 17,536.
+        m = plan([[
+            (16384, 16384, 3800, 0),
+            (16384, 35000, 3980, 0),
+            (16384, 49152, 3980, 0),
+            (24576, 24576, 6800, 0),
+        ]])
+        self.assertGreaterEqual(m._entry(24576, 35000), 6800 * M)
+        self.assertGreaterEqual(m._own(17536, 35000), m._own(17536, 17536))
+
 
 if __name__ == "__main__":
     unittest.main()

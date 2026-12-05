@@ -141,8 +141,17 @@ def _entry(r, s):
     last, ref = pts[-1][0], REF[0]
     if s <= last or ref is None or ref == r:
         return _at(pts, s)
+    base = max(g for _, g in pts)
     rise = max(0.0, _at(TABLE[ref], s) - _at(TABLE[ref], last))
-    return max(g for _, g in pts) + rise * max(1.0, r / ref)
+    est = base + rise * max(1.0, r / ref)
+    # Only bound an extrapolation by a nearby tail chunk already measured to >= s (within 5% of r,
+    # e.g. 17,464 vs 17,536 for a 35K prompt), and never below r's own measured peak `base` so
+    # monotonicity in sequence length s is preserved and superlinear larger chunks stay safe.
+    lo = [q for q, p in TABLE.items() if r * 0.95 <= q < r and p[-1][0] >= s]
+    if lo:
+        r_lo = max(lo)
+        est = min(est, max(base, _at(TABLE[r_lo], s) * (r / r_lo)))
+    return est
 
 
 def _curve(s):
@@ -944,15 +953,8 @@ def _live_room(scheduler):
                 from sglang.srt.layers.moe import kt_ledger
 
                 # with what the hot slots that stayed through the window still give when a chunk wants it
-                # (the lend takes them out on window_want): the plan's free memory has their spare in it, and
-                # read without it a window's room came out 0.5 to 1.1 GiB under what its forward then grew
-                # in (Flash-Next NVFP4 on two cards: 4.53 GiB read, 5,601 MiB grown, 11-29)
-                try:
-                    from sglang.srt.layers.moe import kt_kv_hot_lend
-
-                    hot = int(kt_kv_hot_lend.STATE.get("spare_held", 0) or 0)
-                except ImportError:
-                    hot = 0
+                # (the lend takes them out on window_want): count all standing hot memory, matching chunk_for
+                hot = int(_kl.hot_standing())
                 f += _reduce(scheduler, [hot], low=True)[0]
                 # less what the last chunks' forwards grew past the plan's word, the most over the ranks
                 live = f - _margin() - _max_over_ranks(scheduler, kt_ledger.chunk_short(torch.cuda.current_device()))
@@ -1062,9 +1064,31 @@ def _window_chunk(req, rem: int, done: int, cap: int, scheduler=None) -> int:
         c = base
         while c + ALIGN <= cap and c < rem and cost(c + ALIGN) + rows(c + ALIGN) <= limit:
             c += ALIGN
+        if live is not None and cost(c) > limit:
+            # live room is smaller than the plan's base chunk itself (e.g. an extend's rows
+            # moved spots before the window opened): shrink below base only when the smaller
+            # chunk leaves room for the remaining prompt's KV rows (avoids a shrink feedback
+            # loop when a prompt's total KV exceeds the card regardless of chunk size)
+            c_try = c
+            while c_try - ALIGN >= ALIGN and cost(c_try) > limit:
+                c_try -= ALIGN
+            n_try = max(1, math.ceil(rem / c_try))
+            c_try = _no_tail(min(c_try, _even(rem, n_try)), rem)
+            _need = need_of
+            if _need is None:
+                try:
+                    from sglang.srt.layers.moe import kt_kv_vmm as _vmm
+
+                    _need = getattr(_vmm, "prompt_rows_need", None)
+                except ImportError:
+                    _need = None
+            rem_rows = _max_over_ranks(scheduler, _need(rem, prefix)) if _need is not None else 0
+            if rem_rows <= limit - cost(c_try):
+                c = c_try
         n = max(1, math.ceil(rem / c))
         even = _even(rem, n)
-        c = _no_tail(max(base, min(c, even)), rem)
+        floor = base if c >= base else ALIGN
+        c = _no_tail(max(floor, min(c, even)), rem)
         if e:
             # this window's rows: the chunks of the pages its tokens are given that the card does not hold, the
             # most over the ranks, within what is left of the plan's share
@@ -1425,14 +1449,17 @@ def chunk_for(scheduler, chunk: int) -> int:
         one, carries what the earlier ones left: it is the one that must fit."""
         return (CARRY if n > 1 else 0) + _own(c, done + rem, lpc) + swa_cost(c) <= room
 
-    # the fewest chunks whose equal size, in whole ALIGN steps, fits (the step
-    # rounds a chunk up: 35,000 in three is 11,667 rows, 12,288 once aligned)
+    # the chunks even out in the scheduler's own step (a page of the pool; it cuts a chunk to whole pages), not in
+    # ALIGN steps: 35,000 in two is 17,536 rows, not 18,432. Check fits() on that evened size directly so rounding up
+    # to ALIGN does not reject a smaller chunk count whose evened chunks fit the room (including all hot memory).
+    STEP[0] = max(1, int(getattr(scheduler, "page_size", 0) or getattr(getattr(scheduler, "tree_cache", None),
+                                                                        "page_size", 0) or 1))
+    # the fewest chunks whose equal size fits
     # over the launch chunk by up to TAIL_STEPS aligned steps when that spares a chunk (a
     # chunk of the streamed prefill sweeps every expert once; a tail chunk pays the same)
     slack = chunk + ALIGN * TAIL_STEPS
     for n in range(1, 257):
-        c = math.ceil(rem / n)
-        c = max(ALIGN, -(-c // ALIGN) * ALIGN)
+        c = max(ALIGN, _even(rem, n) if n > 1 else -(-rem // ALIGN) * ALIGN)
         if not TAIL_STEPS:
             c = min(chunk, c)
         elif c > slack:
@@ -1445,11 +1472,6 @@ def chunk_for(scheduler, chunk: int) -> int:
         if TAIL_STEPS:
             c = min(chunk, ALIGN)
     n = max(1, math.ceil(rem / c))  # the launch chunk may cap it (V4.1's SWA pool)
-    # the chunks even out in the scheduler's own step (a page of the pool; it cuts a chunk to whole pages), not in
-    # ALIGN steps: 35,000 in two was 18,432 and 16,568, the 1,024-row step having rounded the half up and left the
-    # last window short by it (11-13). A smaller chunk fits where the larger did
-    STEP[0] = max(1, int(getattr(scheduler, "page_size", 0) or getattr(getattr(scheduler, "tree_cache", None),
-                                                                        "page_size", 0) or 1))
     if n > 1:
         c = min(c, _even(rem, n))
     if again and flip:
