@@ -291,6 +291,11 @@
    "name": "gguf-lend",
    "for": "the lends on a GGUF pack, by the checkpoint's format",
    "recipe": "gguf-lend"
+  },
+  {
+   "name": "indexer-topk-order",
+   "for": "the V4.1 indexer's prefill top-k in index order, the same picks on every run (KT_IDX_TOPK_ORDER=0 leaves it out)",
+   "recipe": "-"
   }
  ]
 }

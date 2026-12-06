@@ -6,7 +6,7 @@ The launcher sets what a run needs. A variable here is a switch for a measuremen
 
 Default is the value the code falls back to. A dash means the code only checks whether it is set, or takes the default from elsewhere.
 
-316 names.
+317 names.
 
 ## KT_
 
@@ -126,6 +126,7 @@ Default is the value the code falls back to. A dash means the code only checks w
 | `KT_IDX_LIVE_TOPK_FULLKEY` | `"0"` | live_topk.py |
 | `KT_IDX_LIVE_TOPK_SPLIT` | `"8192"` | live_topk.py |
 | `KT_IDX_LIVE_TOPK_SPLIT_BLOCKS` | `"4096"` | live_topk.py |
+| `KT_IDX_TOPK_ORDER` | `"1"` | indexer_topk_order.py |
 | `KT_INDEXER_LOGITS_MB` | `"0"` | indexer_small_cards.py |
 | `KT_IO_CPUS` | `""` | kt_stream_prefill_gguf_nvme.py |
 | `KT_KV_HOT_CHECK` | `"0"` | kt_kv_hot_lend.py |

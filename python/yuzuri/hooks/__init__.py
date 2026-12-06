@@ -13,6 +13,7 @@ from yuzuri.hooks import (  # noqa: F401
     indexer_live_topk,
     indexer_no_deepgemm_sm12x,
     indexer_small_cards,
+    indexer_topk_order,
     kt_ep_methods,
     kt_routed_scale_once,
     kt_shared_experts,

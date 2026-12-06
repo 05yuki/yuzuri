@@ -54,6 +54,7 @@ TABLE = {
     "park": ("-", OPT, "YUZURI_PARK=1: the server leaves the cards and comes back with its sessions"),
     "indexer_no_deepgemm_sm12x": ("-", NEED, "the torch indexer on SM12x"),
     "indexer_small_cards": ("-", OPT, "the indexer's score product reduced in place"),
+    "indexer_topk_order": ("-", OPT, "the V4.1 indexer's prefill picks in index order, the same on every run"),
     "sparse_mla_by_layout": ("tier 0 11 v41-kv-layout", NEED, "the sparse MLA kernel by the latent's layout"),
     "sparse_mla_window_calls": ("-", OPT, "FlashInfer's prepared calls of a prefill window dropped at its end"),
     "pre_sm90_sparse_attention": ("tier 0 13 sm89-attention", NEED, "DSV4 sparse attention on SM89 and SM75"),
