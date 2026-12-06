@@ -4,7 +4,9 @@
   {"commit": "d193c34ae4b138aae4b8c0479ff395b0138a0156", "tree": "upstream main, no patches", "date": "2026-11-13"},
   {"commit": "8c7ec05287904d88854d9fb5bcbe1a5181282b5e", "tree": "upstream main with the recipe's tier 0 patches", "date": "2026-11-15"},
   {"commit": "401d0c792902115eac9a2ae62e6e11ead80677f0", "tree": "upstream main with the six model patches of the DeepSeek-V4.1 recipe", "date": "2026-11-20"},
-  {"commit": "a9a27e9255863d44e15a2965b9cf550ffcd19e9b", "tree": "upstream main with the six model patches of the DeepSeek-V4.1 recipe", "date": "2026-11-27"}
+  {"commit": "a9a27e9255863d44e15a2965b9cf550ffcd19e9b", "tree": "upstream main with the six model patches of the DeepSeek-V4.1 recipe", "date": "2026-11-27"},
+  {"commit": "b69214f35e86050e9e7663fefb0836c2b630b323", "tree": "upstream PR #55182 (Qwen4 day-0 support)", "date": "2026-12-05"},
+  {"commit": "ab8a0456293370df15f28b1c916d36c84e315117", "tree": "upstream main with the six model patches of the DeepSeek-V4.1 recipe", "date": "2026-12-06"}
  ],
  "fetched": [
   "srt/layers/moe/kt_gguf_moe_mmq/llama_mmq/ggml/"

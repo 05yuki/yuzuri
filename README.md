@@ -85,7 +85,7 @@ TP=2:
 | | | off | 262,144 | 27 a layer | 46.6 tok/s | 287 tok/s | 283 tok/s | 46.0 tok/s | 1.5882 |
 | Qwen3.8-Flash-Next | GGUF IQ3_S | on | 262,144 | 4,591 (95–96 a layer) | 81.2 tok/s | 4,424 tok/s | 4,064 tok/s | 62.5 tok/s | 1.5955 |
 | | | off | 262,144 | 28 a layer | 54.0 tok/s | 437 tok/s | 438 tok/s | 53.7 tok/s | 1.5973 |
-| Qwen3.8-Flash-Next | bf16 (p12) | on | 262,144 | 1,990 (41–42 a layer) | 36.5 tok/s | 2,556 tok/s | 2,607 tok/s | 26.3 tok/s | 1.5812 |
+| Qwen3.8-Flash-Next | bf16 (p12) | on | 262,144 | 1,990 (41–42 a layer) | 37.1 tok/s | 2,555 tok/s | 2,619 tok/s | 27.0 tok/s | 1.5817 |
 | | bf16 | off | 262,144 | 1 a layer | 22.2 tok/s | 144 tok/s | 144 tok/s | 22.0 tok/s | 1.5794 |
 | Qwen3.5-35B-A3B | bf16 (p12) | on | 262,144 | 4,823 (120–121 a layer) | 119.6 tok/s | 9,141 tok/s | 6,475 tok/s | 76.1 tok/s | 1.7764 |
 | | bf16 | off | 262,144 | 54 a layer | 55.0 tok/s | 440 tok/s | 435 tok/s | 49.6 tok/s | 1.7766 |
@@ -102,11 +102,11 @@ TP=1:
 |---|---|---|---|---|---|---|---|---|---|
 | Qwen4-35B-A3B | bf16 (p12) | on | 1,048,576 | 1,601 (40–41 a layer) | 61.6 tok/s | 5,293 tok/s | 4,897 tok/s | 43.8 tok/s | 1.6498 |
 | | bf16 | off | 242,560 | 1 a layer | 33.1 tok/s | 219 tok/s | 220 tok/s | 32.8 tok/s | 1.6488 |
-| Qwen3.8-Flash-Next | NVFP4 (ModelOpt, W4A4) | on | 262,144 | 1,135 (23–24 a layer) | 43.6 tok/s | 3,406 tok/s | 2,754 tok/s | 33.3 tok/s | 1.5957 |
+| Qwen3.8-Flash-Next | NVFP4 (ModelOpt, W4A4) | on | 262,144 | 1,135 (23–24 a layer) | 40.0 tok/s | 4,016 tok/s | 3,771 tok/s | 33.5 tok/s | 1.5948 |
 | | | off | 18,240 | 1 a layer | 33.2 tok/s | 166 tok/s (17,240 tokens) | does not fit the pool | | 1.5902 |
-| Qwen3.8-Flash-Next | GGUF IQ3_S | on | 262,144 | 3,612 (75–76 a layer) | 60.8 tok/s | 2,990 tok/s | 2,721 tok/s | 40.8 tok/s | 1.5957 |
+| Qwen3.8-Flash-Next | GGUF IQ3_S | on | 262,144 | 3,612 (75–76 a layer) | 54.6 tok/s | 3,002 tok/s | 2,822 tok/s | 40.4 tok/s | 1.5957 |
 | | | off | 196,416 | 1 a layer | 39.5 tok/s | 267 tok/s | 269 tok/s | 39.2 tok/s | 1.5947 |
-| Qwen3.8-Flash-Next | bf16 (p12) | on | 262,144 | 340 (7–8 a layer) | 24.0 tok/s | 1,187 tok/s | 1,111 tok/s | 21.3 tok/s | 1.5809 |
+| Qwen3.8-Flash-Next | bf16 (p12) | on | 262,144 | 340 (7–8 a layer) | 24.0 tok/s | 1,187 tok/s | 1,394 tok/s | 21.3 tok/s | 1.5796 |
 | | bf16 | off | 6,784 | 1 a layer | 21.1 tok/s | does not fit the pool | does not fit the pool | | 1.5775 |
 | Qwen3.5-35B-A3B | bf16 (p12) | on | 262,144 | 1,977 (49–50 a layer) | 63.4 tok/s | 7,035 tok/s | 4,170 tok/s | 40.6 tok/s | 1.7757 |
 | | bf16 | off | 262,144 | 3 a layer | 36.2 tok/s | 227 tok/s | 223 tok/s | 32.2 tok/s | 1.7755 |

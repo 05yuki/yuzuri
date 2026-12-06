@@ -306,6 +306,7 @@ Yuzuri pins no SGLang version. Tested SGLang commits on two RTX 5070 Ti (SM120):
 | `401d0c7929` | upstream main with demo recipe's six model patches | 2026-11-20 |
 | `a9a27e9255` | upstream main with demo recipe's six model patches | 2026-11-27 |
 | `b69214f35e` | upstream PR #55182 (Qwen4 day-0 support) | 2026-12-05 |
+| `ab8a045629` | upstream main with demo recipe's six model patches | 2026-12-06 |
 
 Because hooks inspect the target function's signature rather than source line numbers, unrelated upstream edits to the
 same file do not break them (for example, SGLang `5e5e0d7904`, 456 commits past `401d0c7929`, changed 25 of 39 hooked
