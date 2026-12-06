@@ -49,8 +49,9 @@ def _install(m):
         first window from. Fresh prompts before the server reports ready, each twice the last, from two of the first
         chunk (KT_PREFILL_PLAN_SAFE) to the chunk ceiling (KT_PREFILL_LEND_MAX_CHUNK): the plan measures its
         chunks on them, equal chunks along one sequence among them, and leaves them to the next launch in the lend's hint
-        file. No longer than the launch has taken so far (the next prompt is skipped when twice the last one's time would
-        pass that), and the prompts leave the cache after."""
+        file. The fallback ladder runs no longer than the launch has taken so far (the next prompt is skipped when twice
+        the last one's time would pass that); the fake-prefix probes run to their end. The prompts leave the cache
+        after."""
         import os
         import time
 
@@ -157,11 +158,11 @@ def _install(m):
                 base_prefix = max(align, (base_prefix // align) * align)
                 max_tail = min(ceiling, 32768)
                 n, tail = 0, 4 * a
+                # not cut on the time budget: a served prompt may take no chunk larger than the largest window
+                # measured (kt_prefill_plan.online_cap), so a probe skipped here caps the whole launch. V4.1 TP 1
+                # (12-06): a 181 s budget stopped them at 4,096 rows and a 35K prompt ran 9 chunks at 252 tok/s
+                # against 2 at 998. Each probe is one window of at most 32,768 rows
                 while tail <= max_tail and tail <= limit:
-                    if time.time() - t0 + 2 * last > budget:
-                        logger.info("Prefill plan: stopped before fake-prefix probe of %d tail tokens (budget %.0f s)",
-                                    tail, budget)
-                        break
                     prefix = min(base_prefix, max(0, ((limit - tail) // align) * align))
                     if prefix <= 0:
                         break
