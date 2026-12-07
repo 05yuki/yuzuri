@@ -6,7 +6,7 @@ The launcher sets what a run needs. A variable here is a switch for a measuremen
 
 Default is the value the code falls back to. A dash means the code only checks whether it is set, or takes the default from elsewhere.
 
-317 names.
+318 names.
 
 ## KT_
 
@@ -188,6 +188,7 @@ Default is the value the code falls back to. A dash means the code only checks w
 | `KT_LOAD_SKIP_CPU_EXPERTS` | `"1"` | load_skip_cpu_experts.py |
 | `KT_LOAD_SKIP_CPU_EXPERTS_RE` | `r"(?:^\|\.)layers\.(\d+)\..*\.experts\.(\d+)\."` | load_skip_cpu_experts.py |
 | `KT_MAMBA_REQUESTS` | `"0"` | kv_pool_seams.py |
+| `KT_MMQ_ADD_ORDER` | `"1"` | kt_stream_prefill.py |
 | `KT_MTP_GGUF` | - | moe_layer_kt_methods.py |
 | `KT_MTP_MMQ_CHUNK` | `"2048"` | kt_gguf_draft.py |
 | `KT_MXFP4_EXPERT_CACHE_GIB` | `"0"` | kt_stream_prefill.py |

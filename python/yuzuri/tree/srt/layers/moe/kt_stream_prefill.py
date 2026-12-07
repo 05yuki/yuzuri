@@ -82,6 +82,25 @@ W16 = os.environ.get("KT_GPU_STREAM_W16", "0") == "1"
 # at a time.
 MMQ = os.environ.get("KT_GPU_STREAM_MMQ", "0") == "1"
 MMQ_ROUTES = int(os.environ.get("KT_GPU_STREAM_MMQ_ROUTES", "8192") or 0)
+# KT_MMQ_ADD_ORDER=0: a block's routes added into the accumulator by one index_add_, as before 12-07 (for a
+# measurement); see add_routes
+ADD_ORDER = os.environ.get("KT_MMQ_ADD_ORDER", "1") == "1"
+
+
+def add_routes(acc, t, down, bounds, base: int, n: int, lo: int, hi: int) -> None:
+    """Routes lo..hi of an expert-sorted list (experts base..base+n, `bounds` the host's prefix sums of their
+    counts) into acc, one expert at a time. A token routed to two experts of the group is in t twice, and one
+    index_add_ over both adds the two rows with atomics in an order that changes run to run: the same prompt gave
+    other logits (V4.1 1017, 4,115 ids: the first token's gap moved by up to 2 nats). One expert's routes name
+    each token once, so each call adds every row once, in the experts' order."""
+    down = down.to(acc.dtype)
+    if not ADD_ORDER:
+        acc.index_add_(0, t, down)
+        return
+    for j in range(n):
+        a, b = max(bounds[base + j], lo) - lo, min(bounds[base + j + 1], hi) - lo
+        if b > a:
+            acc.index_add_(0, t[a:b], down[a:b])
 # KT_GPU_STREAM_SCALE_BYTES=1: pack kt-kernel's fp32 MXFP4 scale arenas into one-byte E8M0 exponents
 # once in THP-pinned host memory and DMA 1 byte/block instead of 4 (bit-identical in MMQ mode).
 SCALE_BYTES = os.environ.get("KT_GPU_STREAM_SCALE_BYTES", "0") == "1"
@@ -1707,7 +1726,7 @@ class KTStreamPrefill:
                     h = (torch.nn.functional.silu(gate) * up).to(torch.bfloat16)
                     down = MMQ.moe_mmq_sorted(h, self._mmq_blk[2][:n], e1, bb, GGML_TYPE_MXFP4, self.K).view(-1, self.K)
                     down.mul_(topk_weights[t, sidx].to(torch.float32).unsqueeze(1))
-                    acc.index_add_(0, t, down.to(acc.dtype))
+                    add_routes(acc, t, down, bl, base, n, r0, r1)
                 stats["moe_enq"] += time.perf_counter() - t0
                 if pending is not None:
                     self._stage_cache_end(pending, stats)
@@ -1778,7 +1797,7 @@ class KTStreamPrefill:
                 h = (torch.nn.functional.silu(gate) * up).to(torch.bfloat16)
                 down = MMQ.moe_mmq_sorted(h, self._mmq_blk[2][:n], e1, bb, GGML_TYPE_MXFP4, self.K).view(-1, self.K)
                 down.mul_(topk_weights[t, sidx].to(torch.float32).unsqueeze(1))
-                acc.index_add_(0, t, down.to(acc.dtype))
+                add_routes(acc, t, down, bl, base, n, r0, r1)
             stats["moe_enq"] += time.perf_counter() - t0
 
     def _group_body(self, layer, gi: int, base: int, n: int, xq, sf, topk_weights, ids32, acc, out):

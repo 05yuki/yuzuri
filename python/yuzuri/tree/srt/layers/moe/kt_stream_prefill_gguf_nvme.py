@@ -35,6 +35,7 @@ import torch
 from sglang.srt.distributed.parallel_state import get_tensor_model_parallel_rank
 from sglang.srt.layers.moe import kt_gguf_dequant as DQ
 from sglang.srt.layers.moe import kt_stream_prefill_gguf as P
+from sglang.srt.layers.moe.kt_stream_prefill import add_routes
 
 # ggml types kt_gguf_dequant.py has no Triton kernel for: (block elements, block bytes); dequantized by sgl_kernel
 GGML_IQ2_XXS, GGML_IQ2_XS, GGML_IQ1_S, GGML_IQ1_M = 16, 17, 19, 29
@@ -337,7 +338,7 @@ class _MmqGroup:
         if prof:
             ev[5].record()
         down.mul_(topk_weights[t, sidx].to(torch.float32).unsqueeze(1))
-        acc.index_add_(0, t, down.to(acc.dtype))
+        add_routes(acc, t, down, g["mmq_bounds"], base, n, lo, hi)
         if prof:
             ev[6].record()
             ev[6].synchronize()

@@ -53,7 +53,7 @@ yuzuri/tools/serve.py ... --features stream-prefill,prefill-lend
 | `mm-on-demand` | a multimodal model's encoder in host memory, on the card while it runs | |
 
 - A feature turned on without what it needs stops the launch with what to add.
-- The correctness fixes (thinking default, no shared-expert fusion under KT, load timeout, the V4.1 indexer's prefill picks in index order) have no switch.
+- The correctness fixes (thinking default, no shared-expert fusion under KT, load timeout, the V4.1 indexer's prefill picks in index order, the streamed MMQ's expert rows added in a fixed order) have no switch.
 
 ## Expert formats
 
