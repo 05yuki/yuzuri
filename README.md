@@ -79,7 +79,7 @@ TP=2:
 
 | model | experts | | pool | hot slots | decode | 35K prefill | 131K prefill | long decode | NLL |
 |---|---|---|---|---|---|---|---|---|---|
-| Qwen4-35B-A3B | bf16 (p12) | on | 1,048,576 | 4,120 (103 a layer) | 110.6 tok/s | 6,458 tok/s | 7,316 tok/s | 70.4 tok/s | 1.6462 |
+| Qwen4-35B-A3B | bf16 (p12+P12B) | on | 1,048,576 | 4,123 (103–104 a layer) | 111.6 tok/s | 7,033 tok/s | 7,620 tok/s | 73.5 tok/s | 1.6495 |
 | | bf16 | off | 760,448 | 1 a layer | 40.3 tok/s | 351 tok/s | 357 tok/s | 40.4 tok/s | 1.6484 |
 | Qwen3.8-Flash-Next | NVFP4 (ModelOpt, W4A4) | on | 262,144 | 5,538 (115–116 a layer) | 71.3 tok/s | 4,655 tok/s | 4,318 tok/s | 58.0 tok/s | 1.5974 |
 | | | off | 262,144 | 27 a layer | 46.6 tok/s | 287 tok/s | 283 tok/s | 46.0 tok/s | 1.5882 |

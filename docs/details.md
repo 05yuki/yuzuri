@@ -278,7 +278,7 @@ Details for the [README Results](../README.md#results) table:
   text NLL compares `on` against `off` only.
 - **Hot slots:** total GPU-resident expert slots across all layers and cards at first decode (`on` borrows free KV
   pages and free card VRAM; `off` uses a fixed `--hot` count per layer).
-- **Launches:** TP=2 `Qwen3.8-Flash-Next` and `Qwen3.5-35B-A3B` `bf16 (p12+P12B)` `on` rows were re-measured on 2026-12-08 with unified `P12B` CPU arenas (`KT_BF16_P12_ARENA=1`, cutting host RAM by `-48.6 GiB` on Flash-Next [`380.1 -> 331.5 GiB`, ready `494.1 -> 384.1 s`, 131K `+34.0%` vs raw BF16 `2,274 -> 3,047 tok/s`, NLL `1.5778 -> 1.5789`] and `-14.2 GiB` on Qwen3.5 [`123.0 -> 108.8 GiB`, LP0 16-digit exact, NLL `1.7763 -> 1.7773`]); other `on` rows are single launches on 2026-12-05–06 with `p12` active on BF16 checkpoints and cached
+- **Launches:** TP=2 `Qwen4-35B-A3B`, `Qwen3.8-Flash-Next`, and `Qwen3.5-35B-A3B` `bf16 (p12+P12B)` `on` rows were re-measured on 2026-12-08 with unified `P12B` CPU arenas (`KT_BF16_P12_ARENA=1`, cutting host RAM by `-48.6 GiB` on Flash-Next [`380.1 -> 331.5 GiB`, ready `494.1 -> 384.1 s`, 131K `+34.0%` vs raw BF16 `2,274 -> 3,047 tok/s`, NLL `1.5778 -> 1.5789`] and `-14.2 GiB` on Qwen3.5 [`123.0 -> 108.8 GiB`, LP0 16-digit exact, NLL `1.7763 -> 1.7773`]); other `on` rows are single launches on 2026-12-05–06 with `p12` active on BF16 checkpoints and cached
   first-launch prefill memory records. Qwen4 rows run on SGLang PR #55182 (`b69214f35e`). Qwen4 and Flash-Next BF16
   `off` rows are launches on 2026-12-05 (`--features base --free-min-gb 2.5 --hot 1`, `YUZURI_P12=0`). Other `off`
   rows take decode/NLL from 2026-11-17 and pool/hot/prefill/long-decode from 2026-11-16 on the same host (MiMo `off`
