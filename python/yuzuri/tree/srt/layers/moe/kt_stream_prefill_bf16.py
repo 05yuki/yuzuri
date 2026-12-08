@@ -29,6 +29,7 @@ Env:
 """
 import json
 import os
+import struct
 import time
 import traceback
 
@@ -131,19 +132,27 @@ class KTStreamPrefill:
         self._segs = [(0, 0, self.N, 0, self.N)]
         self._seg_whole = True
         self._registered = set()
+        self._arena_is_p12 = False
+        self._p12_rt = None
         self._map_expert_arenas(method)
+        if self._arena_is_p12:
+            from yuzuri.tree.srt.layers.quantization import p12_runtime
+
+            if not p12_runtime.arena_p12_available():
+                raise RuntimeError("KT_BF16_P12_ARENA=1 arenas detected, but p12_unpack_arena_mat_bf16 is unavailable")
+            self._p12_rt = p12_runtime
+            self._build_extra_esc_patches()
+        else:
+            self._extra_esc = {}
         self.calls = 0
         _log(
             f"rank {self.rank}: streamed prefill above {STREAM_THRESHOLD} tokens, G={self.G}, "
-            f"N={self.N} K={self.K}, zero-copy from kt-kernel's expert arenas, "
-            f"2 device slots x {(self.slots[0].w13_weight.numel() + self.slots[0].w2_weight.numel())/1e6:.0f} MB")
+            f"N={self.N} K={self.K}, zero-copy from kt-kernel's "
+            + ("P12B expert arenas (unified 0.76x, 0 extra host RAM), " if self._arena_is_p12 else "expert arenas, ")
+            + f"2 device slots x {(self.slots[0].w13_weight.numel() + self.slots[0].w2_weight.numel())/1e6:.0f} MB")
         if self.rank == 0 and os.environ.get("KT_GPU_STREAM_SELFTEST") == "1":
             self._selftest_layer = layer
             self._selftest(method)
-
-    def _num_experts(self, layer_idx: int) -> int:
-        t, stride, _ = self._arenas[layer_idx][0]
-        return t.numel() // stride
 
     def _num_experts(self, layer_idx: int) -> int:
         t, stride, _ = self._arenas[layer_idx][0]
@@ -162,9 +171,22 @@ class KTStreamPrefill:
         from sglang.srt.layers.moe.kt_stream_prefill import _rank_segments
 
         sock_path = f"/tmp/kt_stream_{os.getppid()}_r{self.rank}.sock"
+        def _recv_exact(sock, nbytes: int) -> bytes:
+            out = bytearray(nbytes)
+            mv = memoryview(out)
+            got = 0
+            while got < nbytes:
+                r = sock.recv_into(mv[got:])
+                if r <= 0:
+                    raise EOFError("peer closed socket while receiving P12B extra-escape payload")
+                got += r
+            return bytes(out)
+
         infos = {}
+        self._extra_esc_raw = {}
         if self.rank == 0:
             per_rank = {r: {} for r in range(self.world)}
+            overflow_per_rank = {r: set() for r in range(self.world)}
             seg_of = {}
             for layer_idx, m in sorted(KT_LAYERS.items()):
                 parts = m.wrapper.moe.expert_arena_infos()
@@ -173,12 +195,49 @@ class KTStreamPrefill:
                         "KT_GPU_STREAM_PREFILL needs kt-kernel built with expert arenas and KT_EXPERT_SHM=1 "
                         f"(got {0 if not parts else len(parts[0])} arenas per part, want 3)")
                 cpu_tp = len(parts)
+                # Detect rare P12B HAS_EXTRA_ESC overflow experts per cpu_tp part
+                part_overflow = [set() for _ in range(cpu_tp)]
+                for q, part in enumerate(parts):
+                    for (fd, size, stride) in part:
+                        if stride < 64 or size < stride:
+                            continue
+                        magic, ver = struct.unpack("<II", os.pread(fd, 8, 0))
+                        if magic != 0x42323150 or ver != 1:
+                            continue
+                        n_exp = size // stride
+                        for e in range(n_exp):
+                            flags = struct.unpack("<I", os.pread(fd, 4, e * stride + 8))[0]
+                            if flags & 1:
+                                part_overflow[q].add(e)
                 for r in range(self.world):
                     # kt-kernel splits the intermediate size evenly over its NUMA parts, and this
                     # rank's experts are rows r*N..(r+1)*N of it: the parts that hold them (one GPU
                     # and two parts: both halves; two GPUs and one part: a half of it each)
                     seg_of[r] = _rank_segments(r, self.world, cpu_tp, self.N * self.world)
                     per_rank[r][layer_idx] = [parts[q] for q, _, _, _, _ in seg_of[r]]
+                    for q, _, _, _, _ in seg_of[r]:
+                        for e in part_overflow[q]:
+                            overflow_per_rank[r].add((layer_idx, e))
+            extra_by_rank = {r: {} for r in range(self.world)}
+            all_overflow = sorted(set().union(*overflow_per_rank.values()))
+            if all_overflow:
+                w13_bufs = [torch.empty((2, self.N, self.K), dtype=torch.bfloat16) for _ in range(self.world)]
+                w2_bufs = [torch.empty((self.K, self.N), dtype=torch.bfloat16) for _ in range(self.world)]
+                dummy = [0] * self.world
+                w13_ptrs = [t.data_ptr() for t in w13_bufs]
+                w2_ptrs = [t.data_ptr() for t in w2_bufs]
+                for (layer_idx, e) in all_overflow:
+                    m = KT_LAYERS[layer_idx]
+                    m.wrapper.submit_write_weight_scale_to_buffer(
+                        self.world, e, w13_ptrs, dummy, w2_ptrs, dummy)
+                    m.wrapper.sync_write_weight_scale_to_buffer()
+                    for r in range(self.world):
+                        if (layer_idx, e) in overflow_per_rank[r]:
+                            extra_by_rank[r][(layer_idx, e)] = (
+                                bytes(memoryview(w13_bufs[r].view(torch.uint8).numpy())),
+                                bytes(memoryview(w2_bufs[r].view(torch.uint8).numpy())),
+                            )
+            self._extra_esc_raw = extra_by_rank[0]
             infos = per_rank[0]
             segs = seg_of[0]
             for r in range(1, self.world):
@@ -202,6 +261,12 @@ class KTStreamPrefill:
                 c.sendall(meta)
                 for i in range(0, len(fds), 200):
                     socket.send_fds(c, [b"x"], fds[i:i + 200])
+                items = sorted(extra_by_rank[r].items())
+                c.sendall(len(items).to_bytes(8, "little"))
+                for (l_idx, e_idx), (b13, b2) in items:
+                    c.sendall(struct.pack("<QQQQ", l_idx, e_idx, len(b13), len(b2)))
+                    c.sendall(b13)
+                    c.sendall(b2)
                 c.recv(1)
                 c.close()
         else:
@@ -213,16 +278,20 @@ class KTStreamPrefill:
             srv.bind(sock_path)
             srv.listen(1)
             c, _ = srv.accept()
-            n = int.from_bytes(c.recv(8), "little")
-            buf = b""
-            while len(buf) < n:
-                buf += c.recv(n - len(buf))
+            n = int.from_bytes(_recv_exact(c, 8), "little")
+            buf = _recv_exact(c, n)
             segs, meta = eval(buf.decode())  # our own repr of ints
             nfds = sum(len(part) for _, v in meta for part in v)
             fds = []
             while len(fds) < nfds:
                 _, got, _, _ = socket.recv_fds(c, 1, 200)
                 fds.extend(got)
+            n_extra = int.from_bytes(_recv_exact(c, 8), "little")
+            for _ in range(n_extra):
+                l_idx, e_idx, l13, l2 = struct.unpack("<QQQQ", _recv_exact(c, 32))
+                b13 = _recv_exact(c, l13)
+                b2 = _recv_exact(c, l2)
+                self._extra_esc_raw[(int(l_idx), int(e_idx))] = (b13, b2)
             c.sendall(b"k")
             c.close()
             srv.close()
@@ -246,6 +315,20 @@ class KTStreamPrefill:
                 per_part.append(tensors)
             self._arena_parts[layer_idx] = per_part
             self._arenas[layer_idx] = per_part[0]
+        p12_seen = None
+        for layer_idx, per_part in self._arena_parts.items():
+            for arenas in per_part:
+                for (t, stride, mm) in arenas:
+                    if stride < 64 or t.numel() < stride:
+                        is_p12 = False
+                    else:
+                        magic, ver = struct.unpack_from("<II", mm, 0)
+                        is_p12 = (magic == 0x42323150 and ver == 1)
+                    if p12_seen is None:
+                        p12_seen = is_p12
+                    elif p12_seen != is_p12:
+                        raise RuntimeError(f"Mixed raw/P12B BF16 arenas detected at layer {layer_idx}")
+        self._arena_is_p12 = bool(p12_seen)
         _log(f"rank {self.rank}: mapped {len(infos)} layers of expert arenas"
              + ("" if self._seg_whole else f", this rank's rows in kt-kernel parts {segs}"))
 
@@ -264,6 +347,73 @@ class KTStreamPrefill:
         self._registered.add(layer_idx)
         if TIMING:
             _log(f"rank {self.rank}: registered layer {layer_idx} arenas, {total/1e9:.1f} GB in {time.time()-t0:.1f} s")
+
+    def _unpack_p12_expert_gpu_w31(self, layer_idx: int, e: int):
+        """Unpack P12B arena expert (layer_idx, e) on GPU into (w13_w31 [2N,K], w2 [K,N]) without extra_esc."""
+        N, K = self.N, self.K
+        w13 = torch.empty((2 * N, K), dtype=torch.bfloat16, device=self.device)
+        w2 = torch.empty((K, N), dtype=torch.bfloat16, device=self.device)
+        for (_, lo, c, d, m), ar in zip(self._segs, self._arena_parts[layer_idx]):
+            s0, s1, s2 = ar[0][1], ar[1][1], ar[2][1]
+            rg = ar[0][0][e * s0:(e + 1) * s0].to(self.device)
+            ru = ar[1][0][e * s1:(e + 1) * s1].to(self.device)
+            rd = ar[2][0][e * s2:(e + 1) * s2].to(self.device)
+            self._p12_rt.unpack_arena_mat_bf16(ru, w13, 1, s1, 2 * N * K, K, lo, d, c, 0, 0, K, K)
+            self._p12_rt.unpack_arena_mat_bf16(rg, w13, 1, s0, 2 * N * K, K, lo, N + d, c, 0, 0, K, K)
+            self._p12_rt.unpack_arena_mat_bf16(rd, w2, 1, s2, K * N, N, 0, 0, K, lo, d, c, m)
+        return w13, w2
+
+    def _build_extra_esc_patches(self):
+        """Build sparse GPU (idx, val) differential patches for rare P12B HAS_EXTRA_ESC experts."""
+        self._extra_esc = {}
+        raw = getattr(self, "_extra_esc_raw", None)
+        if not raw:
+            self._extra_esc_raw = None
+            return
+        N, K = self.N, self.K
+        total_elems = 0
+        for (layer_idx, e), (b13, b2) in sorted(raw.items()):
+            u13, u2 = self._unpack_p12_expert_gpu_w31(layer_idx, e)
+            ex_gu = torch.frombuffer(bytearray(b13), dtype=torch.bfloat16).view(2, N, K)
+            ex_w13 = torch.cat([ex_gu[1], ex_gu[0]], dim=0).to(self.device)  # [up; gate] = w31
+            ex_w2 = torch.frombuffer(bytearray(b2), dtype=torch.bfloat16).view(K, N).to(self.device)
+            m13 = u13.reshape(-1) != ex_w13.reshape(-1)
+            m2 = u2.reshape(-1) != ex_w2.reshape(-1)
+            i13 = torch.nonzero(m13, as_tuple=False).reshape(-1).to(torch.int64)
+            v13 = ex_w13.reshape(-1)[i13].contiguous()
+            i2 = torch.nonzero(m2, as_tuple=False).reshape(-1).to(torch.int64)
+            v2 = ex_w2.reshape(-1)[i2].contiguous()
+            if i13.numel() or i2.numel():
+                self._extra_esc[(layer_idx, e)] = (i13, v13, i2, v2)
+                total_elems += int(i13.numel() + i2.numel())
+        torch.cuda.current_stream(self.device).synchronize()
+        self._extra_esc_raw = None
+        if self._extra_esc:
+            vram_kb = total_elems * (8 + 2) / 1024.0
+            _log(
+                f"rank {self.rank}: P12B extra-escape GPU diff patch for {len(self._extra_esc)} expert(s), "
+                f"{total_elems} elems ({vram_kb:.1f} KB VRAM)"
+            )
+
+    def _unpack_arena_expert_bf16(self, layer_idx: int, e: int):
+        N, K = self.N, self.K
+        ar = self._arenas[layer_idx]
+        if not self._arena_is_p12:
+            wst = ar[0][1]
+            g = ar[0][0][e * wst:e * wst + N * K * 2].view(torch.bfloat16).view(N, K)
+            u = ar[1][0][e * wst:e * wst + N * K * 2].view(torch.bfloat16).view(N, K)
+            d = ar[2][0][e * wst:e * wst + K * N * 2].view(torch.bfloat16).view(K, N)
+            return g, u, d
+        w13, w2 = self._unpack_p12_expert_gpu_w31(layer_idx, e)
+        patch = self._extra_esc.get((layer_idx, e))
+        if patch is not None:
+            i13, v13, i2, v2 = patch
+            if i13.numel():
+                w13.reshape(-1).index_copy_(0, i13, v13)
+            if i2.numel():
+                w2.reshape(-1).index_copy_(0, i2, v2)
+        torch.cuda.current_stream(self.device).synchronize()
+        return w13[N:].cpu(), w13[:N].cpu(), w2.cpu()
 
     def _selftest(self, method):
         """Rank 0, layer min: this rank's part of a few experts' arena bytes
@@ -294,9 +444,7 @@ class KTStreamPrefill:
             ck_gate = gu[le, r * N:(r + 1) * N]
             ck_up = gu[le, I + r * N:I + (r + 1) * N]
             ck_down = dn[le, :, r * N:(r + 1) * N].contiguous()
-            a_gate = arenas[0][0][e * wst:e * wst + N * K * 2].view(torch.bfloat16).view(N, K)
-            a_up = arenas[1][0][e * wst:e * wst + N * K * 2].view(torch.bfloat16).view(N, K)
-            a_down = arenas[2][0][e * wst:e * wst + K * N * 2].view(torch.bfloat16).view(K, N)
+            a_gate, a_up, a_down = self._unpack_arena_expert_bf16(layer_idx, e)
 
             def mism(a, b):
                 return int((a != b).sum())
@@ -343,25 +491,33 @@ class KTStreamPrefill:
 
             raws = []
             for arenas in parts:
-                wstride = arenas[0][1]
-                assert all(a[1] == wstride for a in arenas)
+                strides = [a[1] for a in arenas]
+                total_b = sum(self.G * st for st in strides)
                 with kt_lend.scratch_region():
-                    raws.append(torch.empty((3, self.G, wstride), dtype=torch.uint8, device=self.device))
+                    base_t = torch.empty(total_b, dtype=torch.uint8, device=self.device)
+                views = []
+                off = 0
+                for st in strides:
+                    sz = self.G * st
+                    views.append(base_t[off:off + sz].view(self.G, st))
+                    off += sz
+                raws.append(views)
             slot.raw = raws
         t0 = time.perf_counter()
         with torch.cuda.stream(self.transfer_stream):
             if slot.compute_used:
                 self.transfer_stream.wait_event(slot.compute_done)
-            for raw, arenas in zip(slot.raw, parts):
-                wstride = raw.shape[2]
+            for raw_part, arenas in zip(slot.raw, parts):
                 for pi in range(3):
-                    raw[pi, :n].view(-1).copy_(arenas[pi][0][base * wstride:(base + n) * wstride], non_blocking=True)
+                    wstride = arenas[pi][1]
+                    raw_part[pi][:n].view(-1).copy_(
+                        arenas[pi][0][base * wstride:(base + n) * wstride], non_blocking=True)
             slot.dma_done.record(self.transfer_stream)
         stats["dma_enq"] += time.perf_counter() - t0
 
     # -- one group ---------------------------------------------------------------
 
-    def _group_body(self, layer, gi: int, base: int, n: int, g):
+    def _group_body(self, layer, gi: int, base: int, n: int, g, extra_layer_idx: int | None = None):
         """Copy the group into the [gate; up] / down slot tensors, run the
         bf16 MoE, accumulate; captured into a graph per (token count, group)."""
         slot = self.slots[gi % 2]
@@ -372,13 +528,42 @@ class KTStreamPrefill:
         # outputs with an error larger than the signal (09-14 refcheck).
         # A part holds m of the intermediate rows: gate and up [m, K], down [K, m]; this rank's
         # rows d..d+c are the part's rows lo..lo+c.
-        for whole, (_, lo, c, d, m) in zip(slot.raw, self._segs):
-            raw = whole[:, :n]
-            w_bytes = m * K * 2
-            slot.w13_weight[:n, d:d + c].copy_(raw[1, :, :w_bytes].view(torch.bfloat16).view(n, m, K)[:, lo:lo + c])
-            slot.w13_weight[:n, N + d:N + d + c].copy_(
-                raw[0, :, :w_bytes].view(torch.bfloat16).view(n, m, K)[:, lo:lo + c])
-            slot.w2_weight[:n, :, d:d + c].copy_(raw[2, :, :w_bytes].view(torch.bfloat16).view(n, K, m)[:, :, lo:lo + c])
+        if self._arena_is_p12:
+            for raw_part, (_, lo, c, d, m) in zip(slot.raw, self._segs):
+                # FlashInfer CUTLASS MoE expects fc1 as [up; gate] (w31)
+                self._p12_rt.unpack_arena_mat_bf16(
+                    raw_part[1], slot.w13_weight, n,
+                    raw_part[1].shape[1], 2 * N * K, K,
+                    lo, d, c, 0, 0, K, K,
+                )
+                self._p12_rt.unpack_arena_mat_bf16(
+                    raw_part[0], slot.w13_weight, n,
+                    raw_part[0].shape[1], 2 * N * K, K,
+                    lo, N + d, c, 0, 0, K, K,
+                )
+                self._p12_rt.unpack_arena_mat_bf16(
+                    raw_part[2], slot.w2_weight, n,
+                    raw_part[2].shape[1], K * N, N,
+                    0, 0, K, lo, d, c, m,
+                )
+            if extra_layer_idx is not None and self._extra_esc:
+                for idx_in_g in range(n):
+                    patch = self._extra_esc.get((extra_layer_idx, base + idx_in_g))
+                    if patch is not None:
+                        i13, v13, i2, v2 = patch
+                        if i13.numel():
+                            slot.w13_weight[idx_in_g].reshape(-1).index_copy_(0, i13, v13)
+                        if i2.numel():
+                            slot.w2_weight[idx_in_g].reshape(-1).index_copy_(0, i2, v2)
+        else:
+            for raw_part, (_, lo, c, d, m) in zip(slot.raw, self._segs):
+                w_bytes = m * K * 2
+                slot.w13_weight[:n, d:d + c].copy_(
+                    raw_part[1][:n, :w_bytes].view(torch.bfloat16).view(n, m, K)[:, lo:lo + c])
+                slot.w13_weight[:n, N + d:N + d + c].copy_(
+                    raw_part[0][:n, :w_bytes].view(torch.bfloat16).view(n, m, K)[:, lo:lo + c])
+                slot.w2_weight[:n, :, d:d + c].copy_(
+                    raw_part[2][:n, :w_bytes].view(torch.bfloat16).view(n, K, m)[:, :, lo:lo + c])
         local = torch.where((ids32 >= base) & (ids32 < base + n), ids32 - base, torch.full_like(ids32, -1))
         T, R = x.shape[0], out.shape[0]
         for r0 in range(0, T, R):
@@ -552,13 +737,16 @@ class KTStreamPrefill:
         for gi, experts in enumerate(groups):
             slot = self.slots[gi % 2]
             t1 = time.perf_counter()
-            if USE_GRAPH:
+            cur.wait_event(slot.dma_done)
+            has_extra = bool(self._extra_esc) and any((layer_idx, e) in self._extra_esc for e in experts)
+            if USE_GRAPH and not has_extra:
                 graph = self._graph_for(layer, T, gi, experts[0], len(experts), g)
-                cur.wait_event(slot.dma_done)
                 graph.replay()
             else:
-                cur.wait_event(slot.dma_done)
-                self._group_body(layer, gi, experts[0], len(experts), g)
+                self._group_body(
+                    layer, gi, experts[0], len(experts), g,
+                    extra_layer_idx=layer_idx if has_extra else None,
+                )
             slot.compute_done.record(cur)
             slot.compute_used = True
             stats["graph_enq"] += time.perf_counter() - t1
@@ -594,9 +782,10 @@ class KTStreamPrefill:
             if rows.numel() == 0:
                 continue
             used += 1
-            gate = ar[0][0][e * wst:e * wst + N * K * 2].view(torch.bfloat16).view(N, K).to(self.device).float()
-            up = ar[1][0][e * wst:e * wst + N * K * 2].view(torch.bfloat16).view(N, K).to(self.device).float()
-            down = ar[2][0][e * wst:e * wst + K * N * 2].view(torch.bfloat16).view(K, N).to(self.device).float()
+            g_e, u_e, d_e = self._unpack_arena_expert_bf16(layer_idx, e)
+            gate = g_e.to(self.device).float()
+            up = u_e.to(self.device).float()
+            down = d_e.to(self.device).float()
             h = xf[rows]
             a = torch.nn.functional.silu(h @ gate.t()) * (h @ up.t())
             o = (a @ down.t()) * w[rows, cols].float().unsqueeze(1)

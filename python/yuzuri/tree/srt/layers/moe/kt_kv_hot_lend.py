@@ -611,24 +611,31 @@ def split(wrapper, layer) -> None:
                 layout = p12_runtime.hot_slot_layout(two_I, H, I)
                 slot_stride = layout[0]
                 ring_cap = int(os.environ.get("KT_KV_HOT_P12_RING_CAP", "524288") or 524288)
-                bank_blob = torch.empty((L.b, slot_stride), dtype=torch.uint8, pin_memory=True)
                 L.p12_luts = torch.zeros((L.x, 2, 16), dtype=torch.uint8, device=dev)
                 L.p12_esc_ring = torch.empty(ring_cap, dtype=torch.int32, device=dev)
                 L.p12_esc_cursor = torch.zeros(2, dtype=torch.int32, device=dev)
-                w13_bank = torch.empty(w13_t[:L.b].shape, dtype=torch.bfloat16, pin_memory=True)
-                w2_bank = torch.empty(w2_t[:L.b].shape, dtype=torch.bfloat16, pin_memory=True)
-                w13_bank.copy_(w13_t[:L.b])
-                w2_bank.copy_(w2_t[:L.b])
-                L.p12_bank_bf16 = (w13_bank, w2_bank)
-                tmp_row = torch.empty(slot_stride, dtype=torch.uint8, device=dev)
-                tmp_l = torch.zeros((2, 16), dtype=torch.uint8, device=dev)
-                for j in range(L.b):
-                    p12_runtime.pack_hot_slot_bf16_async(
-                        w13_t[j].contiguous(), w2_t[j].contiguous(), tmp_row,
-                        tmp_l[0], tmp_l[1], None, None, layout,
-                    )
-                    bank_blob[j].copy_(tmp_row)
-                del tmp_row, tmp_l
+                if DYNAMIC:
+                    # Dynamic mode loads from kt-kernel arenas; keep only packed bank_blob for
+                    # _dyn_setup parity check (released immediately once DYN["on"] is confirmed).
+                    bank_blob = torch.empty((L.b, slot_stride), dtype=torch.uint8, pin_memory=True)
+                    L.p12_bank_bf16 = None
+                    tmp_row = torch.empty(slot_stride, dtype=torch.uint8, device=dev)
+                    tmp_l = torch.zeros((2, 16), dtype=torch.uint8, device=dev)
+                    for j in range(L.b):
+                        p12_runtime.pack_hot_slot_bf16_async(
+                            w13_t[j].contiguous(), w2_t[j].contiguous(), tmp_row,
+                            tmp_l[0], tmp_l[1], None, None, layout,
+                        )
+                        bank_blob[j].copy_(tmp_row)
+                    del tmp_row, tmp_l
+                else:
+                    # Static mode reloads via _p12_load_from_bank(L.p12_bank_bf16); never keep a second bank_blob.
+                    bank_blob = torch.empty((0,), dtype=torch.uint8)
+                    w13_bank = torch.empty(w13_t[:L.b].shape, dtype=torch.bfloat16, pin_memory=True)
+                    w2_bank = torch.empty(w2_t[:L.b].shape, dtype=torch.bfloat16, pin_memory=True)
+                    w13_bank.copy_(w13_t[:L.b])
+                    w2_bank.copy_(w2_t[:L.b])
+                    L.p12_bank_bf16 = (w13_bank, w2_bank)
                 slot_blob = kt_kv_vmm.shadow_tensor((L.x, slot_stride), torch.uint8, dev.index)
                 L.p12_hot = True
                 L.p12_layout = layout
@@ -908,7 +915,7 @@ def check(wrapper, layer, dispatch_output, hot, output) -> None:
         STATE["slotdiag"] = STATE.get("slotdiag", 0) + 1
         k = int(_k_dev(x.device)[L.idx])
         # a dynamic slot holds its bank's expert only while it still holds N + j
-        bad = [f"{nm}[{j}]" for _, nm in L.names for j in range(min(k, L.b)) if L.held[j] == L.n + j
+        bad = [f"{nm}[{j}]" for _, nm in L.names if nm in L.banks for j in range(min(k, L.b)) if L.held[j] == L.n + j
                and not torch.equal(L.slots[nm][j].cpu(), L.banks[nm][j].cpu())]
         _log(f"slot diag rank {wrapper.tp_rank} layer {L.idx} (k {k}, slots vs CPU {rel_slots:.3e}): "
              f"{len(bad)} of {k * len(L.names)} slot tensors differ from their bank: {bad[:16]}")
@@ -923,7 +930,7 @@ def check(wrapper, layer, dispatch_output, hot, output) -> None:
             # on the host: in decode the driver's memory may be the lend's (a 226 MiB
             # float copy here ran 1017 out of memory, 10-17)
             sv = float(L.slots[nm][:k].cpu().view(torch.uint8).float().abs().sum()) if k else 0.0
-            bv = float(L.banks[nm][:k].cpu().view(torch.uint8).float().abs().sum()) if k else 0.0
+            bv = float(L.banks[nm][:k].cpu().view(torch.uint8).float().abs().sum()) if (k and nm in L.banks) else 0.0
             _log(f"diag rank {wrapper.tp_rank} layer {L.idx} {kind} {nm}: shadow reads the slot {same}, "
                  f"getattr is the slot {getattr(L.shadow, nm).data_ptr() == L.slots[nm].data_ptr()}, "
                  f"slot bytes sum {sv:.4g}, bank {bv:.4g}")
@@ -1785,12 +1792,54 @@ def _cutile_fill(L: _Layer, loads, order: int) -> bool:
 
 
 def _arena_load_bf16(st, L: _Layer, e: int, dst, order: int) -> None:
-    """_arena_load for the BF16 method: kt-kernel's arenas hold the plain row-major bf16
-    rows ([N, K] gate and up, [K, N] down), the slot layout's own bytes: three copies."""
+    """_arena_load for the BF16 method: kt-kernel's arenas hold plain row-major bf16
+    or unified P12B (KT_BF16_P12_ARENA=1) weights ([N, K] gate and up, [K, N] down)."""
     st._register_arenas(L.layer_idx)
+    a, b = (0, 1) if order == 0 else (1, 0)
+    if getattr(st, "_arena_is_p12", False):
+        from yuzuri.tree.srt.layers.quantization import p12_runtime
+
+        w13_bf, w2_bf = dst[("w13", False)], dst[("w2", False)]
+        n, k = w13_bf.shape[0] // 2, w13_bf.shape[1]
+        if not getattr(st, "_seg_whole", True):
+            for (_, lo, c, d, m), ar in zip(st._segs, st._arena_parts[L.layer_idx]):
+                s_a, s_b, s_d = ar[a][1], ar[b][1], ar[2][1]
+                sb_a = _stage("p12_a", s_a, torch.uint8, w13_bf.device)
+                sb_b = _stage("p12_b", s_b, torch.uint8, w13_bf.device)
+                sb_d = _stage("p12_d", s_d, torch.uint8, w2_bf.device)
+                sb_a.copy_(ar[a][0][e * s_a:(e + 1) * s_a], non_blocking=True)
+                sb_b.copy_(ar[b][0][e * s_b:(e + 1) * s_b], non_blocking=True)
+                sb_d.copy_(ar[2][0][e * s_d:(e + 1) * s_d], non_blocking=True)
+                p12_runtime.unpack_arena_mat_bf16(sb_a, w13_bf, 1, s_a, 2 * n * k, k, lo, d, c, 0, 0, k, k)
+                p12_runtime.unpack_arena_mat_bf16(sb_b, w13_bf, 1, s_b, 2 * n * k, k, lo, n + d, c, 0, 0, k, k)
+                p12_runtime.unpack_arena_mat_bf16(sb_d, w2_bf, 1, s_d, k * n, n, 0, 0, k, lo, d, c, m)
+        else:
+            ar = st._arenas[L.layer_idx]
+            s_a, s_b, s_d = ar[a][1], ar[b][1], ar[2][1]
+            sb_a = _stage("p12_a", s_a, torch.uint8, w13_bf.device)
+            sb_b = _stage("p12_b", s_b, torch.uint8, w13_bf.device)
+            sb_d = _stage("p12_d", s_d, torch.uint8, w2_bf.device)
+            sb_a.copy_(ar[a][0][e * s_a:(e + 1) * s_a], non_blocking=True)
+            sb_b.copy_(ar[b][0][e * s_b:(e + 1) * s_b], non_blocking=True)
+            sb_d.copy_(ar[2][0][e * s_d:(e + 1) * s_d], non_blocking=True)
+            p12_runtime.unpack_arena_mat_bf16(sb_a, w13_bf, 1, s_a, 2 * n * k, k, 0, 0, n, 0, 0, k, k)
+            p12_runtime.unpack_arena_mat_bf16(sb_b, w13_bf, 1, s_b, 2 * n * k, k, 0, n, n, 0, 0, k, k)
+            p12_runtime.unpack_arena_mat_bf16(sb_d, w2_bf, 1, s_d, k * n, n, 0, 0, k, 0, 0, n, n)
+        patch = getattr(st, "_extra_esc", {}).get((L.layer_idx, e))
+        if patch is not None:
+            i13, v13, i2, v2 = patch
+            if i13.numel():
+                if order == 1:
+                    w13_bf.reshape(-1).index_copy_(0, i13, v13)
+                else:
+                    nk = n * k
+                    idx = torch.where(i13 < nk, i13 + nk, i13 - nk)
+                    w13_bf.reshape(-1).index_copy_(0, idx, v13)
+            if i2.numel():
+                w2_bf.reshape(-1).index_copy_(0, i2, v2)
+        return
     w13, w2 = dst[("w13", False)].view(torch.uint8), dst[("w2", False)].view(torch.uint8)
     n = w13.shape[0] // 2
-    a, b = (0, 1) if order == 0 else (1, 0)
     if not getattr(st, "_seg_whole", True):
         # this rank's rows sit in several kt-kernel parts (one GPU over two NUMA parts): gate/up rows lo..lo+c of
         # a part are contiguous; a part's down projection is [K, m] and its columns come through a staging buffer
@@ -2255,10 +2304,20 @@ def _dyn_setup(dev) -> None:
         DYN["ev_unmap"], DYN["ev_copy"], DYN["ev_cnt"] = torch.cuda.Event(), torch.cuda.Event(), None
         DYN["buf"] = torch.zeros(tuple(STATE["cnt"].shape), dtype=torch.float32, pin_memory=True)
         DYN["scores"] = np.zeros(tuple(STATE["cnt"].shape))
+        freed_bank_b = 0
+        for M in LAYERS:
+            for t_bk in M.banks.values():
+                freed_bank_b += t_bk.numel() * t_bk.element_size()
+            M.banks.clear()
+            p12_bk = getattr(M, "p12_bank_bf16", None)
+            if p12_bk is not None:
+                freed_bank_b += sum(t_bk.numel() * t_bk.element_size() for t_bk in p12_bk)
+                M.p12_bank_bf16 = None
         _log(f"dynamic slots on: arena experts match the banks ({'gate' if order == 0 else 'up'} rows first), "
              + (f"a round every {DYN_EVERY} forwards" if _EVERY_ENV else
                 f"a round every {DYN_EVERY} forwards until the rounds' measures set the period")
-             + f", up to {DYN_SWAPS} swaps a forward and layer, half-life {DYN_HALF_LIFE:g}")
+             + f", up to {DYN_SWAPS} swaps a forward and layer, half-life {DYN_HALF_LIFE:g}"
+             + (f"; freed {freed_bank_b / 1e6:.0f} MB duplicate pinned banks" if freed_bank_b else ""))
     dyn_why = why
     if DYN_RES:
         # the resident rows swap when experts 0, 1 from the arenas match what the rows hold
@@ -3334,6 +3393,8 @@ def shrink(need: int, why: str, exact: bool = False, slots=None, keep: bool = Fa
                 for h, t in zip(holes, stay):
                     for _, nm in L.names:
                         L.slots[nm][h].copy_(L.slots[nm][t])
+                    if getattr(L, "p12_hot", False):
+                        L.p12_luts[h].copy_(L.p12_luts[t])
                     held[h] = held[t]
                     moved.append((L.idx, held[h], h))
                 for j in range(k, L.x):
@@ -3362,6 +3423,8 @@ def shrink(need: int, why: str, exact: bool = False, slots=None, keep: bool = Fa
                     if b > a:
                         kt_kv_vmm.release(L.slots[nm], a, b - a)
                 L.k = k
+                if k == 0:
+                    _p12_clear_esc_from(L, 0)
     if DYNAMIC:
         _union()
     STATE["lent_slots"] = sum(ks)

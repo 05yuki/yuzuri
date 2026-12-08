@@ -139,6 +139,15 @@ def _lib():
             ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
             ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
         ]
+    if hasattr(lib, "p12_unpack_arena_mat_bf16"):
+        lib.p12_unpack_arena_mat_bf16.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int,
+            ctypes.c_size_t, ctypes.c_size_t,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            ctypes.c_void_p,
+        ]
+        lib.p12_unpack_arena_mat_bf16.restype = None
     _LIB = lib
     return _LIB
 
@@ -683,3 +692,38 @@ def moe_hot_forward(
         M, E, H, I, K, act_type, _stream(dev),
     )
     return out
+
+
+def arena_p12_available() -> bool:
+    try:
+        lib = _lib()
+    except Exception:
+        return False
+    return hasattr(lib, "p12_unpack_arena_mat_bf16")
+
+
+def unpack_arena_mat_bf16(
+    src_raw: torch.Tensor,
+    dst_bf16: torch.Tensor,
+    n: int,
+    src_exp_stride: int,
+    dst_exp_stride: int,
+    dst_row_stride: int,
+    src_row_start: int,
+    dst_row_start: int,
+    copy_rows: int,
+    src_col_start: int,
+    dst_col_start: int,
+    copy_cols: int,
+    src_cols: int,
+    stream: Optional[torch.cuda.Stream] = None,
+) -> None:
+    """Unpack n experts from kt-kernel P12B arena slice into BF16 destination."""
+    st = ctypes.c_void_p(stream.cuda_stream) if stream is not None else _stream(dst_bf16.device)
+    _lib().p12_unpack_arena_mat_bf16(
+        _ptr(src_raw), _ptr(dst_bf16), int(n),
+        int(src_exp_stride), int(dst_exp_stride),
+        int(dst_row_stride), int(src_row_start), int(dst_row_start), int(copy_rows),
+        int(src_col_start), int(dst_col_start), int(copy_cols), int(src_cols),
+        st,
+    )

@@ -68,7 +68,7 @@ FORMAT_ENV = {
     # (KT_SCALE_ARENA_CODES=1)
     "NVFP4": {"KT_GPU_STREAM_ROW_BLOCK": "8192", "KT_GPU_STREAM_SCALE_BYTES": "1", "KT_MXFP4_SCALE_CODES": "1",
               "KT_GPU_STREAM_SLOTS": "4", "KT_GPU_STREAM_INTER_PREFETCH": "1"},
-    "BF16": {"KT_GPU_STREAM_GRAPH": "1"},
+    "BF16": {"KT_GPU_STREAM_GRAPH": "1", "KT_BF16_P12_ARENA": "1"},
     "LLAMAFILE": {"KT_GGUF_NOCOPY": "1", "KT_GGUF_ZEROCOPY": "1", "KT_GGUF_STREAM_MMQ": "1",
                   "KT_GGUF_STREAM_SOURCE": "bank",
                   # kt-kernel's copy of the experts and the ranks' banks are placed by first touch: under SGLang's

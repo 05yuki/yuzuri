@@ -290,6 +290,22 @@ class KTStreamPrefillGGUF:
             h = torch.empty((hi - lo, part_bytes[pi]), dtype=torch.uint8, pin_memory=True)
             h.copy_(v)
             banks.append(h)
+            try:
+                tname = f"blk.{layer_idx}.ffn_{proj}_exps.weight"
+                fmap = getattr(self.loader, "tensor_file_map", None)
+                tinfo = getattr(self.loader, "tensor_info", None)
+                if fmap and tinfo and tname in fmap and tname in tinfo and hasattr(os, "posix_fadvise"):
+                    fpath = fmap[tname]
+                    off = int(tinfo[tname].get("offset", 0))
+                    nbytes = int(data.numel() * data.element_size())
+                    if nbytes > 0:
+                        fd = os.open(fpath, os.O_RDONLY)
+                        try:
+                            os.posix_fadvise(fd, off, nbytes, os.POSIX_FADV_DONTNEED)
+                        finally:
+                            os.close(fd)
+            except Exception:
+                pass
             del data
         b = self._banks[layer_idx] = banks
         if TIMING or layer_idx == self._kt_layers[0]:
