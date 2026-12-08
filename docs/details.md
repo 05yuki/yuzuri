@@ -162,6 +162,7 @@ Total storage is ~12 bits/weight (~25% smaller than BF16) with bit-exact reconst
   is built), BF16 experts copied from kt-kernel's arenas are staged and packed into `p12` VMM slots on GPU on the side
   stream, allowing ~1/3 more BF16 experts to fit in the same lent VRAM. Decode runs the CUDA-graph-safe fused 2-kernel
   MoE GEMV (`p12_moe_hot_fwd_bf16`: `w13` + SwiGLU/GeGLU then `w2` + top-k weighted reduction).
+- **Unified `P12B` CPU expert arenas & streamed prefill** (`kt_stream_prefill_bf16.py`, `kt_kv_hot_lend.py`, `csrc/p12_moe.cu`): when `KT_BF16_P12_ARENA=1` (set in `FORMAT_ENV["BF16"]` by `tools/auto_profile.py`), kt-kernel packs each CPU expert matrix into a 64-byte `P12B` header (`sm`, 32-elem SIMD `ex`, inline escapes) inside its `memfd` arenas (~0.76× host RAM, zero duplicate host cache). Both AVX2 CPU decode and zero-copy GPU DMA (`p12_unpack_arena_mat_bf16`, CUDA-Graph-safe) read the same arena directly; rare experts exceeding the inline escape cap (`HAS_EXTRA_ESC`) are patched bit-exact on GPU via sparse `(idx, val)` diffs (~156–380 KB VRAM).
 - **Standalone GPU BF16 MoE** (`hooks/p12_moe.py`): packs 3D GPU BF16 MoE weights when not managed by `hot-lend`.
 - **Decode vs prefill**:
   - `M <= SGLANG_P12_GEMV_MAX_M` (default `16`): fused CUDA GEMV / MoE GEMV decodes exact BF16 in registers and
@@ -175,7 +176,7 @@ Total storage is ~12 bits/weight (~25% smaller than BF16) with bit-exact reconst
   `nvcc` is present (override library path with `YUZURI_P12_LIB`).
 - Active by default on BF16 checkpoints whenever `libyuzuri_p12.so` is present.
 - Global off: `YUZURI_P12=0` or `serve.py ... --without p12-bf16`.
-- Per-path overrides: `SGLANG_P12_LINEAR=0|1`, `SGLANG_P12_MOE=0|1`, `KT_KV_HOT_P12=0|1`.
+- Per-path overrides: `SGLANG_P12_LINEAR=0|1`, `SGLANG_P12_MOE=0|1`, `KT_KV_HOT_P12=0|1`, `KT_BF16_P12_ARENA=0|1`.
 - Tuning: `SGLANG_P12_GEMV_MAX_M` (`16`), `SGLANG_P12_MIN_ELEMS` (`131072`), `SGLANG_P12_SKIP_LM_HEAD` (`0`),
   `KT_KV_HOT_P12_RING_CAP` (`524288`).
 
@@ -277,7 +278,7 @@ Details for the [README Results](../README.md#results) table:
   text NLL compares `on` against `off` only.
 - **Hot slots:** total GPU-resident expert slots across all layers and cards at first decode (`on` borrows free KV
   pages and free card VRAM; `off` uses a fixed `--hot` count per layer).
-- **Launches:** `on` rows are single launches on 2026-12-05–06 with `p12` active on BF16 checkpoints and cached
+- **Launches:** TP=2 `Qwen3.8-Flash-Next` and `Qwen3.5-35B-A3B` `bf16 (p12+P12B)` `on` rows were re-measured on 2026-12-08 with unified `P12B` CPU arenas (`KT_BF16_P12_ARENA=1`, cutting host RAM by `-48.6 GiB` on Flash-Next [`380.1 -> 331.5 GiB`, ready `494.1 -> 384.1 s`, 131K `+34.0%` vs raw BF16 `2,274 -> 3,047 tok/s`, NLL `1.5778 -> 1.5789`] and `-14.2 GiB` on Qwen3.5 [`123.0 -> 108.8 GiB`, LP0 16-digit exact, NLL `1.7763 -> 1.7773`]); other `on` rows are single launches on 2026-12-05–06 with `p12` active on BF16 checkpoints and cached
   first-launch prefill memory records. Qwen4 rows run on SGLang PR #55182 (`b69214f35e`). Qwen4 and Flash-Next BF16
   `off` rows are launches on 2026-12-05 (`--features base --free-min-gb 2.5 --hot 1`, `YUZURI_P12=0`). Other `off`
   rows take decode/NLL from 2026-11-17 and pool/hot/prefill/long-decode from 2026-11-16 on the same host (MiMo `off`

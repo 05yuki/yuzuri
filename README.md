@@ -8,7 +8,7 @@ Yuzuri adds four things to that server:
 - faster long prompts
 - faster decode
 - the model's full context, up to 1,048,576 tokens
-- lossless 12-bit packing (`p12`) for BF16 GPU weights and hot expert slots
+- lossless 12-bit packing (`p12`) for BF16 CPU arenas, GPU weights, hot expert slots, and streamed prefill
 
 It is a Python package that an unchanged SGLang loads at startup — no SGLang or kt-kernel file is replaced.
 It serves models from 26B to over 300B parameters; card count, VRAM and CPU sockets are read at launch.
@@ -20,7 +20,7 @@ It serves models from 26B to over 300B parameters; card count, VRAM and CPU sock
 - **Hot lend.** Between prompts, free KV pages and free card VRAM hold more experts on the GPU, following the routing. A prompt reclaims only the pages its chunk needs.
 - **Host KV.** The KV pool is sized to the model's full context; rows past card VRAM sit in pinned host memory and move to the card before prefill reads them.
 - **Streamed prefill.** Long prompts stream every expert to the GPU from kt-kernel's CPU arenas in the checkpoint's native format.
-- **Lossless 12-bit BF16 (`p12`).** GPU-resident BF16 linear weights, `lm_head`, and hot-lend/MoE experts are packed into bit-exact 12-bit planes with a sparse escape table ([LLM-Fold12](https://github.com/05yuki/LLM-Fold12)), cutting weight VRAM and decode traffic by ~25% with identical NLL. Built into `libyuzuri_p12.so` by `setup.sh` when `nvcc` is present and active by default (`YUZURI_P12=0` or `--without p12-bf16` disables it; [details](docs/details.md#lossless-12-bit-bf16-p12)).
+- **Lossless 12-bit BF16 (`p12`).** GPU-resident BF16 linear weights, `lm_head`, and hot-lend/MoE experts are packed into bit-exact 12-bit planes with a sparse escape table ([LLM-Fold12](https://github.com/05yuki/LLM-Fold12)), cutting weight VRAM and decode traffic by ~25% with identical NLL. With `KT_BF16_P12_ARENA=1` (default in the BF16 auto profile when kt-kernel is built with `P12B` arenas), CPU expert `memfd` arenas are also stored directly in unified 12-bit `P12B` format (~0.76× host RAM, zero extra host copy), shared zero-copy by AVX2 CPU decode, GPU streamed prefill (`p12_unpack_arena_mat_bf16`), and hot-lend (`-14.2 GiB` host RAM on Qwen3.5-35B-A3B, `-48.6 GiB` and `+34.0%` 131K prefill on Flash-Next 241 GB). Built into `libyuzuri_p12.so` by `setup.sh` when `nvcc` is present and active by default (`YUZURI_P12=0` or `--without p12-bf16` disables it; [details](docs/details.md#lossless-12-bit-bf16-p12)).
 
 One command starts the server. Nothing is sized by hand: no memory fraction, no context cap, no fixed hot-expert count.
 
@@ -59,7 +59,7 @@ yuzuri/tools/serve.py ... --features stream-prefill,prefill-lend
 
 | format | CPU experts | GPU hot slots / MoE | streamed prefill |
 |---|---|---|---|
-| bf16 | kt-kernel BF16 | `p12` fused GEMV (FlashInfer CUTLASS with `YUZURI_P12=0`) | FlashInfer CUTLASS |
+| bf16 | kt-kernel BF16 (`P12B` arena with `KT_BF16_P12_ARENA=1`) | `p12` fused GEMV (FlashInfer CUTLASS with `YUZURI_P12=0`) | `P12B` DMA + FlashInfer CUTLASS |
 | ModelOpt / compressed-tensors NVFP4 | kt-kernel NVFP4 | FlashInfer cuTile (W4A4 or W4A16) | FlashInfer cuTile |
 | MXFP4 | kt-kernel MXFP4 | Marlin | W16 streamed groups |
 | GGUF | kt-kernel LLAMAFILE | GGUF rows | MMQ streamed groups |
@@ -85,9 +85,9 @@ TP=2:
 | | | off | 262,144 | 27 a layer | 46.6 tok/s | 287 tok/s | 283 tok/s | 46.0 tok/s | 1.5882 |
 | Qwen3.8-Flash-Next | GGUF IQ3_S | on | 262,144 | 4,591 (95–96 a layer) | 81.2 tok/s | 4,424 tok/s | 4,064 tok/s | 62.5 tok/s | 1.5955 |
 | | | off | 262,144 | 28 a layer | 54.0 tok/s | 437 tok/s | 438 tok/s | 53.7 tok/s | 1.5973 |
-| Qwen3.8-Flash-Next | bf16 (p12) | on | 262,144 | 1,990 (41–42 a layer) | 37.1 tok/s | 2,555 tok/s | 2,619 tok/s | 27.0 tok/s | 1.5817 |
+| Qwen3.8-Flash-Next | bf16 (p12+P12B) | on | 262,144 | 1,990 (41–42 a layer) | 43.3 tok/s | 2,987 tok/s | 3,047 tok/s | — | 1.5789 |
 | | bf16 | off | 262,144 | 1 a layer | 22.2 tok/s | 144 tok/s | 144 tok/s | 22.0 tok/s | 1.5794 |
-| Qwen3.5-35B-A3B | bf16 (p12) | on | 262,144 | 4,823 (120–121 a layer) | 119.6 tok/s | 9,141 tok/s | 6,475 tok/s | 76.1 tok/s | 1.7764 |
+| Qwen3.5-35B-A3B | bf16 (p12+P12B) | on | 262,144 | 4,830 (120–121 a layer) | 134.2 tok/s | 9,664 tok/s | 6,801 tok/s | — | 1.7773 |
 | | bf16 | off | 262,144 | 54 a layer | 55.0 tok/s | 440 tok/s | 435 tok/s | 49.6 tok/s | 1.7766 |
 | Gemma 4 26B-A4B | bf16 (p12) | on | 262,144 | 1,705 (56–57 a layer) | 110.0 tok/s | 5,107 tok/s | 2,449 tok/s | 39.9 tok/s | 10.1901 |
 | | bf16 | off | 88,859 | 1 a layer | 36.2 tok/s | 223 tok/s | does not fit the pool | | 10.1520 |
