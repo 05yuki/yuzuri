@@ -79,38 +79,38 @@ TP=2:
 
 | model | experts | | pool | hot slots | decode | 35K prefill | 131K prefill | long decode | NLL |
 |---|---|---|---|---|---|---|---|---|---|
-| Qwen4-35B-A3B | bf16 (p12+P12B) | on | 1,048,576 | 4,123 (103–104 a layer) | 111.6 tok/s | 7,033 tok/s | 7,620 tok/s | 73.5 tok/s | 1.6495 |
+| Qwen4-35B-A3B | bf16 (p12+P12B) | on | 1,048,576 | 4,123 (103–104 a layer) | 115.2 tok/s | 7,054 tok/s | 7,597 tok/s | 79.6 tok/s | 1.6502 |
 | | bf16 | off | 760,448 | 1 a layer | 40.3 tok/s | 351 tok/s | 357 tok/s | 40.4 tok/s | 1.6484 |
-| Qwen3.8-Flash-Next | NVFP4 (ModelOpt, W4A4) | on | 262,144 | 5,538 (115–116 a layer) | 71.3 tok/s | 4,655 tok/s | 4,318 tok/s | 58.0 tok/s | 1.5974 |
+| Qwen3.8-Flash-Next | NVFP4 (ModelOpt, W4A4) | on | 262,144 | 5,538 (115–116 a layer) | 68.0 tok/s | 4,655 tok/s | 4,313 tok/s | 58.1 tok/s | 1.5974 |
 | | | off | 262,144 | 27 a layer | 46.6 tok/s | 287 tok/s | 283 tok/s | 46.0 tok/s | 1.5882 |
-| Qwen3.8-Flash-Next | GGUF IQ3_S | on | 262,144 | 4,591 (95–96 a layer) | 81.2 tok/s | 4,424 tok/s | 4,064 tok/s | 62.5 tok/s | 1.5955 |
+| Qwen3.8-Flash-Next | GGUF IQ3_S | on | 262,144 | 4,591 (95–96 a layer) | 81.7 tok/s | 4,403 tok/s | 4,039 tok/s | 63.0 tok/s | 1.5955 |
 | | | off | 262,144 | 28 a layer | 54.0 tok/s | 437 tok/s | 438 tok/s | 53.7 tok/s | 1.5973 |
-| Qwen3.8-Flash-Next | bf16 (p12+P12B) | on | 262,144 | 1,990 (41–42 a layer) | 43.3 tok/s | 2,987 tok/s | 3,047 tok/s | — | 1.5789 |
+| Qwen3.8-Flash-Next | bf16 (p12+P12B) | on | 262,144 | 2,004 (41–42 a layer) | 48.2 tok/s | 3,002 tok/s | 3,008 tok/s | 37.1 tok/s | 1.5768 |
 | | bf16 | off | 262,144 | 1 a layer | 22.2 tok/s | 144 tok/s | 144 tok/s | 22.0 tok/s | 1.5794 |
-| Qwen3.5-35B-A3B | bf16 (p12+P12B) | on | 262,144 | 4,830 (120–121 a layer) | 134.2 tok/s | 9,664 tok/s | 6,801 tok/s | — | 1.7773 |
+| Qwen3.5-35B-A3B | bf16 (p12+P12B) | on | 262,144 | 4,830 (120–121 a layer) | 128.3 tok/s | 9,841 tok/s | 6,638 tok/s | 83.5 tok/s | 1.7752 |
 | | bf16 | off | 262,144 | 54 a layer | 55.0 tok/s | 440 tok/s | 435 tok/s | 49.6 tok/s | 1.7766 |
-| Gemma 4 26B-A4B | bf16 (p12) | on | 262,144 | 1,705 (56–57 a layer) | 110.0 tok/s | 5,107 tok/s | 2,449 tok/s | 39.9 tok/s | 10.1901 |
+| Gemma 4 26B-A4B | bf16 (p12+P12B) | on | 262,144 | 1,706 (56–57 a layer) | 112.6 tok/s | 5,495 tok/s | 2,502 tok/s | 42.7 tok/s | 10.1849 |
 | | bf16 | off | 88,859 | 1 a layer | 36.2 tok/s | 223 tok/s | does not fit the pool | | 10.1520 |
-| MiMo-V2.6-Flash | MXFP4 | on | 1,048,576 | 1,346 (28–29 a layer) | 54.6 tok/s | 1,956 tok/s | 1,213 tok/s | 41.1 tok/s | 1.2320 |
+| MiMo-V2.6-Flash | MXFP4 | on | 1,048,576 | 1,346 (28–29 a layer) | 55.2 tok/s | 1,980 tok/s | 1,222 tok/s | 41.7 tok/s | 1.2336 |
 | | | off | 637,143 | 1 a layer | 27.3 tok/s | 95 tok/s | 94 tok/s | 22.0 tok/s | 1.2334 |
-| GLM-5.3-Flash | NVFP4, FP8 dense | on | 1,048,576 | none | 25.7 tok/s | 2,072 tok/s | 2,249 tok/s | 25.7 tok/s | 1.0697 |
+| GLM-5.3-Flash | NVFP4, FP8 dense | on | 1,048,576 | none | 25.1 tok/s | 2,065 tok/s | 2,244 tok/s | 24.3 tok/s | 1.0739 |
 | | | off | 610,560 | none | 24.5 tok/s | 94 tok/s | 94 tok/s | 23.7 tok/s | 1.0752 |
 
 TP=1:
 
 | model | experts | | pool | hot slots | decode | 35K prefill | 131K prefill | long decode | NLL |
 |---|---|---|---|---|---|---|---|---|---|
-| Qwen4-35B-A3B | bf16 (p12) | on | 1,048,576 | 1,601 (40–41 a layer) | 61.6 tok/s | 5,293 tok/s | 4,897 tok/s | 43.8 tok/s | 1.6498 |
+| Qwen4-35B-A3B | bf16 (p12+P12B) | on | 1,048,576 | 1,608 (40–41 a layer) | 82.2 tok/s | 5,798 tok/s | 5,527 tok/s | 50.8 tok/s | 1.6484 |
 | | bf16 | off | 242,560 | 1 a layer | 33.1 tok/s | 219 tok/s | 220 tok/s | 32.8 tok/s | 1.6488 |
-| Qwen3.8-Flash-Next | NVFP4 (ModelOpt, W4A4) | on | 262,144 | 1,135 (23–24 a layer) | 40.0 tok/s | 4,016 tok/s | 3,771 tok/s | 33.5 tok/s | 1.5948 |
+| Qwen3.8-Flash-Next | NVFP4 (ModelOpt, W4A4) | on | 262,144 | 1,135 (23–24 a layer) | 40.5 tok/s | 4,009 tok/s | 3,773 tok/s | 33.4 tok/s | 1.5948 |
 | | | off | 18,240 | 1 a layer | 33.2 tok/s | 166 tok/s (17,240 tokens) | does not fit the pool | | 1.5902 |
-| Qwen3.8-Flash-Next | GGUF IQ3_S | on | 262,144 | 3,612 (75–76 a layer) | 54.6 tok/s | 3,002 tok/s | 2,822 tok/s | 40.4 tok/s | 1.5957 |
+| Qwen3.8-Flash-Next | GGUF IQ3_S | on | 262,144 | 3,612 (75–76 a layer) | 54.9 tok/s | 3,001 tok/s | 2,810 tok/s | 40.5 tok/s | 1.5957 |
 | | | off | 196,416 | 1 a layer | 39.5 tok/s | 267 tok/s | 269 tok/s | 39.2 tok/s | 1.5947 |
-| Qwen3.8-Flash-Next | bf16 (p12) | on | 262,144 | 340 (7–8 a layer) | 24.0 tok/s | 1,187 tok/s | 1,394 tok/s | 21.3 tok/s | 1.5796 |
+| Qwen3.8-Flash-Next | bf16 (p12+P12B) | on | 262,144 | 354 (7–8 a layer) | 32.6 tok/s | 1,456 tok/s | 1,679 tok/s | 29.3 tok/s | 1.5789 |
 | | bf16 | off | 6,784 | 1 a layer | 21.1 tok/s | does not fit the pool | does not fit the pool | | 1.5775 |
-| Qwen3.5-35B-A3B | bf16 (p12) | on | 262,144 | 1,977 (49–50 a layer) | 63.4 tok/s | 7,035 tok/s | 4,170 tok/s | 40.6 tok/s | 1.7757 |
+| Qwen3.5-35B-A3B | bf16 (p12+P12B) | on | 262,144 | 1,982 (49–50 a layer) | 78.7 tok/s | 7,444 tok/s | 4,284 tok/s | 46.5 tok/s | 1.7757 |
 | | bf16 | off | 262,144 | 3 a layer | 36.2 tok/s | 227 tok/s | 223 tok/s | 32.2 tok/s | 1.7755 |
-| Gemma 4 26B-A4B | bf16 (p12) | on | 262,144 | 719 (23–24 a layer) | 54.3 tok/s | 2,914 tok/s | 1,441 tok/s | 28.4 tok/s | 10.1808 |
+| Gemma 4 26B-A4B | bf16 (p12+P12B) | on | 262,144 | 721 (24–25 a layer) | 74.3 tok/s | 3,254 tok/s | 1,473 tok/s | 32.1 tok/s | 10.1325 |
 | | bf16 | off | 31,762 | 1 a layer | 28.5 tok/s | 132 tok/s (30,762 tokens) | does not fit the pool | | 10.1983 |
 
 - Long decode reads 131K tokens of KV each step, and on `on` rows a 131K prompt reclaims card VRAM borrowed by hot slots (from free KV pages or free driver memory); those slots return once KV rows are freed.

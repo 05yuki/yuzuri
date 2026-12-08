@@ -6,13 +6,18 @@ The launcher sets what a run needs. A variable here is a switch for a measuremen
 
 Default is the value the code falls back to. A dash means the code only checks whether it is set, or takes the default from elsewhere.
 
-318 names.
+323 names.
 
 ## KT_
 
 | Name | Default | Read in |
 |---|---|---|
 | `KT_AUTO_GROUP_MB` | `"800"` | auto_profile.py |
+| `KT_BF16_HYBRID_EXP_W` | `"0.25"` | kt_ep_methods.py |
+| `KT_BF16_HYBRID_MAX_TOKENS` | `"8192"` | kt_ep_methods.py |
+| `KT_BF16_HYBRID_PREFILL` | `"0"` | kt_ep_methods.py |
+| `KT_BF16_HYBRID_ROW_W` | `"0.034"` | kt_ep_methods.py |
+| `KT_BF16_HYBRID_TAU` | `"0"` | kt_ep_methods.py |
 | `KT_CPU_A4` | `"1"` | kt_cutile_nvfp4.py |
 | `KT_CUTILE_NVFP4` | `"1"` | kt_cutile_nvfp4.py |
 | `KT_DENSE_BF16_GEMV` | `"1"` | hc_mix_m1.py |

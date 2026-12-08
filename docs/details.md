@@ -278,11 +278,17 @@ Details for the [README Results](../README.md#results) table:
   text NLL compares `on` against `off` only.
 - **Hot slots:** total GPU-resident expert slots across all layers and cards at first decode (`on` borrows free KV
   pages and free card VRAM; `off` uses a fixed `--hot` count per layer).
-- **Launches:** TP=2 `Qwen4-35B-A3B`, `Qwen3.8-Flash-Next`, and `Qwen3.5-35B-A3B` `bf16 (p12+P12B)` `on` rows were re-measured on 2026-12-08 with unified `P12B` CPU arenas (`KT_BF16_P12_ARENA=1`, cutting host RAM by `-48.6 GiB` on Flash-Next [`380.1 -> 331.5 GiB`, ready `494.1 -> 384.1 s`, 131K `+34.0%` vs raw BF16 `2,274 -> 3,047 tok/s`, NLL `1.5778 -> 1.5789`] and `-14.2 GiB` on Qwen3.5 [`123.0 -> 108.8 GiB`, LP0 16-digit exact, NLL `1.7763 -> 1.7773`]); other `on` rows are single launches on 2026-12-05–06 with `p12` active on BF16 checkpoints and cached
-  first-launch prefill memory records. Qwen4 rows run on SGLang PR #55182 (`b69214f35e`). Qwen4 and Flash-Next BF16
-  `off` rows are launches on 2026-12-05 (`--features base --free-min-gb 2.5 --hot 1`, `YUZURI_P12=0`). Other `off`
-  rows take decode/NLL from 2026-11-17 and pool/hot/prefill/long-decode from 2026-11-16 on the same host (MiMo `off`
-  uses 2026-11-16 in all columns with FP8 KV and `--swa-full-tokens-ratio 0.0657`, while `on` keeps BF16 KV).
+- **Launches:** All 14 `on` rows (TP=2 all 8 models and TP=1 all 6 models) were re-measured on 2026-12-08 with unified `P12B` BF16 CPU arenas (`KT_BF16_P12_ARENA=1`), per-expert BF16 hybrid CPU+GPU prefill (`KT_BF16_HYBRID_PREFILL=1`, `MR6xNR2` L1d decode-once `gemm_bf16_p12`, LPT expert sort, and `recommended_nth(n/32)`), and zero-HADD offset-`VPMADDUBSW` MXFP4 CPU prefill (`KT_MXFP4_ZERO_HADD_I8=1`) using `tools/nll.py` and `tools/check.py --prompt 35000 --long 131072` (0 server log errors across all 14 runs). Qwen4 rows run on SGLang PR #55182 (`b69214f35e`). Qwen4 and Flash-Next BF16 `off` rows are launches on 2026-12-05 (`--features base --free-min-gb 2.5 --hot 1`, `YUZURI_P12=0`). Other `off` rows take decode/NLL from 2026-11-17 and pool/hot/prefill/long-decode from 2026-11-16 on the same host (MiMo `off` uses 2026-11-16 in all columns with FP8 KV and `--swa-full-tokens-ratio 0.0657`, while `on` keeps BF16 KV).
+- **Short/medium cold prose prefill (`cached_tokens == 0`, 2026-12-08):**
+  - Qwen3.5-35B-A3B TP=2: `T=512` 1185.6 tok/s (431.9 ms), `T=1024` 1714.7 tok/s, `T=2048` 2873.4 tok/s, `T=4096` 4596.4 tok/s
+  - Qwen4-35B-A3B TP=2: `T=512` 1067.6 tok/s (479.6 ms), `T=1024` 1758.4 tok/s, `T=2048` 3053.1 tok/s, `T=4096` 4685.0 tok/s
+  - Gemma 4 26B-A4B TP=2: `T=512` 1436.9 tok/s (356.3 ms), `T=1024` 1919.7 tok/s, `T=2048` 3294.4 tok/s, `T=4096` 4712.5 tok/s
+  - Qwen3.8-Flash-Next BF16 TP=2: `T=512` 338.7 tok/s (1511.6 ms), `T=1024` 806.5 tok/s, `T=2048` 1295.4 tok/s, `T=4096` 1943.8 tok/s
+  - MiMo-V2.6-Flash MXFP4 TP=2: `T=512` 215.3 tok/s (2378.3 ms), `T=1024` 320.4 tok/s, `T=2048` 600.6 tok/s, `T=4096` 1059.7 tok/s
+  - Qwen3.5-35B-A3B TP=1: `T=512` 517.0 tok/s (990.4 ms), `T=1024` 1243.0 tok/s, `T=2048` 2015.3 tok/s, `T=4096` 3148.6 tok/s
+  - Qwen4-35B-A3B TP=1: `T=512` 524.2 tok/s (976.7 ms), `T=1024` 1433.6 tok/s, `T=2048` 2189.1 tok/s, `T=4096` 3336.5 tok/s
+  - Gemma 4 26B-A4B TP=1: `T=512` 529.6 tok/s (966.7 ms), `T=1024` 1469.6 tok/s, `T=2048` 2344.8 tok/s, `T=4096` 3510.5 tok/s
+  - Qwen3.8-Flash-Next BF16 TP=1: `T=512` 303.6 tok/s (1686.2 ms), `T=1024` 509.7 tok/s, `T=2048` 770.3 tok/s, `T=4096` 1162.2 tok/s
 - **Comparing on another machine:**
   1. `tools/check.py --json after.json` against the default server.
   2. `tools/check.py --json before.json` against `serve.py --features base`.

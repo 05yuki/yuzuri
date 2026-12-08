@@ -2387,11 +2387,10 @@ def _dyn_fill(L: _Layer, k: int, lo=None) -> None:
         e = L.held[j]
         if (e == L.n + j or not DYN["on"]) and j < L.b:
             L.held[j] = L.n + j
-            if getattr(L, "p12_hot", False):
-                if DYN["on"]:
-                    loads.append((j, L.n + j))
-                else:
-                    _p12_load_from_bank(L, j)
+            if DYN["on"]:
+                loads.append((j, L.n + j))
+            elif getattr(L, "p12_hot", False):
+                _p12_load_from_bank(L, j)
             else:
                 for _, nm in L.names:
                     L.slots[nm][j].copy_(L.banks[nm][j], non_blocking=True)

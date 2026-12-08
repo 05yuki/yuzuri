@@ -61,14 +61,14 @@ FORMAT_ENV = {
               # kt-kernel's CPU decode: the activation row converted with PSHUFB, the weights prefetched 1 KB ahead
               # (bit-identical; V4.1 MXFP4 decode 51.7 -> 55.6 tok/s on two EPYC 7452, 11-14). As above: an
               # extension without them reads no such variable
-              "KT_MXFP4_DEC_VCONV": "1", "KT_MXFP4_DEC_PFS": "1024"},
+              "KT_MXFP4_DEC_VCONV": "1", "KT_MXFP4_DEC_PFS": "1024", "KT_MXFP4_ZERO_HADD_I8": "1"},
     # KT_MXFP4_SCALE_CODES: the same one-byte codes for NVFP4's block scales (kt-kernel's FP4 kernel serves both;
     # a matrix has at most 127 e4m3 values times one scale_2). Flash-Next, every expert on the CPU: 43.9 -> 47
     # tok/s, the same tokens (11-23). serve.py turns it off where the arenas hold the codes already
     # (KT_SCALE_ARENA_CODES=1)
     "NVFP4": {"KT_GPU_STREAM_ROW_BLOCK": "8192", "KT_GPU_STREAM_SCALE_BYTES": "1", "KT_MXFP4_SCALE_CODES": "1",
               "KT_GPU_STREAM_SLOTS": "4", "KT_GPU_STREAM_INTER_PREFETCH": "1"},
-    "BF16": {"KT_GPU_STREAM_GRAPH": "1", "KT_BF16_P12_ARENA": "1"},
+    "BF16": {"KT_GPU_STREAM_GRAPH": "1", "KT_BF16_P12_ARENA": "1", "KT_BF16_HYBRID_PREFILL": "1"},
     "LLAMAFILE": {"KT_GGUF_NOCOPY": "1", "KT_GGUF_ZEROCOPY": "1", "KT_GGUF_STREAM_MMQ": "1",
                   "KT_GGUF_STREAM_SOURCE": "bank",
                   # kt-kernel's copy of the experts and the ranks' banks are placed by first touch: under SGLang's

@@ -88,6 +88,8 @@ class _DeviceSlot:
 class KTStreamPrefill:
     """Process-wide (per rank) streaming state, shared by every MoE layer."""
 
+    supports_compact_hybrid = True
+
     def __init__(self, method, layer):
         from flashinfer.fused_moe import cutlass_fused_moe
         from flashinfer.fused_moe.core import ActivationType
@@ -494,7 +496,7 @@ class KTStreamPrefill:
                 strides = [a[1] for a in arenas]
                 total_b = sum(self.G * st for st in strides)
                 with kt_lend.scratch_region():
-                    base_t = torch.empty(total_b, dtype=torch.uint8, device=self.device)
+                    base_t = torch.zeros(total_b, dtype=torch.uint8, device=self.device)
                 views = []
                 off = 0
                 for st in strides:
@@ -507,17 +509,35 @@ class KTStreamPrefill:
         with torch.cuda.stream(self.transfer_stream):
             if slot.compute_used:
                 self.transfer_stream.wait_event(slot.compute_done)
+            # Coalesce consecutive expert ids into contiguous H2D DMA runs
+            runs = []
+            if n > 0:
+                r_dst = 0
+                r_src = experts[0]
+                r_len = 1
+                for j in range(1, n):
+                    if experts[j] == r_src + r_len:
+                        r_len += 1
+                    else:
+                        runs.append((r_dst, r_src, r_len))
+                        r_dst = j
+                        r_src = experts[j]
+                        r_len = 1
+                runs.append((r_dst, r_src, r_len))
             for raw_part, arenas in zip(slot.raw, parts):
                 for pi in range(3):
                     wstride = arenas[pi][1]
-                    raw_part[pi][:n].view(-1).copy_(
-                        arenas[pi][0][base * wstride:(base + n) * wstride], non_blocking=True)
+                    src_arena = arenas[pi][0]
+                    dst_buf = raw_part[pi]
+                    for r_dst, r_src, r_len in runs:
+                        dst_buf[r_dst:r_dst + r_len].view(-1).copy_(
+                            src_arena[r_src * wstride:(r_src + r_len) * wstride], non_blocking=True)
             slot.dma_done.record(self.transfer_stream)
         stats["dma_enq"] += time.perf_counter() - t0
 
     # -- one group ---------------------------------------------------------------
 
-    def _group_body(self, layer, gi: int, base: int, n: int, g, extra_layer_idx: int | None = None):
+    def _group_body(self, layer, gi: int, base: int, n: int, g, extra_layer_idx: int | None = None, extra_experts=None):
         """Copy the group into the [gate; up] / down slot tensors, run the
         bf16 MoE, accumulate; captured into a graph per (token count, group)."""
         slot = self.slots[gi % 2]
@@ -547,8 +567,9 @@ class KTStreamPrefill:
                     0, 0, K, lo, d, c, m,
                 )
             if extra_layer_idx is not None and self._extra_esc:
-                for idx_in_g in range(n):
-                    patch = self._extra_esc.get((extra_layer_idx, base + idx_in_g))
+                e_list = extra_experts if extra_experts is not None else range(base, base + n)
+                for idx_in_g, phys_e in enumerate(e_list):
+                    patch = self._extra_esc.get((extra_layer_idx, phys_e))
                     if patch is not None:
                         i13, v13, i2, v2 = patch
                         if i13.numel():
@@ -686,7 +707,7 @@ class KTStreamPrefill:
 
     # -- one layer ----------------------------------------------------------
 
-    def run(self, method, layer, dispatch_output, physical_ids: torch.Tensor) -> torch.Tensor:
+    def run(self, method, layer, dispatch_output, physical_ids: torch.Tensor, gpu_experts=None) -> torch.Tensor:
         """Sum of the streamed experts' outputs for this layer, [tokens, hidden]."""
         def next_power_of_2(n: int) -> int:
             return 1 << (n - 1).bit_length() if n > 0 else 1
@@ -728,10 +749,22 @@ class KTStreamPrefill:
         topk_weights = dispatch_output.topk_output.topk_weights
         first = method.num_gpu_experts
         last = self._num_experts(layer_idx)
-        groups = [list(range(b, min(b + self.G, last))) for b in range(first, last, self.G)]
+        compact_mode = (gpu_experts is not None)
+        if compact_mode:
+            if not gpu_experts:
+                return torch.zeros_like(x)
+            groups = [gpu_experts[b:b + self.G] for b in range(0, len(gpu_experts), self.G)]
+            remap_cpu = torch.full((last,), -1, dtype=torch.int32)
+            for idx_v, phys_e in enumerate(gpu_experts):
+                remap_cpu[phys_e] = idx_v
+            remap_dev = remap_cpu.to(self.device, non_blocking=True)
+            stream_ids = remap_dev[physical_ids.to(torch.int64)]
+        else:
+            groups = [list(range(b, min(b + self.G, last))) for b in range(first, last, self.G)]
+            stream_ids = physical_ids
         stats = {"dma_enq": 0.0, "graph_enq": 0.0}
         t0 = time.perf_counter()
-        g = self._graph_inputs(T, x, physical_ids, topk_weights)
+        g = self._graph_inputs(T, x, stream_ids, topk_weights)
         cur = torch.cuda.current_stream(self.device)
         self._stage(layer_idx, 0, groups[0], stats)
         for gi, experts in enumerate(groups):
@@ -739,13 +772,18 @@ class KTStreamPrefill:
             t1 = time.perf_counter()
             cur.wait_event(slot.dma_done)
             has_extra = bool(self._extra_esc) and any((layer_idx, e) in self._extra_esc for e in experts)
+            vbase = (gi * self.G) if compact_mode else experts[0]
+            # In compact mode always use n=self.G for CUDA graph reuse; padding slots len(experts)..G-1
+            # have zero routed tokens (stream_ids < len(gpu_experts)) and valid P12B headers.
+            gn = self.G if (compact_mode and USE_GRAPH and not has_extra) else len(experts)
             if USE_GRAPH and not has_extra:
-                graph = self._graph_for(layer, T, gi, experts[0], len(experts), g)
+                graph = self._graph_for(layer, T, gi, vbase, gn, g)
                 graph.replay()
             else:
                 self._group_body(
-                    layer, gi, experts[0], len(experts), g,
+                    layer, gi, vbase, len(experts), g,
                     extra_layer_idx=layer_idx if has_extra else None,
+                    extra_experts=experts if has_extra else None,
                 )
             slot.compute_done.record(cur)
             slot.compute_used = True

@@ -111,6 +111,42 @@ def building(is_draft: bool):
 
 _routing_dump_prefix = os.environ.get("KT_ROUTING_DUMP")
 
+_BF16_HYBRID_PREFILL = os.environ.get("KT_BF16_HYBRID_PREFILL", "0") == "1"
+_BF16_HYBRID_TAU = int(os.environ.get("KT_BF16_HYBRID_TAU", "0") or 0)
+_BF16_HYBRID_EXP_W = float(os.environ.get("KT_BF16_HYBRID_EXP_W", "0.25") or 0.25)
+_BF16_HYBRID_ROW_W = float(os.environ.get("KT_BF16_HYBRID_ROW_W", "0.034") or 0.034)
+_BF16_HYBRID_MAX_TOKENS = int(os.environ.get("KT_BF16_HYBRID_MAX_TOKENS", "8192") or 8192)
+
+
+def _partition_hybrid_experts(physical_ids: torch.Tensor, first: int, total_e: int):
+    """Partition cold experts [first, total_e) into (cpu_experts, gpu_experts) from per-expert counts.
+    m_e == 0 experts are skipped from both. Auto-balances GPU PCIe expert cost against CPU DDR4+FMA cost."""
+    counts = torch.bincount(physical_ids.reshape(-1).to(torch.int64), minlength=total_e)[:total_e].cpu().tolist()
+    active = [(counts[e], e) for e in range(first, total_e) if counts[e] > 0]
+    if not active:
+        return [], []
+    if _BF16_HYBRID_TAU > 0:
+        cpu_exps = [e for c, e in active if c <= _BF16_HYBRID_TAU]
+        gpu_exps = [e for c, e in active if c > _BF16_HYBRID_TAU]
+        return cpu_exps, gpu_exps
+    active.sort(key=lambda x: x[0])
+    n_act = len(active)
+    best_k = 0
+    best_cost = float(n_act)
+    cpu_rows = 0
+    for k in range(1, n_act + 1):
+        cpu_rows += active[k - 1][0]
+        gpu_cost = float(n_act - k)
+        cpu_cost = k * _BF16_HYBRID_EXP_W + cpu_rows * _BF16_HYBRID_ROW_W
+        cost = gpu_cost if gpu_cost >= cpu_cost else cpu_cost
+        if cost < best_cost:
+            best_cost = cost
+            best_k = k
+    cpu_exps = [e for _, e in active[:best_k]]
+    gpu_exps = sorted(e for _, e in active[best_k:])
+    return cpu_exps, gpu_exps
+
+
 _gpu_mask_zero = os.environ.get("KT_GPU_MASK_ZERO") == "1"
 # KT_GPU_ONE_CALL=0: the resident rows and the lent slots as two calls of the GPU expert method, as before
 _gpu_one_call = os.environ.get("KT_GPU_ONE_CALL", "1") != "0"
@@ -468,29 +504,57 @@ def apply(
     kt_kv_hot_lend.res_guard()
     streamer = stream_prefill_for(self, layer, x.shape[0])
     cpu_share = False
+    hybrid_gpu_experts = None
     if streamer is not None:
         physical_ids = topk_output.topk_ids.clone()
-        from sglang.srt.layers.moe.kt_stream_prefill import stream_cpu_cutoff
-
-        cutoff = stream_cpu_cutoff(self, streamer, x.shape[0])
-        if cutoff < self.global_num_experts and self.tp_rank == 0:
-            if self.num_gpu_experts <= 0:
-                raise RuntimeError("KT_STREAM_CPU_GROUPS / KT_STREAM_CPU_SHORT need --kt-num-gpu-experts > 0")
-            # Everything below the cutoff is streamed or resident: send it
-            # to GPU expert 0 at weight 0, which kt-kernel skips.
-            theirs = physical_ids < cutoff
-            # (-1 when kt-kernel holds every expert: it would compute expert 0)
-            skip = -1 if kt_kv_hot_lend.cpu_holds_all(self) else 0
-            cpu_do = dispatch_output._replace(
-                topk_output=topk_output._replace(
-                    topk_ids=torch.where(theirs, torch.full_like(physical_ids, skip), physical_ids),
-                    topk_weights=torch.where(
-                        theirs, torch.zeros_like(topk_output.topk_weights), topk_output.topk_weights
-                    ),
-                )
+        if _BF16_HYBRID_PREFILL and x.shape[0] <= _BF16_HYBRID_MAX_TOKENS and getattr(streamer, "supports_compact_hybrid", False):
+            cpu_exps, hybrid_gpu_experts = _partition_hybrid_experts(
+                physical_ids, self.num_gpu_experts, self.global_num_experts
             )
-            self.submit(layer, cpu_do)
-            cpu_share = True
+            # If CPU takes < 8 experts (e.g. uniform large batch), avoid D2H+H2D activation traffic on PCIe
+            if len(cpu_exps) < 8:
+                cpu_exps = []
+                hybrid_gpu_experts = sorted(e for e in range(self.num_gpu_experts, self.global_num_experts))
+                if len(hybrid_gpu_experts) == self.global_num_experts - self.num_gpu_experts:
+                    hybrid_gpu_experts = None
+            if cpu_exps and self.tp_rank == 0:
+                is_cpu_host = torch.zeros(self.global_num_experts, dtype=torch.bool)
+                is_cpu_host[cpu_exps] = True
+                is_cpu_dev = is_cpu_host.to(physical_ids.device, non_blocking=True)
+                keep_cpu = is_cpu_dev[physical_ids.to(torch.int64)]
+                skip = -1 if kt_kv_hot_lend.cpu_holds_all(self) else 0
+                cpu_do = dispatch_output._replace(
+                    topk_output=topk_output._replace(
+                        topk_ids=torch.where(keep_cpu, physical_ids, torch.full_like(physical_ids, skip)),
+                        topk_weights=torch.where(
+                            keep_cpu, topk_output.topk_weights, torch.zeros_like(topk_output.topk_weights)
+                        ),
+                    )
+                )
+                self.submit(layer, cpu_do)
+                cpu_share = True
+        else:
+            from sglang.srt.layers.moe.kt_stream_prefill import stream_cpu_cutoff
+
+            cutoff = stream_cpu_cutoff(self, streamer, x.shape[0])
+            if cutoff < self.global_num_experts and self.tp_rank == 0:
+                if self.num_gpu_experts <= 0:
+                    raise RuntimeError("KT_STREAM_CPU_GROUPS / KT_STREAM_CPU_SHORT need --kt-num-gpu-experts > 0")
+                # Everything below the cutoff is streamed or resident: send it
+                # to GPU expert 0 at weight 0, which kt-kernel skips.
+                theirs = physical_ids < cutoff
+                # (-1 when kt-kernel holds every expert: it would compute expert 0)
+                skip = -1 if kt_kv_hot_lend.cpu_holds_all(self) else 0
+                cpu_do = dispatch_output._replace(
+                    topk_output=topk_output._replace(
+                        topk_ids=torch.where(theirs, torch.full_like(physical_ids, skip), physical_ids),
+                        topk_weights=torch.where(
+                            theirs, torch.zeros_like(topk_output.topk_weights), topk_output.topk_weights
+                        ),
+                    )
+                )
+                self.submit(layer, cpu_do)
+                cpu_share = True
 
     # kt_kv_hot_lend: routes to the experts lent the KV pool's free pages go to
     # their slots, and to the CPU at weight 0
@@ -580,7 +644,10 @@ def apply(
             # the GGUF MMQ streamer adds into the output: no chunk-sized accumulator and no sum
             output = streamer.run(self, layer, dispatch_output, physical_ids, into=output)
         else:
-            output = output + streamer.run(self, layer, dispatch_output, physical_ids)
+            if hybrid_gpu_experts is not None:
+                output = output + streamer.run(self, layer, dispatch_output, physical_ids, gpu_experts=hybrid_gpu_experts)
+            else:
+                output = output + streamer.run(self, layer, dispatch_output, physical_ids)
         if cpu_share:
             output = output + self.sync(x)
     elif self.tp_rank == 0:
