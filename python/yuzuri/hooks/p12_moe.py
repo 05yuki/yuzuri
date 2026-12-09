@@ -13,7 +13,7 @@ from yuzuri._finder import after_import
 from yuzuri.hooks._seam import wrap
 
 REPLACES = ["srt/layers/quantization/unquant.py"]
-_STATS = {"layers": 0, "experts": 0, "bf16_bytes": 0, "p12_bytes": 0, "esc": 0, "elems": 0}
+_STATS = {"layers": 0, "experts": 0, "bf16_bytes": 0, "p12_bytes": 0, "esc": 0, "elems": 0, "logged": False}
 
 
 def _enabled() -> bool:
@@ -107,6 +107,7 @@ def _install(m):
         )
         w13.data = torch.empty((0,), dtype=torch.bfloat16, device=dev)
         w2.data = torch.empty((0,), dtype=torch.bfloat16, device=dev)
+        torch.cuda.empty_cache()
 
         _STATS["layers"] += 1
         _STATS["experts"] += E
@@ -124,6 +125,15 @@ def _install(m):
     def _make_apply(orig):
         def apply(self, layer, dispatch_output):
             if getattr(layer, "_p12_moe_packed", False):
+                if not _STATS["logged"] and _STATS["layers"] > 0:
+                    _STATS["logged"] = True
+                    b0, b1 = _STATS["bf16_bytes"] / (1 << 20), _STATS["p12_bytes"] / (1 << 20)
+                    ep = 100.0 * _STATS["esc"] / max(_STATS["elems"], 1)
+                    print(
+                        f"[yuzuri] p12-moe: {_STATS['layers']} layers ({_STATS['experts']} experts), "
+                        f"{b0:.1f} MiB bf16 -> {b1:.1f} MiB p12 (saved {b0 - b1:.1f} MiB, esc {ep:.4f}%)",
+                        flush=True,
+                    )
                 from sglang.srt.layers.moe.token_dispatcher import StandardCombineInput
                 from yuzuri.tree.srt.layers.quantization import p12_runtime
 

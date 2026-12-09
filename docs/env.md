@@ -6,7 +6,7 @@ The launcher sets what a run needs. A variable here is a switch for a measuremen
 
 Default is the value the code falls back to. A dash means the code only checks whether it is set, or takes the default from elsewhere.
 
-325 names.
+327 names.
 
 ## KT_
 
@@ -99,7 +99,7 @@ Default is the value the code falls back to. A dash means the code only checks w
 | `KT_GPU_STREAM_W16` | `"0"` | kt_stream_prefill.py, mxfp4_runner_resident.py |
 | `KT_GPU_STREAM_ZEROCOPY` | - | kt_stream_prefill.py |
 | `KT_HANDOFF_PACK` | `"0"` | kt_handoff_pack.py |
-| `KT_HC_MIX_FP8` | `"0"` | hc_mix_m1.py |
+| `KT_HC_MIX_FP8` | `"0"` | hc_mix_m1.py, p12_linear.py |
 | `KT_HC_MIX_M1` | `"1"` | hc_mix_m1.py |
 | `KT_HC_MIX_M1_SPLIT_K` | `"8"` | hc_mix_m1.py |
 | `KT_HOST_KV` | `"1"` | kv_pool_seams.py |
@@ -316,6 +316,8 @@ Default is the value the code falls back to. A dash means the code only checks w
 | `SGLANG_P12_LINEAR` | - | p12_linear.py |
 | `SGLANG_P12_MIN_ELEMS` | `"131072"` | p12_linear.py |
 | `SGLANG_P12_MOE` | - | p12_moe.py |
+| `SGLANG_P12_SKIP_GDN` | `"0"` | p12_linear.py |
+| `SGLANG_P12_SKIP_HC_MIX` | - | p12_linear.py |
 | `SGLANG_P12_SKIP_LM_HEAD` | `"0"` | p12_linear.py |
 | `SGLANG_ROPE_LAZY` | `"0"` | lazy_rope_table.py, model_runner_seams.py, test_gpu_parts.py |
 | `SGLANG_SM89_ATTN_DUAL` | `"1"` | sm89_dual_scope.py |

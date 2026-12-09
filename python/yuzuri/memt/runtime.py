@@ -340,6 +340,7 @@ class MemtRuntimeController:
     def __init__(self, store: Optional[MemtSnapshotStore] = None):
         self.store = store or MemtSnapshotStore()
         self.model_runner: Any = None
+        self.draft_runner: Any = None
         self.scheduler: Any = None
         self.staged_mounts: Dict[str, Dict[str, Any]] = {}  # rid -> mount descriptor
         self.active_leases: Dict[str, MountedRequestLease] = {}  # rid -> lease
@@ -347,6 +348,9 @@ class MemtRuntimeController:
         self.rid_to_commit_session: Dict[str, str] = {}  # commit_rid -> session_id
 
     def attach_runner(self, model_runner: Any) -> None:
+        if getattr(model_runner, "is_draft_worker", False):
+            self.draft_runner = model_runner
+            return
         self.model_runner = model_runner
 
     def attach_scheduler(self, scheduler: Any) -> None:
@@ -510,6 +514,23 @@ class MemtRuntimeController:
                 v_buf[kv_slots] = v_dev[li].transpose(0, 1).to(v_buf.dtype)
                 if hasattr(kv_pool, "set_qsa_compressed_k_buffer"):
                     kv_pool.set_qsa_compressed_k_buffer(layer_id, comp_loc, bk_rot[li].unsqueeze(1))
+            if self.draft_runner is not None:
+                d_pool = getattr(self.draft_runner, "token_to_kv_pool", None)
+                if d_pool is not None:
+                    for d_lid in _get_qsa_layer_ids(d_pool):
+                        dk_buf, dv_buf = d_pool.get_kv_buffer(d_lid)
+                        dk_buf[kv_slots] = 0
+                        dv_buf[kv_slots] = 0
+                        if hasattr(d_pool, "set_qsa_compressed_k_buffer"):
+                            d_zero_bk = torch.zeros(
+                                (int(comp_loc.numel()), 1, int(dk_buf.shape[-2]), int(dk_buf.shape[-1])),
+                                dtype=dk_buf.dtype,
+                                device=dk_buf.device,
+                            )
+                            try:
+                                d_pool.set_qsa_compressed_k_buffer(d_lid, comp_loc, d_zero_bk)
+                            except Exception:
+                                pass
 
         mamba_slot: Optional[int] = None
         owned_by_req_kv = False
