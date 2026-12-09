@@ -21,6 +21,7 @@ from yuzuri.hooks import (  # noqa: F401
     kv_vmm_region,
     language_model_only_any,
     lend_no_replay_graph,
+    lora_kt,
     load_model,
     load_skip_cpu_experts,
     marlin_fp32_glue,

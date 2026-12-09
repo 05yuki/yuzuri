@@ -67,6 +67,7 @@ TABLE = {
     "p12_linear": ("-", OPT, "LLM-Fold12 12-bit exact lossless BF16 linear weights (off: SGLANG_P12_LINEAR=0 or YUZURI_P12=0)"),
     "p12_moe": ("-", OPT, "LLM-Fold12 12-bit exact lossless BF16 MoE weights (off: SGLANG_P12_MOE=0 or YUZURI_P12=0)"),
     "language_model_only_any": ("-", OPT, "--language-model-only for any model that reads it"),
+    "lora_kt": ("-", OPT, "LoRA adapters of dense modules under KT"),
 }
 
 _STATE = {}  # hook module -> [status, note]
