@@ -52,6 +52,7 @@ TABLE = {
     "kt_shared_experts": ("-", NEED, "shared-experts fusion off under KT"),
     "host_allreduce": ("-", OPT, "large all-reduces through host memory"),
     "park": ("-", OPT, "YUZURI_PARK=1: the server leaves the cards and comes back with its sessions"),
+    "memt": ("-", OPT, "YUZURI_MEMT=1: memt-v2 persistent GDN + sparse QSA-KV mount and commit routes"),
     "indexer_no_deepgemm_sm12x": ("-", NEED, "the torch indexer on SM12x"),
     "indexer_small_cards": ("-", OPT, "the indexer's score product reduced in place"),
     "indexer_topk_order": ("-", OPT, "the V4.1 indexer's prefill picks in index order, the same on every run"),

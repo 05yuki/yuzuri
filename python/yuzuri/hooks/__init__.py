@@ -32,6 +32,7 @@ from yuzuri.hooks import (  # noqa: F401
     moe_layer_kt_methods,
     p12_linear,
     p12_moe,
+    memt,
     park,
     mxfp4_fp32,
     mxfp4_runner_resident,

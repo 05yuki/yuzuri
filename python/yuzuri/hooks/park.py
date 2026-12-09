@@ -86,7 +86,7 @@ def _http(m):
 
         async def __call__(self, scope, receive, send):
             if (scope["type"] == "http" and state["parked"] and scope["method"] == "POST"
-                    and not scope["path"].startswith("/yuzuri/")):
+                    and not scope["path"].startswith("/yuzuri/") and scope["path"] != "/v1/memory/swap"):
                 answer = JSONResponse({"error": {"message": "this server is parked: POST /yuzuri/resume first",
                                                  "type": "yuzuri_parked", "code": 503}}, status_code=503)
                 return await answer(scope, receive, send)

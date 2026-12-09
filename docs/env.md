@@ -6,7 +6,7 @@ The launcher sets what a run needs. A variable here is a switch for a measuremen
 
 Default is the value the code falls back to. A dash means the code only checks whether it is set, or takes the default from elsewhere.
 
-323 names.
+325 names.
 
 ## KT_
 
@@ -331,6 +331,8 @@ Default is the value the code falls back to. A dash means the code only checks w
 | `YUZURI_CACHE` | - | _patched.py |
 | `YUZURI_FEATURES_OFF` | `""` | _features.py |
 | `YUZURI_HOOKS_OFF` | `""` | _finder.py |
+| `YUZURI_MEMORY_STORE_ROOT` | `"/srv/memt_store"` | store.py |
+| `YUZURI_MEMT` | - | memt.py |
 | `YUZURI_P12` | - | p12_runtime.py |
 | `YUZURI_P12_LIB` | - | p12_runtime.py |
 | `YUZURI_PACKAGE` | `"0"` | _boot.py, check-hooks.py |
