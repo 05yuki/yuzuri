@@ -6,7 +6,7 @@ The launcher sets what a run needs. A variable here is a switch for a measuremen
 
 Default is the value the code falls back to. A dash means the code only checks whether it is set, or takes the default from elsewhere.
 
-327 names.
+328 names.
 
 ## KT_
 
@@ -24,6 +24,7 @@ Default is the value the code falls back to. A dash means the code only checks w
 | `KT_DENSE_FP8` | `"0"` | hc_mix_m1.py |
 | `KT_DENSE_FP8_LM_HEAD` | `"0"` | hc_mix_m1.py |
 | `KT_DENSE_PREFILL_MXFP8` | `"1"` | hc_mix_m1.py |
+| `KT_EXPERT_SHM_HUGEPAGE` | `"0"` | kt_stream_prefill_nvfp4.py |
 | `KT_FAST_PINNED` | - | kt_pinned.py |
 | `KT_FAST_PINNED_MIN` | `str(64 << 20)` | kt_pinned.py |
 | `KT_FAULTHANDLER` | `"0"` | kt_lend.py |

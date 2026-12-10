@@ -675,14 +675,36 @@ class KTStreamPrefill:
             for layer_idx, sizes in meta:
                 infos[layer_idx] = [(fds[i + j], sizes[j][0], sizes[j][1]) for j in range(6)]
                 i += 6
+        use_huge = os.environ.get("KT_EXPERT_SHM_HUGEPAGE", "0") == "1"
+        _MADV_COLLAPSE = 25
+        huge_ok = huge_collapse = huge_bytes = 0
         for layer_idx, arenas in sorted(infos.items()):
             tensors = []
             for (fd, size, stride) in arenas:
                 mm = mmap.mmap(fd, size, flags=mmap.MAP_SHARED, prot=mmap.PROT_READ | mmap.PROT_WRITE)
+                if use_huge and size >= (2 << 20):
+                    try:
+                        mm.madvise(mmap.MADV_HUGEPAGE)
+                        huge_ok += 1
+                        huge_bytes += size
+                    except OSError:
+                        pass
+                    try:
+                        mm.madvise(_MADV_COLLAPSE)
+                        huge_collapse += 1
+                    except OSError:
+                        pass
                 t = torch.frombuffer(mm, dtype=torch.uint8)
                 tensors.append((t, stride, mm))
             self._arenas[layer_idx] = tensors
-        _log(f"rank {self.rank}: mapped {len(infos)} layers of expert arenas")
+        if use_huge:
+            _log(
+                f"rank {self.rank}: mapped {len(infos)} layers of expert arenas "
+                f"(KT_EXPERT_SHM_HUGEPAGE=1: advised={huge_ok}, collapsed={huge_collapse}, "
+                f"{huge_bytes / (1024**3):.2f} GiB)"
+            )
+        else:
+            _log(f"rank {self.rank}: mapped {len(infos)} layers of expert arenas")
 
     def _register_arenas(self, layer_idx: int):
         """cudaHostRegister on a layer's first streamed group, so only layers
