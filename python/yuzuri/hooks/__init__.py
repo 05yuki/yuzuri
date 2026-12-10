@@ -42,6 +42,7 @@ from yuzuri.hooks import (  # noqa: F401
     pre_sm80_gemm,
     pre_sm80_sparse_decode,
     pre_sm90_sparse_attention,
+    qwen3_coder_tool_end,
     scheduler_seams,
     sparse_mla_by_layout,
     sparse_mla_window_calls,
