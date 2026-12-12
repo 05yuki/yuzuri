@@ -48,6 +48,16 @@ FLASH_NEXT_NGRAM_CONTEXT_LEN = 2
 FLASH_NEXT_EOS_TOKEN_ID = 248044
 
 DEFAULT_ARCH_SIGNATURE = "qwen4_exp_text:L48:gdn36:qsa12:H48:dk128:dv128:ple1:sc9"
+
+# DeepSeek-V4.1-Flash (deepseek_v41_text) canonical geometry
+DSV41_KV_SOURCE_LAYERS = (2, 8, 14, 20)
+DSV41_COMPRESS_RATIOS = (2, 2, 2, 1)
+DSV41_LATENT_DIM = 512
+DSV41_ROPE_DIM = 64
+DSV41_BLOCK_SIZE = 2
+DSV41_EOS_TOKEN_ID = 1
+DSV41_ARCH_SIGNATURE = "deepseek_v41_text:L40:kvsrc4:d512:r64:c2x3_c1x1"
+
 EVICTION_POLICY_V1 = "sink16_recent256_salient_pin_v1"
 
 PROJECT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
@@ -617,6 +627,371 @@ def evict_qsa_layer_state_v2(
     )
 
 
+
+@dataclass
+class Dsv41LayerState:
+    """Per-source-layer sparse pre-RoPE latent state for DeepSeek-V4.1-Flash.
+
+    For compress_ratio == 2 (layers 2, 8, 14): 1 slot per 2-token block -> latent_pre [nb, D].
+    For compress_ratio == 1 (layer 20):        2 slots per 2-token block -> latent_pre [nb * 2, D].
+    """
+
+    layer_id: int
+    compress_ratio: int
+    latent_pre: torch.Tensor          # [nb * slots_per_block, D]
+    orig_block_starts: torch.Tensor   # [nb] int64
+    scores: torch.Tensor              # [nb] float32
+    flags: torch.Tensor               # [nb] uint8
+    pin_terms: List[Optional[str]]    # len nb
+
+    @property
+    def slots_per_block(self) -> int:
+        return 1 if int(self.compress_ratio) == 2 else DSV41_BLOCK_SIZE
+
+    @property
+    def num_blocks(self) -> int:
+        return int(self.orig_block_starts.numel())
+
+    def slice_blocks(self, keep_idx: Sequence[int]) -> "Dsv41LayerState":
+        import torch
+
+        nb = len(keep_idx)
+        spb = self.slots_per_block
+        if nb == 0:
+            return Dsv41LayerState(
+                layer_id=self.layer_id,
+                compress_ratio=self.compress_ratio,
+                latent_pre=self.latent_pre[:0],
+                orig_block_starts=self.orig_block_starts[:0],
+                scores=self.scores[:0],
+                flags=self.flags[:0],
+                pin_terms=[],
+            )
+        idx_t = torch.tensor(list(keep_idx), dtype=torch.long, device=self.orig_block_starts.device)
+        if spb == 1:
+            lat_out = self.latent_pre.index_select(0, idx_t)
+        else:
+            slot_idx = (idx_t.unsqueeze(1) * spb + torch.arange(spb, device=idx_t.device)).reshape(-1)
+            lat_out = self.latent_pre.index_select(0, slot_idx)
+        return Dsv41LayerState(
+            layer_id=self.layer_id,
+            compress_ratio=self.compress_ratio,
+            latent_pre=lat_out,
+            orig_block_starts=self.orig_block_starts.index_select(0, idx_t),
+            scores=self.scores.index_select(0, idx_t),
+            flags=self.flags.index_select(0, idx_t),
+            pin_terms=[self.pin_terms[i] for i in keep_idx],
+        )
+
+
+def evict_dsv41_layer_state_v2(
+    prev: Optional[Dsv41LayerState],
+    new_chunk: Dsv41LayerState,
+    budget: QSASparseBudget,
+    *,
+    pinned_terms: Sequence[Dict[str, str]] = (),
+    new_chunk_pin_hits: Optional[Dict[int, Tuple[str, str]]] = None,
+) -> Dsv41LayerState:
+    """Four-lane eviction for DeepSeek-V4.1-Flash compressed MLA source layers.
+
+    Mirrors evict_qsa_layer_state_v2 (sink + recent + pinned <=25% + salient, ascending orig_block_starts)
+    while respecting compress_ratio=2 (1 slot/block) and compress_ratio=1 (2 slots/block) alignment.
+    """
+    import torch
+
+    if prev is not None and prev.num_blocks > 0:
+        assert prev.layer_id == new_chunk.layer_id and prev.compress_ratio == new_chunk.compress_ratio
+        latent_all = torch.cat([prev.latent_pre, new_chunk.latent_pre], dim=0)
+        orig_all = torch.cat([prev.orig_block_starts, new_chunk.orig_block_starts], dim=0)
+        scores_all = torch.cat([prev.scores, new_chunk.scores], dim=0)
+        flags_all = torch.cat([prev.flags, new_chunk.flags], dim=0)
+        terms_all: List[Optional[str]] = list(prev.pin_terms) + list(new_chunk.pin_terms)
+        prev_n = prev.num_blocks
+    else:
+        latent_all = new_chunk.latent_pre
+        orig_all = new_chunk.orig_block_starts
+        scores_all = new_chunk.scores
+        flags_all = new_chunk.flags
+        terms_all = list(new_chunk.pin_terms)
+        prev_n = 0
+
+    total_b = int(orig_all.numel())
+    if total_b == 0:
+        return new_chunk
+
+    if new_chunk_pin_hits:
+        orig_list_for_hits = orig_all.tolist()
+        for idx in range(prev_n, total_b):
+            pos = int(orig_list_for_hits[idx])
+            hit = new_chunk_pin_hits.get(pos)
+            if hit is not None:
+                term, tier = hit
+                terms_all[idx] = term
+                flags_all[idx] = FLAG_PIN_PERMANENT if tier == "permanent" else FLAG_PIN_EVENT
+
+    orig_list = orig_all.tolist()
+    score_list = scores_all.tolist()
+    flag_list = flags_all.tolist()
+
+    bs = budget.block_size
+    max_b = budget.total_blocks
+    sink_cap = budget.sink_tokens // bs
+    recent_cap = budget.recent_tokens // bs
+
+    # 1. Sink blocks (lowest orig_block_starts)
+    order_asc = sorted(range(total_b), key=lambda i: (orig_list[i], i))
+    sink_b = min(sink_cap, total_b)
+    sink_set = set(order_asc[:sink_b])
+    selected: set[int] = set(sink_set)
+
+    # 2. Recent blocks (highest orig_block_starts)
+    recent_b = min(recent_cap, max(0, max_b - len(selected)))
+    recent_set: set[int] = set()
+    for i in reversed(order_asc):
+        if len(recent_set) >= recent_b:
+            break
+        if i not in selected:
+            recent_set.add(i)
+    selected |= recent_set
+
+    # 3. Pinned terms lane (<= max_pin_blocks, same-term refresh, permanent before event)
+    pin_cap = min(budget.max_pin_blocks, max(0, max_b - len(selected)))
+    latest_by_term: Dict[str, Tuple[int, str, int]] = {}
+    for i in range(total_b):
+        if i in selected:
+            continue
+        t = terms_all[i]
+        fl = int(flag_list[i])
+        if t is not None and fl in (FLAG_PIN_PERMANENT, FLAG_PIN_EVENT):
+            tier = "permanent" if fl == FLAG_PIN_PERMANENT else "event"
+            prev_rec = latest_by_term.get(t)
+            if prev_rec is None or orig_list[i] > prev_rec[2] or (orig_list[i] == prev_rec[2] and i > prev_rec[0]):
+                latest_by_term[t] = (i, tier, orig_list[i])
+
+    pinned_candidates = sorted(
+        latest_by_term.values(),
+        key=lambda rec: (TIER_ORDER[rec[1]], -rec[2], -score_list[rec[0]]),
+    )
+    pinned_set: set[int] = set()
+    for i, _tier, _pos in pinned_candidates:
+        if len(pinned_set) >= pin_cap:
+            break
+        pinned_set.add(i)
+    selected |= pinned_set
+
+    # 4. Salient lane
+    rem = max(0, max_b - len(selected))
+    salient_candidates = [i for i in range(total_b) if i not in selected]
+    salient_candidates.sort(key=lambda i: (-score_list[i], orig_list[i]))
+    salient_set = set(salient_candidates[:rem])
+    selected |= salient_set
+
+    keep_idx = sorted(selected, key=lambda i: (orig_list[i], i))
+    new_flags = []
+    new_terms: List[Optional[str]] = []
+    for i in keep_idx:
+        if i in sink_set:
+            new_flags.append(FLAG_SINK)
+            new_terms.append(terms_all[i] if int(flag_list[i]) in (FLAG_PIN_PERMANENT, FLAG_PIN_EVENT) else None)
+        elif i in pinned_set:
+            new_flags.append(int(flag_list[i]))
+            new_terms.append(terms_all[i])
+        elif i in recent_set:
+            new_flags.append(FLAG_RECENT)
+            new_terms.append(terms_all[i] if int(flag_list[i]) in (FLAG_PIN_PERMANENT, FLAG_PIN_EVENT) else None)
+        else:
+            new_flags.append(FLAG_SALIENT)
+            new_terms.append(None)
+
+    combined = Dsv41LayerState(
+        layer_id=new_chunk.layer_id,
+        compress_ratio=new_chunk.compress_ratio,
+        latent_pre=latent_all,
+        orig_block_starts=orig_all,
+        scores=scores_all,
+        flags=flags_all,
+        pin_terms=terms_all,
+    ).slice_blocks(keep_idx)
+    combined.flags = torch.tensor(new_flags, dtype=torch.uint8, device=combined.flags.device)
+    combined.pin_terms = new_terms
+    return combined
+
+
+@dataclass
+class MHALayerState:
+    """Per-layer sparse pre-RoPE K/V state for generic MHA/GQA models (TP-agnostic or local shard)."""
+
+    k_pre: torch.Tensor               # [H_kv, M, D] (M divisible by block_size)
+    v: torch.Tensor                   # [H_kv, M, D_v]
+    orig_block_starts: torch.Tensor   # [nb] int64
+    scores: torch.Tensor              # [nb] float32
+    flags: torch.Tensor               # [nb] uint8
+    pin_terms: List[Optional[str]]    # len nb
+    block_size: int = 4
+
+    @property
+    def num_blocks(self) -> int:
+        return int(self.orig_block_starts.numel())
+
+    def slice_blocks(self, keep_idx: Sequence[int]) -> "MHALayerState":
+        import torch
+
+        nb = len(keep_idx)
+        bs = int(self.block_size)
+        if nb == 0:
+            return MHALayerState(
+                k_pre=self.k_pre[:, :0, :],
+                v=self.v[:, :0, :],
+                orig_block_starts=self.orig_block_starts[:0],
+                scores=self.scores[:0],
+                flags=self.flags[:0],
+                pin_terms=[],
+                block_size=bs,
+            )
+        idx_t = torch.tensor(list(keep_idx), dtype=torch.long, device=self.orig_block_starts.device)
+        tok_idx = (idx_t.unsqueeze(1) * bs + torch.arange(bs, device=idx_t.device)).reshape(-1)
+        return MHALayerState(
+            k_pre=self.k_pre.index_select(1, tok_idx),
+            v=self.v.index_select(1, tok_idx),
+            orig_block_starts=self.orig_block_starts.index_select(0, idx_t),
+            scores=self.scores.index_select(0, idx_t),
+            flags=self.flags.index_select(0, idx_t),
+            pin_terms=[self.pin_terms[i] for i in keep_idx],
+            block_size=bs,
+        )
+
+
+def evict_mha_layer_state_v2(
+    prev: Optional[MHALayerState],
+    new_chunk: MHALayerState,
+    budget: QSASparseBudget,
+    *,
+    pinned_terms: Sequence[Dict[str, str]] = (),
+    new_chunk_pin_hits: Optional[Dict[int, Tuple[str, str]]] = None,
+) -> MHALayerState:
+    """Four-lane eviction for generic MHA/GQA layers (sink + recent + pinned <= cap + salient)."""
+    import torch
+
+    bs = int(budget.block_size)
+    if prev is not None and prev.num_blocks > 0:
+        k_all = torch.cat([prev.k_pre, new_chunk.k_pre], dim=1)
+        v_all = torch.cat([prev.v, new_chunk.v], dim=1)
+        orig_all = torch.cat([prev.orig_block_starts, new_chunk.orig_block_starts], dim=0)
+        scores_all = torch.cat([prev.scores, new_chunk.scores], dim=0)
+        flags_all = torch.cat([prev.flags, new_chunk.flags], dim=0)
+        terms_all: List[Optional[str]] = list(prev.pin_terms) + list(new_chunk.pin_terms)
+        prev_n = prev.num_blocks
+    else:
+        k_all = new_chunk.k_pre
+        v_all = new_chunk.v
+        orig_all = new_chunk.orig_block_starts
+        scores_all = new_chunk.scores
+        flags_all = new_chunk.flags
+        terms_all = list(new_chunk.pin_terms)
+        prev_n = 0
+
+    total_b = int(orig_all.numel())
+    if total_b == 0:
+        return new_chunk
+
+    if new_chunk_pin_hits:
+        orig_list_h = orig_all.tolist()
+        for idx in range(prev_n, total_b):
+            hit = new_chunk_pin_hits.get(int(orig_list_h[idx]))
+            if hit is not None:
+                term, tier = hit
+                terms_all[idx] = term
+                flags_all[idx] = FLAG_PIN_PERMANENT if tier == "permanent" else FLAG_PIN_EVENT
+
+    orig_list = orig_all.tolist()
+    score_list = scores_all.tolist()
+    flag_list = flags_all.tolist()
+    max_b = budget.total_blocks
+    sink_cap = budget.sink_tokens // bs
+    recent_cap = budget.recent_tokens // bs
+
+    order_asc = sorted(range(total_b), key=lambda i: (orig_list[i], i))
+    sink_set = set(order_asc[: min(sink_cap, total_b)])
+    selected: set[int] = set(sink_set)
+
+    recent_b = min(recent_cap, max(0, max_b - len(selected)))
+    recent_set: set[int] = set()
+    for i in reversed(order_asc):
+        if len(recent_set) >= recent_b:
+            break
+        if i not in selected:
+            recent_set.add(i)
+    selected |= recent_set
+
+    pin_cap = min(budget.max_pin_blocks, max(0, max_b - len(selected)))
+    latest_by_term: Dict[str, Tuple[int, str, int]] = {}
+    for i in range(total_b):
+        if i in selected:
+            continue
+        t = terms_all[i]
+        fl = int(flag_list[i])
+        if t is not None and fl in (FLAG_PIN_PERMANENT, FLAG_PIN_EVENT):
+            tier = "permanent" if fl == FLAG_PIN_PERMANENT else "event"
+            prev_rec = latest_by_term.get(t)
+            if prev_rec is None or orig_list[i] > prev_rec[2] or (orig_list[i] == prev_rec[2] and i > prev_rec[0]):
+                latest_by_term[t] = (i, tier, orig_list[i])
+
+    pinned_candidates = sorted(
+        latest_by_term.values(),
+        key=lambda rec: (TIER_ORDER[rec[1]], -rec[2], -score_list[rec[0]]),
+    )
+    pinned_set: set[int] = set()
+    for i, _tier, _pos in pinned_candidates:
+        if len(pinned_set) >= pin_cap:
+            break
+        pinned_set.add(i)
+    selected |= pinned_set
+
+    rem = max(0, max_b - len(selected))
+    salient_candidates = [i for i in range(total_b) if i not in selected]
+    salient_candidates.sort(key=lambda i: (-score_list[i], orig_list[i]))
+    selected |= set(salient_candidates[:rem])
+
+    keep_idx = sorted(selected, key=lambda i: (orig_list[i], i))
+    new_flags = []
+    new_terms: List[Optional[str]] = []
+    for i in keep_idx:
+        if i in sink_set:
+            new_flags.append(FLAG_SINK)
+            new_terms.append(terms_all[i] if int(flag_list[i]) in (FLAG_PIN_PERMANENT, FLAG_PIN_EVENT) else None)
+        elif i in pinned_set:
+            new_flags.append(int(flag_list[i]))
+            new_terms.append(terms_all[i])
+        elif i in recent_set:
+            new_flags.append(FLAG_RECENT)
+            new_terms.append(terms_all[i] if int(flag_list[i]) in (FLAG_PIN_PERMANENT, FLAG_PIN_EVENT) else None)
+        else:
+            new_flags.append(FLAG_SALIENT)
+            new_terms.append(None)
+
+    combined = MHALayerState(
+        k_pre=k_all,
+        v=v_all,
+        orig_block_starts=orig_all,
+        scores=scores_all,
+        flags=flags_all,
+        pin_terms=terms_all,
+        block_size=bs,
+    ).slice_blocks(keep_idx)
+    combined.flags = torch.tensor(new_flags, dtype=torch.uint8, device=combined.flags.device)
+    combined.pin_terms = new_terms
+    return combined
+
+
+def manifest_sparse_kv_meta(manifest: Dict[str, Any]) -> Dict[str, Any]:
+    """Return the active sparse-KV metadata section (dsv41_sparse_kv, mha_sparse_kv, or qsa_sparse_kv)."""
+    for key in ("dsv41_sparse_kv", "mha_sparse_kv", "qsa_sparse_kv"):
+        sec = manifest.get(key)
+        if isinstance(sec, dict) and sec.get("enabled"):
+            return sec
+    return manifest.get("qsa_sparse_kv") or {}
+
+
 # ---------------------------------------------------------------------------
 # .memt v2 manifest & atomic persistence
 # ---------------------------------------------------------------------------
@@ -845,6 +1220,260 @@ def save_memt_v2_snapshot(
         raise
 
 
+def save_dsv41_memt_v2_snapshot(
+    out_dir: str | Path,
+    meta: MemtV2Meta,
+    layers: Sequence[Dsv41LayerState],
+) -> Dict[str, Any]:
+    """Atomically write a memt-v2 snapshot directory for DeepSeek-V4.1-Flash (TP-agnostic)."""
+    assert_valid_project_id(meta.project_id)
+    assert_valid_chapter_id(meta.chapter_id)
+    import torch
+    from safetensors.torch import save_file
+
+    if not layers:
+        raise MemtError(400, "empty_dsv41_layers", "At least one Dsv41LayerState is required.")
+
+    out_path = Path(out_dir)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    bs = int(meta.budget.block_size)
+    nb_ref = layers[0].num_blocks
+    M = nb_ref * bs
+    term_to_idx = {e["term"]: i for i, e in enumerate(meta.pinned_terms)}
+
+    tensors: Dict[str, torch.Tensor] = {}
+    kv_source_layers: List[int] = []
+    compress_ratios: List[int] = []
+    latent_dim = int(layers[0].latent_pre.shape[-1]) if layers[0].latent_pre.ndim == 2 else DSV41_LATENT_DIM
+
+    for ly in layers:
+        assert ly.num_blocks == nb_ref, f"Layer {ly.layer_id} block count {ly.num_blocks} != {nb_ref}"
+        spb = ly.slots_per_block
+        assert ly.latent_pre.ndim == 2 and ly.latent_pre.shape[0] == nb_ref * spb, (
+            f"Layer {ly.layer_id} latent_pre shape {tuple(ly.latent_pre.shape)} incompatible with nb={nb_ref}, spb={spb}"
+        )
+        kv_source_layers.append(int(ly.layer_id))
+        compress_ratios.append(int(ly.compress_ratio))
+        lq, lsc = quantize_qsa_tensor(ly.latent_pre.detach().cpu(), dim=-1)
+        pin_idx = torch.tensor([term_to_idx.get(t, -1) for t in ly.pin_terms], dtype=torch.int32)
+        pfx = f"dsv41.l{ly.layer_id}"
+        tensors[f"{pfx}.latent_qdata"] = lq.contiguous()
+        tensors[f"{pfx}.latent_scale"] = lsc.contiguous()
+        tensors[f"{pfx}.block_orig_pos"] = ly.orig_block_starts.detach().to(torch.int64).cpu().contiguous()
+        tensors[f"{pfx}.block_scores"] = ly.scores.detach().to(torch.float32).cpu().contiguous()
+        tensors[f"{pfx}.block_flags"] = ly.flags.detach().to(torch.uint8).cpu().contiguous()
+        tensors[f"{pfx}.block_pin_term_idx"] = pin_idx.contiguous()
+
+    tmp_dir = Path(tempfile.mkdtemp(prefix=f".{out_path.name}.tmp.", dir=str(out_path.parent)))
+    try:
+        dsv41_file = tmp_dir / "dsv41_sparse_kv.safetensors"
+        save_file(tensors, str(dsv41_file))
+        dsv41_sha = sha256_file(dsv41_file)
+
+        manifest_body: Dict[str, Any] = {
+            "format_version": FORMAT_VERSION,
+            "arch_signature": meta.arch_signature,
+            "base_model_id": meta.base_model_id,
+            "base_model_config_sha256": meta.base_model_config_sha256,
+            "weight_quant_mode": meta.weight_quant_mode,
+            "project_id": meta.project_id,
+            "chapter_id": meta.chapter_id,
+            "parent_snapshot_sha256": meta.parent_snapshot_sha256,
+            "source_final_sha256": meta.source_final_sha256,
+            "marker_stripped": True,
+            "committed_tokens": int(meta.committed_tokens),
+            "chunk_size": int(meta.chunk_size),
+            "rope_mode": meta.rope_mode,
+            "memt_adapter_id": meta.memt_adapter_id,
+            "memt_adapter_sha256": meta.memt_adapter_sha256,
+            "gdn": {"enabled": False},
+            "qsa_sparse_kv": {"enabled": False},
+            "dsv41_sparse_kv": {
+                "enabled": True,
+                "file": "dsv41_sparse_kv.safetensors",
+                "file_sha256": dsv41_sha,
+                "kv_source_layers": kv_source_layers,
+                "compress_ratios": compress_ratios,
+                "latent_dim": latent_dim,
+                "rope_dim": DSV41_ROPE_DIM,
+                "block_size": bs,
+                "kept_blocks": nb_ref,
+                "kept_tokens": M,
+                "storage_dtype": "int8_per_slot_sym",
+                "eviction_policy": EVICTION_POLICY_V1,
+                "budget": {
+                    "sink_tokens": meta.budget.sink_tokens,
+                    "recent_tokens": meta.budget.recent_tokens,
+                    "salient_tokens": meta.budget.salient_tokens,
+                    "total_tokens": meta.budget.total_tokens,
+                    "max_pin_blocks": meta.budget.max_pin_blocks,
+                    "block_size": meta.budget.block_size,
+                },
+                "pinned_terms": list(meta.pinned_terms),
+                "pinned_terms_sha256": meta.pinned_terms_sha256,
+            },
+            "e_dyn": {"enabled": False},
+        }
+        snap_sha = compute_snapshot_sha256(manifest_body)
+        manifest = dict(manifest_body, snapshot_sha256=snap_sha)
+
+        manifest_file = tmp_dir / "manifest.json"
+        manifest_file.write_text(
+            json.dumps(manifest, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        for p in (dsv41_file, manifest_file):
+            with p.open("rb") as fh:
+                os.fsync(fh.fileno())
+
+        backup_dir: Optional[Path] = None
+        if out_path.exists():
+            backup_dir = Path(tempfile.mkdtemp(prefix=f".{out_path.name}.old.", dir=str(out_path.parent)))
+            os.rmdir(backup_dir)
+            os.rename(out_path, backup_dir)
+        try:
+            os.rename(tmp_dir, out_path)
+        except Exception:
+            if backup_dir is not None and backup_dir.exists() and not out_path.exists():
+                os.rename(backup_dir, out_path)
+            raise
+        if backup_dir is not None and backup_dir.exists():
+            shutil.rmtree(backup_dir, ignore_errors=True)
+        return manifest
+    except Exception:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        raise
+
+
+def save_mha_memt_v2_snapshot(
+    out_dir: str | Path,
+    meta: MemtV2Meta,
+    mha_k_pre: torch.Tensor,
+    mha_v: torch.Tensor,
+    mha_block_orig_pos: torch.Tensor,
+    mha_block_scores: torch.Tensor,
+    mha_block_flags: Optional[torch.Tensor] = None,
+    mha_block_pin_term_idx: Optional[torch.Tensor] = None,
+) -> Dict[str, Any]:
+    """Atomically write a generic memt-v2 snapshot for standard MHA/GQA models (TP-agnostic).
+
+    Expected shapes:
+      mha_k_pre:          [L, H_kv, M, D_k]
+      mha_v:              [L, H_kv, M, D_v]
+      mha_block_orig_pos: [L, M//bs] int64
+      mha_block_scores:   [L, M//bs] float32
+    """
+    assert_valid_project_id(meta.project_id)
+    assert_valid_chapter_id(meta.chapter_id)
+    import torch
+    from safetensors.torch import save_file
+
+    out_path = Path(out_dir)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    bs = int(meta.budget.block_size)
+    assert mha_k_pre.ndim == 4 and mha_v.ndim == 4, "mha_k_pre/mha_v must be 4D [L, H_kv, M, D]"
+    L, H_kv, M, D_k = mha_k_pre.shape
+    D_v = int(mha_v.shape[-1])
+    assert M % bs == 0, f"MHA kept_tokens M={M} must be divisible by block_size={bs}"
+    nb = M // bs
+
+    kq, ksc = quantize_qsa_tensor(mha_k_pre.detach().cpu(), dim=-1)
+    vq, vsc = quantize_qsa_tensor(mha_v.detach().cpu(), dim=-1)
+    tensors: Dict[str, torch.Tensor] = {
+        "mha.k_qdata": kq.contiguous(),
+        "mha.k_scale": ksc.contiguous(),
+        "mha.v_qdata": vq.contiguous(),
+        "mha.v_scale": vsc.contiguous(),
+        "mha.block_orig_pos": mha_block_orig_pos.detach().to(torch.int64).cpu().contiguous(),
+        "mha.block_scores": mha_block_scores.detach().to(torch.float32).cpu().contiguous(),
+    }
+    if mha_block_flags is not None:
+        tensors["mha.block_flags"] = mha_block_flags.detach().to(torch.uint8).cpu().contiguous()
+    if mha_block_pin_term_idx is not None:
+        tensors["mha.block_pin_term_idx"] = mha_block_pin_term_idx.detach().to(torch.int32).cpu().contiguous()
+
+    tmp_dir = Path(tempfile.mkdtemp(prefix=f".{out_path.name}.tmp.", dir=str(out_path.parent)))
+    try:
+        mha_file = tmp_dir / "mha_sparse_kv.safetensors"
+        save_file(tensors, str(mha_file))
+        mha_sha = sha256_file(mha_file)
+
+        manifest_body: Dict[str, Any] = {
+            "format_version": FORMAT_VERSION,
+            "arch_signature": meta.arch_signature,
+            "base_model_id": meta.base_model_id,
+            "base_model_config_sha256": meta.base_model_config_sha256,
+            "weight_quant_mode": meta.weight_quant_mode,
+            "project_id": meta.project_id,
+            "chapter_id": meta.chapter_id,
+            "parent_snapshot_sha256": meta.parent_snapshot_sha256,
+            "source_final_sha256": meta.source_final_sha256,
+            "marker_stripped": True,
+            "committed_tokens": int(meta.committed_tokens),
+            "chunk_size": int(meta.chunk_size),
+            "rope_mode": meta.rope_mode,
+            "memt_adapter_id": meta.memt_adapter_id,
+            "memt_adapter_sha256": meta.memt_adapter_sha256,
+            "gdn": {"enabled": False},
+            "qsa_sparse_kv": {"enabled": False},
+            "dsv41_sparse_kv": {"enabled": False},
+            "mha_sparse_kv": {
+                "enabled": True,
+                "file": "mha_sparse_kv.safetensors",
+                "file_sha256": mha_sha,
+                "num_layers": int(L),
+                "num_kv_heads": int(H_kv),
+                "head_dim_k": int(D_k),
+                "head_dim_v": int(D_v),
+                "block_size": bs,
+                "kept_blocks": nb,
+                "kept_tokens": M,
+                "storage_dtype": "int8_per_token_sym",
+                "eviction_policy": EVICTION_POLICY_V1,
+                "budget": {
+                    "sink_tokens": meta.budget.sink_tokens,
+                    "recent_tokens": meta.budget.recent_tokens,
+                    "salient_tokens": meta.budget.salient_tokens,
+                    "total_tokens": meta.budget.total_tokens,
+                    "max_pin_blocks": meta.budget.max_pin_blocks,
+                    "block_size": meta.budget.block_size,
+                },
+                "pinned_terms": list(meta.pinned_terms),
+                "pinned_terms_sha256": meta.pinned_terms_sha256,
+            },
+            "e_dyn": {"enabled": False},
+        }
+        snap_sha = compute_snapshot_sha256(manifest_body)
+        manifest = dict(manifest_body, snapshot_sha256=snap_sha)
+
+        manifest_file = tmp_dir / "manifest.json"
+        manifest_file.write_text(
+            json.dumps(manifest, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        for p in (mha_file, manifest_file):
+            with p.open("rb") as fh:
+                os.fsync(fh.fileno())
+
+        backup_dir: Optional[Path] = None
+        if out_path.exists():
+            backup_dir = Path(tempfile.mkdtemp(prefix=f".{out_path.name}.old.", dir=str(out_path.parent)))
+            os.rmdir(backup_dir)
+            os.rename(out_path, backup_dir)
+        try:
+            os.rename(tmp_dir, out_path)
+        except Exception:
+            if backup_dir is not None and backup_dir.exists() and not out_path.exists():
+                os.rename(backup_dir, out_path)
+            raise
+        if backup_dir is not None and backup_dir.exists():
+            shutil.rmtree(backup_dir, ignore_errors=True)
+        return manifest
+    except Exception:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        raise
+
+
 def verify_memt_v2_dir(
     snapshot_dir: str | Path,
     *,
@@ -883,20 +1512,35 @@ def verify_memt_v2_dir(
             f"Adapter SHA-256 mismatch: expected={expected_adapter_sha256} actual={manifest.get('memt_adapter_sha256')}",
         )
 
-    gdn_path = root / "gdn_state.safetensors"
-    if not gdn_path.is_file():
-        raise MemtError(409, "missing_gdn_state", "Missing gdn_state.safetensors")
-    if sha256_file(gdn_path) != manifest["gdn"]["file_sha256"]:
-        raise MemtError(409, "gdn_sha256_mismatch", "gdn_state.safetensors SHA-256 mismatch")
+    dsv41_meta = manifest.get("dsv41_sparse_kv") or {}
+    mha_meta = manifest.get("mha_sparse_kv") or {}
+    if dsv41_meta.get("enabled"):
+        dsv41_path = root / "dsv41_sparse_kv.safetensors"
+        if not dsv41_path.is_file():
+            raise MemtError(409, "missing_dsv41_sparse_kv", "Missing dsv41_sparse_kv.safetensors")
+        if sha256_file(dsv41_path) != dsv41_meta["file_sha256"]:
+            raise MemtError(409, "dsv41_sha256_mismatch", "dsv41_sparse_kv.safetensors SHA-256 mismatch")
+    elif mha_meta.get("enabled"):
+        mha_path = root / "mha_sparse_kv.safetensors"
+        if not mha_path.is_file():
+            raise MemtError(409, "missing_mha_sparse_kv", "Missing mha_sparse_kv.safetensors")
+        if sha256_file(mha_path) != mha_meta["file_sha256"]:
+            raise MemtError(409, "mha_sha256_mismatch", "mha_sparse_kv.safetensors SHA-256 mismatch")
+    else:
+        gdn_path = root / "gdn_state.safetensors"
+        if not gdn_path.is_file():
+            raise MemtError(409, "missing_gdn_state", "Missing gdn_state.safetensors")
+        if sha256_file(gdn_path) != manifest["gdn"]["file_sha256"]:
+            raise MemtError(409, "gdn_sha256_mismatch", "gdn_state.safetensors SHA-256 mismatch")
 
-    qsa_meta = manifest.get("qsa_sparse_kv") or {}
-    if not qsa_meta.get("enabled"):
-        raise MemtError(409, "missing_qsa_sparse_kv", "memt-v2 requires qsa_sparse_kv.enabled=true")
-    qsa_path = root / "qsa_sparse_kv.safetensors"
-    if not qsa_path.is_file():
-        raise MemtError(409, "missing_qsa_sparse_kv", "Missing qsa_sparse_kv.safetensors")
-    if sha256_file(qsa_path) != qsa_meta["file_sha256"]:
-        raise MemtError(409, "qsa_sha256_mismatch", "qsa_sparse_kv.safetensors SHA-256 mismatch")
+        qsa_meta = manifest.get("qsa_sparse_kv") or {}
+        if not qsa_meta.get("enabled"):
+            raise MemtError(409, "missing_qsa_sparse_kv", "memt-v2 requires qsa_sparse_kv.enabled=true")
+        qsa_path = root / "qsa_sparse_kv.safetensors"
+        if not qsa_path.is_file():
+            raise MemtError(409, "missing_qsa_sparse_kv", "Missing qsa_sparse_kv.safetensors")
+        if sha256_file(qsa_path) != qsa_meta["file_sha256"]:
+            raise MemtError(409, "qsa_sha256_mismatch", "qsa_sparse_kv.safetensors SHA-256 mismatch")
 
     if manifest.get("e_dyn", {}).get("enabled"):
         raise MemtError(409, "edyn_retired", "e_dyn is permanently disabled in memt-v2")
@@ -925,6 +1569,36 @@ def load_and_verify_memt_v2_snapshot(
         expected_arch_signature=expected_arch_signature,
         expected_adapter_sha256=expected_adapter_sha256,
     )
+
+    dsv41_meta = manifest.get("dsv41_sparse_kv") or {}
+    if dsv41_meta.get("enabled"):
+        raw_dsv41 = load_file(str(root / "dsv41_sparse_kv.safetensors"))
+        dsv41_state: Dict[str, torch.Tensor] = {}
+        for lid in dsv41_meta["kv_source_layers"]:
+            pfx = f"dsv41.l{lid}"
+            dsv41_state[f"{pfx}.latent_pre"] = dequantize_qsa_tensor(
+                raw_dsv41[f"{pfx}.latent_qdata"], raw_dsv41[f"{pfx}.latent_scale"], out_dtype
+            )
+            dsv41_state[f"{pfx}.block_orig_pos"] = raw_dsv41[f"{pfx}.block_orig_pos"]
+            dsv41_state[f"{pfx}.block_scores"] = raw_dsv41[f"{pfx}.block_scores"]
+            dsv41_state[f"{pfx}.block_flags"] = raw_dsv41[f"{pfx}.block_flags"]
+            dsv41_state[f"{pfx}.block_pin_term_idx"] = raw_dsv41[f"{pfx}.block_pin_term_idx"]
+        return manifest, {}, dsv41_state
+
+    mha_meta = manifest.get("mha_sparse_kv") or {}
+    if mha_meta.get("enabled"):
+        raw_mha = load_file(str(root / "mha_sparse_kv.safetensors"))
+        mha_state: Dict[str, torch.Tensor] = {
+            "mha.k_pre": dequantize_qsa_tensor(raw_mha["mha.k_qdata"], raw_mha["mha.k_scale"], out_dtype),
+            "mha.v": dequantize_qsa_tensor(raw_mha["mha.v_qdata"], raw_mha["mha.v_scale"], out_dtype),
+            "mha.block_orig_pos": raw_mha["mha.block_orig_pos"],
+            "mha.block_scores": raw_mha["mha.block_scores"],
+        }
+        if "mha.block_flags" in raw_mha:
+            mha_state["mha.block_flags"] = raw_mha["mha.block_flags"]
+        if "mha.block_pin_term_idx" in raw_mha:
+            mha_state["mha.block_pin_term_idx"] = raw_mha["mha.block_pin_term_idx"]
+        return manifest, {}, mha_state
 
     raw_gdn = load_file(str(root / "gdn_state.safetensors"))
     gdn_state: Dict[str, torch.Tensor] = {

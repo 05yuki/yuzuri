@@ -21,6 +21,8 @@ It serves models from 26B to over 300B parameters; card count, VRAM and CPU sock
 - **Host KV.** The KV pool is sized to the model's full context; rows past card VRAM sit in pinned host memory and move to the card before prefill reads them.
 - **Streamed prefill.** Long prompts stream every expert to the GPU from kt-kernel's CPU arenas in the checkpoint's native format.
 - **Lossless 12-bit BF16 (`p12`).** GPU-resident BF16 linear weights, `lm_head`, and hot-lend/MoE experts are packed into bit-exact 12-bit planes with a sparse escape table ([LLM-Fold12](https://github.com/05yuki/LLM-Fold12)), cutting weight VRAM and decode traffic by ~25% with identical NLL. With `KT_BF16_P12_ARENA=1` (default in the BF16 auto profile when kt-kernel is built with `P12B` arenas), CPU expert `memfd` arenas are also stored directly in unified 12-bit `P12B` format (~0.76× host RAM, zero extra host copy), shared zero-copy by AVX2 CPU decode, GPU streamed prefill (`p12_unpack_arena_mat_bf16`), and hot-lend (`-14.2 GiB` host RAM on Qwen3.5-35B-A3B, `-48.6 GiB` and `+34.0%` 131K prefill on Flash-Next 241 GB). Built into `libyuzuri_p12.so` by `setup.sh` when `nvcc` is present and active by default (`YUZURI_P12=0` or `--without p12-bf16` disables it; [details](docs/details.md#lossless-12-bit-bf16-p12)).
+- **Persistent sparse-KV / state memory (`YUZURI_MEMT=1`, opt-in).** Introspects the loaded KV pool and model config to auto-select a backend (`Dsv4CompressedMLABackend`, `QsaGdnBackend`, or `StandardMHABackend`), commits pre-RoPE sparse KV (and GDN/Mamba state when present) into TP-agnostic, SHA-256-verified `memt-v2` snapshots (`POST /v1/memory/commit`) with 4-lane eviction (`sink` / `recent` / `pinned_terms` / `salient`), and mounts them read-only with compact `0..M-1` RoPE re-rotation and `skip_radix_cache_insert` isolation ([details](docs/details.md#persistent-sparse-kv-memory-yuzuri_memt)).
+- **Dynamic dense LoRA under kt-kernel (`lora_kt`).** Enables SGLang `--enable-lora --lora-paths` alongside `--kt-weight-path` and `p12_linear`, with automatic HF 2-way GDN (`in_proj_qkv` + `in_proj_z`) to SGLang `in_proj_qkvz` normalization, PEFT `use_rslora` scaling, and explicit fail-closed rejection of CPU-resident routed-expert LoRA (`mlp.experts.*`) ([details](docs/details.md#dynamic-dense-lora-under-kt-kernel-lora_kt)).
 
 One command starts the server. Nothing is sized by hand: no memory fraction, no context cap, no fixed hot-expert count.
 
@@ -53,7 +55,8 @@ yuzuri/tools/serve.py ... --features stream-prefill,prefill-lend
 | `mm-on-demand` | a multimodal model's encoder in host memory, on the card while it runs | |
 
 - A feature turned on without what it needs stops the launch with what to add.
-- The correctness fixes (thinking default, no shared-expert fusion under KT, load timeout, the V4.1 indexer's prefill picks in index order, the streamed MMQ's expert rows added in a fixed order) have no switch.
+- The correctness fixes (thinking default, no shared-expert fusion under KT, load timeout, the V4.1 indexer's prefill picks in index order, the streamed MMQ's expert rows added in a fixed order, streaming `</tool_call>` parameter/function termination in `qwen3_coder_tool_end`, and `lora_kt` dense LoRA wiring) have no switch.
+- Opt-in additions off by default: `YUZURI_MEMT=1` (persistent sparse-KV/state memory) and `KT_EXPERT_SHM_HUGEPAGE=1` (`MADV_HUGEPAGE`/`MADV_COLLAPSE` on NVFP4 shared-memory expert arenas).
 
 ## Expert formats
 

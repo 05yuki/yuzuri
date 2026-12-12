@@ -164,6 +164,7 @@ Total storage is ~12 bits/weight (~25% smaller than BF16) with bit-exact reconst
   MoE GEMV (`p12_moe_hot_fwd_bf16`: `w13` + SwiGLU/GeGLU then `w2` + top-k weighted reduction).
 - **Unified `P12B` CPU expert arenas & streamed prefill** (`kt_stream_prefill_bf16.py`, `kt_kv_hot_lend.py`, `csrc/p12_moe.cu`): when `KT_BF16_P12_ARENA=1` (set in `FORMAT_ENV["BF16"]` by `tools/auto_profile.py`), kt-kernel packs each CPU expert matrix into a 64-byte `P12B` header (`sm`, 32-elem SIMD `ex`, inline escapes) inside its `memfd` arenas (~0.76× host RAM, zero duplicate host cache). Both AVX2 CPU decode and zero-copy GPU DMA (`p12_unpack_arena_mat_bf16`, CUDA-Graph-safe) read the same arena directly; rare experts exceeding the inline escape cap (`HAS_EXTRA_ESC`) are patched bit-exact on GPU via sparse `(idx, val)` diffs (~156–380 KB VRAM).
 - **Standalone GPU BF16 MoE** (`hooks/p12_moe.py`): packs 3D GPU BF16 MoE weights when not managed by `hot-lend`.
+- **GDN fused `in_proj` & `hc_mix` Split-K** (`hooks/p12_linear.py`, `hooks/hc_mix_m1.py`): packs GDN fused input projections (`in_proj_qkvz`) losslessly under `p12_linear`, and runs Split-K `hc_mix` kernels for `M=1..4` decode batches.
 - **Decode vs prefill**:
   - `M <= SGLANG_P12_GEMV_MAX_M` (default `16`): fused CUDA GEMV / MoE GEMV decodes exact BF16 in registers and
     accumulates in FP32, transferring 25% fewer bytes from VRAM.
@@ -192,6 +193,31 @@ Total storage is ~12 bits/weight (~25% smaller than BF16) with bit-exact reconst
 - cuTile compiles with the `tileiras` wheel of the venv's own `nvcc` version, which `setup.sh` installs. The first
   launch of an NVFP4 model compiles the cuTile kernels.
 - `KT_CUTILE_NVFP4=0` gives the layers back to SGLang's own NVFP4 method.
+- `KT_EXPERT_SHM_HUGEPAGE=1` (opt-in) applies `MADV_HUGEPAGE` / `MADV_COLLAPSE` to NVFP4 shared-memory expert arenas (`kt_stream_prefill_nvfp4.py`) to reduce host TLB misses during streamed prefill.
+
+## Persistent sparse-KV memory (`YUZURI_MEMT`)
+
+Opt-in (`YUZURI_MEMT=1`, off by default). Stores snapshots under `YUZURI_MEMORY_STORE_ROOT` (default `/srv/memt_store`).
+
+- **Structure-driven backend auto-detection** (`python/yuzuri/memt/backends.py`, `resolve_memt_backend`): inspects the live `token_to_kv_pool`, `req_to_token_pool`, and `model_config` rather than hardcoding model names, deriving `arch_signature`, `block_size`, `eos_token_id`, quantization mode, and layer geometry from the loaded model. Additional backends can be registered via `register_memt_backend`:
+  - `Dsv4CompressedMLABackend`: activates when the pool owns compressed MLA source layers and indexer pools (`kv_pools` + `index_pools`, e.g. DeepSeek-V4.1-Flash). Captures pre-RoPE BF16 latents for `sources_by_ratio` layers, quantizes to per-slot symmetric int8 (~1.4 MB per `M=1,040`-token snapshot on 4 source layers), re-rotates with the model's own `freqs_cis` on mount, regenerates FP4 indexer keys via `indexer.index_keys()`, and zero-initializes the trailing SWA window via `set_key_buffer_fused` (+ `swa_valid_from`).
+  - `QsaGdnBackend`: activates when a `mamba_pool` or QSA compressed-K pool is present (e.g. Qwen4Exp / Flash-Next). Saves 36-layer GDN int8 recurrent state + PLE short-conv/ngram state + 12-layer pre-RoPE sparse QSA KV (`block_size=4`).
+  - `StandardMHABackend`: activates for any standard MHA/GQA model exposing `k_buffer`/`v_buffer`. Captures and inverse-rotates K/V across all layers using the model's own rotary cache, gathers/slices TP shards automatically, and stores `mha_sparse_kv.safetensors`.
+- **Eviction and integrity** (`format.py`, `store.py`): 4-lane eviction (`sink` / `recent` / non-decaying `pinned_terms` capped at <=25% with permanent/event tiers and same-term refresh / `salient` top-k) preserving ascending original block order, atomic directory swap with `fsync`, and fail-closed SHA-256 self-hash verification on manifest and tensor files.
+- **HTTP wire contract and isolation** (`hooks/memt.py`, `wire.py`): `POST /v1/memory/commit` streams chunked prefills into a snapshot (optionally chained on `parent_snapshot_path`); `/v1/chat/completions` mounts read-only snapshots via `extra_body.memory` / `memory` or `X-Yuzuri-Memory-*` headers and sets `req.skip_radix_cache_insert = True` so mounted prefixes never pollute the shared RadixCache or HiCache.
+
+## Dynamic dense LoRA under kt-kernel (`lora_kt`)
+
+`hooks/lora_kt.py` enables SGLang's dynamic LoRA path (`--enable-lora --lora-paths`) alongside `--kt-weight-path` and `p12_linear`:
+
+- Works transparently over `p12_linear`-packed BF16 base weights (LoRA deltas add onto the `p12` linear output without unpacking base weights).
+- Automatically normalizes HuggingFace 2-way split GDN adapters (`in_proj_qkv` + `in_proj_z`, or either alone) into SGLang's fused 4-slice `in_proj_qkvz` layout, and honors PEFT `use_rslora=true` (`lora_alpha / sqrt(r)`).
+- Omit `--lora-target-modules` when using `in_proj_qkvz` or `out_proj` so `lora_kt` infers all target modules from the adapter safetensors.
+- Fail-closed guard: rejects adapters containing `mlp.experts.*` under `--kt-weight-path`, since routed experts reside in kt-kernel CPU arenas and GPU hot slots rather than SGLang dense linear layers.
+
+## Streaming tool-call termination (`qwen3_coder_tool_end`)
+
+`hooks/qwen3_coder_tool_end.py` patches SGLang's Qwen3-Coder streaming tool-call parser so a tool call that closes directly with `</tool_call>` (omitting an intermediate `</parameter>` or `</function>` tag) flushes and completes cleanly instead of dropping the call.
 
 ## Serving a model
 

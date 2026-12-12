@@ -124,7 +124,7 @@ def _scheduler(m):
 
             from sglang.srt.distributed.communication_op import control_request_all_gather_object
             from sglang.srt.managers.io_struct import RpcReqOutput
-            from yuzuri.memt.format import MemtError
+            from yuzuri.memt.format import MemtError, manifest_sparse_kv_meta
             from yuzuri.memt.runtime import get_controller
 
             ctrl = get_controller()
@@ -214,7 +214,7 @@ class MemtWireMiddleware:
         ):
             return await self.inner(scope, receive, send)
 
-        from yuzuri.memt.format import MemtError
+        from yuzuri.memt.format import MemtError, manifest_sparse_kv_meta
         from yuzuri.memt.wire import (
             MemoryMountReceipt,
             decorate_json_response,
@@ -274,7 +274,7 @@ class MemtWireMiddleware:
                 snapshot_path=directive.snapshot_path,
                 snapshot_sha256=manifest["snapshot_sha256"],
                 adapter_sha256=manifest.get("memt_adapter_sha256", "none"),
-                prefix_tokens=int(manifest["qsa_sparse_kv"]["kept_tokens"]),
+                prefix_tokens=int(manifest_sparse_kv_meta(manifest)["kept_tokens"]),
             )
             if self._rpc_caller is not None:
                 staged_rid = f"memt-{uuid.uuid4().hex}"
@@ -495,9 +495,10 @@ def attach_memt_routes(
             if not ok:
                 st, cd, txt = _parse_rpc_error(msg)
                 return _error_response(st, cd, txt)
-            cursor = int(json.loads(msg)["global_cursor"])
+            begin_info = json.loads(msg)
+            cursor = int(begin_info["global_cursor"])
 
-            bs = FLASH_NEXT_QSA_BLOCK_SIZE
+            bs = int(begin_info.get("block_size", FLASH_NEXT_QSA_BLOCK_SIZE))
             for c_idx, start in enumerate(range(0, len(all_ids), chunk_size)):
                 chunk_ids = all_ids[start : start + chunk_size]
                 commit_rid = f"memt-{session_id}-c{c_idx}"
