@@ -406,7 +406,7 @@ class TestWireAndASGIContract(unittest.TestCase):
 
         frame1 = b'data: {"id":"1","model":"flash-'
         frame2 = b'next","choices":[]}\n\ndata: [DONE]\n\n'
-        o1, carry = rewrite_sse_chunk(frame1, r_ro, "")
+        o1, carry = rewrite_sse_chunk(frame1, r_ro, b"")
         o2, carry = rewrite_sse_chunk(frame2, r_ro, carry)
         full = (o1 + o2).decode("utf-8")
         self.assertIn(f'"model":"flash-next#mem=ro:{"a"*16}:none"', full)
@@ -473,8 +473,8 @@ class TestWireAndASGIContract(unittest.TestCase):
             self.assertEqual(body["usage"]["prompt_tokens"], 123)  # NOT inflated by prefix_tokens=32
             self.assertTrue(body["model"].endswith(f"#mem=ro:{man['snapshot_sha256'][:16]}:none"))
             self.assertEqual(body["yuzuri_memory"]["prefix_tokens"], 32)
-            # Both stage_mount and release_mount fired
-            self.assertEqual([m for m, _ in rpc_log], ["yuzuri_memt_stage_mount", "yuzuri_memt_release_mount"])
+            # Confirm the mount before emitting any receipt.
+            self.assertEqual([m for m, _ in rpc_log], ["yuzuri_memt_stage_mount", "yuzuri_memt_confirm_mount", "yuzuri_memt_release_mount"])
 
             # 3. Streaming SSE C-0 rewrite + C-1 headers
             r = client.post("/v1/chat/completions", headers=hdrs, json={"model": "flash-next", "stream": True})
@@ -664,6 +664,8 @@ class TestRuntimeRoPEAndMount(unittest.TestCase):
                 try:
                     if method == "yuzuri_memt_stage_mount":
                         res = ctrl.stage_mount(payload["rid"], payload["snapshot_path"], payload["snapshot_sha256"])
+                    elif method == "yuzuri_memt_confirm_mount":
+                        res = ctrl.confirm_mount(payload["rid"])
                     elif method == "yuzuri_memt_release_mount":
                         ctrl.release_mount(payload["rid"])
                         res = {"released": payload["rid"]}

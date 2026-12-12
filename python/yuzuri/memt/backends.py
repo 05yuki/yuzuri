@@ -51,6 +51,34 @@ from yuzuri.memt.format import (
 logger = logging.getLogger(__name__)
 
 
+def _tp_cpu_group(size: int):
+    from sglang.srt.distributed.parallel_state import get_tp_group
+
+    group = get_tp_group().cpu_group
+    if group is None or torch.distributed.get_world_size(group) != size:
+        raise MemtError(500, "tp_group_mismatch", "MemT needs the model's full TP CPU group.")
+    return group
+
+
+def _shared_block_scores(controller, scores: torch.Tensor) -> torch.Tensor:
+    """Use the same block ranking on every shard, in one collective for all layers."""
+    _, size = controller.tp_rank_and_size()
+    if size > 1:
+        torch.distributed.all_reduce(scores, group=_tp_cpu_group(size))
+        scores.div_(size)
+    return scores
+
+
+def _gather_aligned_shards(size, positions, **tensors):
+    gathered = [None] * size
+    torch.distributed.all_gather_object(
+        gathered, dict(tensors, positions=positions.cpu()), group=_tp_cpu_group(size)
+    )
+    if any(not torch.equal(g["positions"], positions) for g in gathered):
+        raise MemtError(500, "tp_position_mismatch", "MemT ranks retained different KV block positions.")
+    return gathered
+
+
 def _hf_cfg(runner: Any) -> Any:
     if runner is None:
         return None
@@ -563,22 +591,12 @@ class QsaGdnBackend(MemtBackend):
         ]
         local_pin_idx = torch.stack(pin_idx_rows, dim=0)
 
-        if tp_size > 1 and torch.distributed.is_initialized():
-            shard = {
-                "gdn_t": sess.gdn_temporal_local.cpu(),
-                "gdn_c": sess.gdn_conv_local.cpu(),
-                "qsa_k": local_qsa_k.cpu(),
-                "qsa_v": local_qsa_v.cpu(),
-            }
-            tp_cpu_group = None
-            try:
-                from sglang.srt.distributed.parallel_state import get_tp_group
-
-                tp_cpu_group = get_tp_group().cpu_group
-            except Exception:
-                tp_cpu_group = None
-            gathered = [None] * tp_size
-            torch.distributed.all_gather_object(gathered, shard, group=tp_cpu_group)
+        if tp_size > 1:
+            gathered = _gather_aligned_shards(
+                tp_size, local_pos,
+                gdn_t=sess.gdn_temporal_local.cpu(), gdn_c=sess.gdn_conv_local.cpu(),
+                qsa_k=local_qsa_k.cpu(), qsa_v=local_qsa_v.cpu(),
+            )
             if tp_rank != 0:
                 return None
             full_t, cq, ck, cv = merge_tp_gdn_shards(
@@ -790,10 +808,12 @@ class StandardMHABackend(MemtBackend):
                 sess.global_cursor, sess.global_cursor + aligned_len, bs, dtype=torch.int64
             )
             new_layers: List[MHALayerState] = []
-            for li in range(len(lids)):
-                # Block salience from K pre-RoPE norm across heads and tokens in each block
-                k_blk = k_pre_cpu[li].float().view(k_pre_cpu.shape[1], nb_chunk, bs, -1)
-                chunk_sc = k_blk.norm(dim=-1).mean(dim=(0, 2))
+            # Reduce the small score matrix, keeping the full KV tensors sharded.
+            scores = torch.stack([
+                keys.float().reshape(keys.shape[0], nb_chunk, bs, -1).norm(dim=-1).mean(dim=(0, 2))
+                for keys in k_pre_cpu
+            ])
+            for li, chunk_sc in enumerate(_shared_block_scores(controller, scores)):
                 cur_state = MHALayerState(
                     k_pre=k_pre_cpu[li],
                     v=v_cpu[li],
@@ -925,17 +945,10 @@ class StandardMHABackend(MemtBackend):
             dim=0,
         )
 
-        if tp_size > 1 and torch.distributed.is_initialized():
-            shard = {"k": local_k.cpu(), "v": local_v.cpu()}
-            tp_cpu_group = None
-            try:
-                from sglang.srt.distributed.parallel_state import get_tp_group
-
-                tp_cpu_group = get_tp_group().cpu_group
-            except Exception:
-                tp_cpu_group = None
-            gathered = [None] * tp_size
-            torch.distributed.all_gather_object(gathered, shard, group=tp_cpu_group)
+        if tp_size > 1:
+            gathered = _gather_aligned_shards(
+                tp_size, local_pos, k=local_k.cpu(), v=local_v.cpu(),
+            )
             if tp_rank != 0:
                 return None
             full_k, full_v = merge_tp_qsa_shards(

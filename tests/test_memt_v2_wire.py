@@ -3,6 +3,7 @@
 Runs without torch, safetensors, or fastapi (GitHub Actions CPU CI compatible).
 """
 
+import asyncio
 import json
 import os
 import tempfile
@@ -163,6 +164,63 @@ class TestMemtV2PureStdlib(unittest.TestCase):
             self.assertEqual(store.get_manifest("w1/ch1-1.memt")["snapshot_sha256"], m1_new["snapshot_sha256"])
             self.assertEqual(store.get_manifest("w1/ch1-2.memt")["snapshot_sha256"], m2_new["snapshot_sha256"])
 
+    def test_utf8_sse_every_byte_boundary(self):
+        raw = 'data: {"model":"m","content":"猫と🌸"}\r\n\r\ndata: [DONE]\n\n'.encode()
+        receipt = MemoryMountReceipt("disabled")
+        expected = raw.replace(b'"m"', b'"m#mem=off"')
+        for i in range(len(raw) + 1):
+            part, carry = rewrite_sse_chunk(raw[:i], receipt)
+            tail, carry = rewrite_sse_chunk(raw[i:], receipt, carry)
+            self.assertEqual((part + tail, carry), (expected, b""), i)
+
+    def test_readonly_uses_one_internal_rid_and_requires_confirmation(self):
+        from yuzuri.hooks import memt
+
+        async def run(mounted):
+            calls, output = [], []
+            store = mock.Mock()
+            store.verify_for_mount.return_value = (None, {
+                "snapshot_sha256": "a" * 64, "qsa_sparse_kv": {"kept_tokens": 4}
+            })
+
+            async def rpc(method, payload):
+                calls.append((method, payload["rid"]))
+                return (mounted or method != "yuzuri_memt_confirm_mount"), ""
+
+            async def receive():
+                body = {"rid": "client", "memory": {"mode": "readonly",
+                        "snapshot_path": "w1/ch1-1.memt", "snapshot_sha256": "a" * 64}}
+                return {"type": "http.request", "body": json.dumps(body).encode()}
+
+            async def send(msg):
+                output.append(msg)
+
+            async def app(scope, receive, send):
+                body = json.loads((await receive())["body"])
+                self.assertEqual(body, {"rid": calls[0][1]})
+                self.assertNotEqual(body["rid"], "client")
+                await send({"type": "http.response.start", "status": 200,
+                            "headers": [(b"content-type", b"text/event-stream")]})
+                self.assertFalse(output)
+                await send({"type": "http.response.body", "body": b"data: {}\n", "more_body": True})
+                await send({"type": "http.response.body", "body": b"\n"})
+
+            async def error(scope, receive, send):
+                await send({"type": "http.response.start", "status": 502})
+
+            scope = {"type": "http", "method": "POST", "path": "/v1/chat/completions"}
+            with mock.patch.object(memt, "_error_response", return_value=error):
+                await memt.MemtWireMiddleware(app, store=store, rpc_caller=rpc)(scope, receive, send)
+            self.assertEqual(calls, [("yuzuri_memt_" + op + "_mount", calls[0][1])
+                                     for op in ("stage", "confirm", "release")])
+            if mounted:
+                self.assertEqual(dict(output[0]["headers"])[b"x-yuzuri-memory-mode"], b"readonly")
+            else:
+                self.assertEqual(output, [{"type": "http.response.start", "status": 502}])
+
+        for mounted in (True, False):
+            asyncio.run(run(mounted))
+
     def test_wire_c1_c0_and_proofreader_guard(self):
         sha = "d" * 64
         d = parse_memory_directive(
@@ -187,9 +245,9 @@ class TestMemtV2PureStdlib(unittest.TestCase):
         self.assertEqual(dec["usage"]["prompt_tokens"], 50)
         self.assertEqual(dec["yuzuri_memory"]["prefix_tokens"], 1040)
 
-        b1, carry = rewrite_sse_chunk(b'data: {"model":"fn"}\n', rcpt, "")
+        b1, carry = rewrite_sse_chunk(b'data: {"model":"fn"}\n', rcpt, b"")
         self.assertIn(f'"model":"fn#mem=ro:{sha[:16]}:none"', b1.decode("utf-8"))
-        self.assertEqual(carry, "")
+        self.assertEqual(carry, b"")
 
         # Live SGLang SSE usage chunk uninflation (prefix_tokens=1040 subtracted from prompt/total/cached)
         sse_usage = (
@@ -197,8 +255,8 @@ class TestMemtV2PureStdlib(unittest.TestCase):
             b'{"prompt_tokens":1228,"completion_tokens":30,"total_tokens":1258,'
             b'"prompt_tokens_details":{"cached_tokens":1040}}}\n'
         )
-        b2, carry2 = rewrite_sse_chunk(sse_usage, rcpt, "", adjust_prefix_usage=True)
-        self.assertEqual(carry2, "")
+        b2, carry2 = rewrite_sse_chunk(sse_usage, rcpt, b"", adjust_prefix_usage=True)
+        self.assertEqual(carry2, b"")
         parsed_u = json.loads(b2.decode("utf-8").split("data: ", 1)[1])
         self.assertEqual(parsed_u["usage"]["prompt_tokens"], 188)
         self.assertEqual(parsed_u["usage"]["total_tokens"], 218)

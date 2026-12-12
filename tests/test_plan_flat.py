@@ -285,6 +285,19 @@ class FakePrefixAndNodeHeadroom(unittest.TestCase):
         # must not extrapolate 10 GiB/1024 * 32768 = 320 GiB
         self.assertEqual(m._node_need(32768), 0)
         self.assertEqual(m._node_cap(None, 32768, avail_override=120 << 30), 32768)
+        for rows in (1024, 2048, 4096, 4097):
+            self.assertEqual(m._node_need(rows), 0)
+        m.observe_node_window(1024, 3 << 30)
+        self.assertEqual(m._node_need(4097), 3 << 30)
+        self.assertEqual(m._node_cap(None, 8192, avail_override=6 << 30), m.ALIGN)
+
+    def test_node_need_never_drops_beyond_largest_window(self):
+        m = plan()
+        m.NODE_STATE["pts"] = {}
+        for rows, gib in ((1024, 2), (2048, 5), (4096, 1)):
+            m.observe_node_window(rows, gib << 30)
+        self.assertEqual(m._node_need(4096), 5 << 30)
+        self.assertEqual(m._node_need(4097), 5 << 30)
 
     def test_node_margin_is_the_min_watermark_unless_set(self):
         m = plan()

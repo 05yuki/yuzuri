@@ -1,6 +1,12 @@
+import importlib.util
 import tempfile
 import unittest
 from pathlib import Path
+
+
+for dependency in ("torch", "safetensors", "numpy"):
+    if importlib.util.find_spec(dependency) is None:
+        raise unittest.SkipTest(f"{dependency} is required for MemT tensor tests")
 
 import torch
 

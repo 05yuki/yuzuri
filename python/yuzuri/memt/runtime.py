@@ -54,7 +54,7 @@ from yuzuri.memt.format import (
     slice_gdn_for_tp_rank,
     slice_qsa_for_tp_rank,
 )
-from yuzuri.memt.backends import MemtBackend, resolve_memt_backend
+from yuzuri.memt.backends import MemtBackend, _shared_block_scores, resolve_memt_backend
 from yuzuri.memt.store import MemtSnapshotStore
 
 logger = logging.getLogger(__name__)
@@ -595,6 +595,11 @@ class MemtRuntimeController:
         }
         self.staged_mounts[rid] = info
         return info
+
+    def confirm_mount(self, rid: str) -> Dict[str, str]:
+        if rid not in self.active_leases:
+            raise MemtError(502, "mount_not_applied", "The scheduler did not mount the requested snapshot.")
+        return {"mounted": rid}
 
     def release_mount(self, rid: str) -> None:
         self.staged_mounts.pop(rid, None)
@@ -1260,6 +1265,7 @@ class MemtRuntimeController:
             )
             prev_nb = M_prev // bs
             new_qsa_layers: List[QSALayerState] = []
+            scores = []
 
             for li in range(L_qsa):
                 # Compute salience scores for this chunk's blocks from captured indexer hits (fallback: bk L2 norm)
@@ -1272,6 +1278,9 @@ class MemtRuntimeController:
                         counts = torch.bincount(in_chunk, minlength=nb_chunk).float()
                         chunk_sc = counts / max(float(chunk_len), 1.0) + chunk_sc
 
+                scores.append(chunk_sc)
+
+            for li, chunk_sc in enumerate(_shared_block_scores(self, torch.stack(scores))):
                 cur_state = QSALayerState(
                     k_pre=k_pre_cpu[li],
                     v=v_cpu[li],
@@ -1307,7 +1316,7 @@ class MemtRuntimeController:
         sess.committed_tokens += chunk_len
         logger.info(
             "yuzuri.memt: captured commit chunk rid=%s chunk_len=%d M_prev=%d kept_blocks=%d",
-            rid,
+            getattr(req, "rid", None),
             chunk_len,
             M_prev,
             len(sess.qsa_layers[0].orig_block_starts) if sess.qsa_layers else 0,

@@ -1,7 +1,15 @@
+import importlib.util
+from datetime import timedelta
+import os
 import tempfile
 import types
 import unittest
 from pathlib import Path
+from unittest import mock
+
+for dependency in ("torch", "safetensors", "numpy"):
+    if importlib.util.find_spec(dependency) is None:
+        raise unittest.SkipTest(f"{dependency} is required for MemT tensor tests")
 
 import torch
 
@@ -12,7 +20,7 @@ from yuzuri.memt.backends import (
     _apply_mha_rope_keys,
     resolve_memt_backend,
 )
-from yuzuri.memt.format import sha256_bytes
+from yuzuri.memt.format import MemtError, QSASparseBudget, sha256_bytes
 from yuzuri.memt.runtime import MemtRuntimeController
 from yuzuri.memt.store import MemtSnapshotStore
 
@@ -98,7 +106,71 @@ class _FakeReq:
         self.kv = _FakeReqKv()
 
 
+def _roundtrip_rank(rank, td, use_cuda):
+    from yuzuri.memt import backends
+
+    dist = torch.distributed
+    dist.init_process_group("gloo", init_method=Path(td, "init").as_uri(),
+                            rank=rank, world_size=2, timeout=timedelta(seconds=60))
+    try:
+        device = torch.device(f"cuda:{rank}" if use_cuda else "cpu")
+        pool = _FakeMHAPool(1, 64, 1, 32)
+        pool.k_buffer[0] = pool.k_buffer[0].to(device)
+        pool.v_buffer[0] = pool.v_buffer[0].to(device)
+        req_pool = _FakeReqPool()
+        alloc = _FakeAllocator(64)
+        ctrl = MemtRuntimeController(store=MemtSnapshotStore(Path(td)))
+        ctrl.model_runner = types.SimpleNamespace(
+            device=device, tp_rank=rank, tp_size=2, token_to_kv_pool=pool,
+            token_to_kv_pool_allocator=alloc, req_to_token_pool=req_pool,
+            model=types.SimpleNamespace(layers=[types.SimpleNamespace(rotary_emb=_FakeRotary())]),
+            server_args=types.SimpleNamespace(quantization="fp8"),
+            model_config=types.SimpleNamespace(model_path="/models/test", hf_text_config=types.SimpleNamespace(
+                model_type="test", num_hidden_layers=1, num_key_value_heads=2, head_dim=32, eos_token_id=1)))
+        with mock.patch.object(backends, "_tp_cpu_group", return_value=dist.group.WORLD):
+            key = "generic-proj/ch1-1.memt"
+            ctrl.commit_begin(dict(session_id="s", project_id="generic-proj", chapter_id="ch1-1",
+                                   out_path=key, source_final_sha256=sha256_bytes(b"text"), chunk_size=4096))
+            session = ctrl.commit_sessions["s"]
+            session.budget = QSASparseBudget(sink_tokens=4, recent_tokens=4, salient_tokens=4, max_pin_blocks=0)
+            ctrl.commit_stage_chunk(dict(session_id="s", rid="c", chunk_idx=0, chunk_len=16))
+            req = _FakeReq("c", list(range(16)))
+            ctrl.mount_into_request(req)
+            req_pool.alloc([req])
+            req_pool.req_to_token[req.kv.req_pool_idx, :16] = alloc.alloc(16)
+            # The two ranks prefer different middle blocks. The global winner starts at 8.
+            pool.k_buffer[0][4:8] = 4 if rank == 0 else 1
+            pool.k_buffer[0][8:12] = 1 if rank == 0 else 8
+            for i in range(16):
+                pool.v_buffer[0][i] = rank * 16 + i
+            ctrl.capture_finished_commit_req(req)
+            assert session.mha_layers[0].orig_block_starts.tolist() == [0, 8, 12]
+            result = ctrl.commit_finish({"session_id": "s"})
+            hashes = [result["snapshot_sha256"] if rank == 0 else None]
+            dist.broadcast_object_list(hashes, src=0)
+            ctrl.stage_mount("read", key, hashes[0])
+            read = _FakeReq("read", [1])
+            ctrl.mount_into_request(read)
+            ctrl.confirm_mount("read")
+            slots = req_pool.req_to_token[read.kv.req_pool_idx, :12]
+            expected = torch.tensor([*range(4), *range(8, 16)]) + rank * 16
+            torch.testing.assert_close(pool.v_buffer[0][slots, 0, 0].float().cpu(), expected.float())
+            try:
+                backends._gather_aligned_shards(2, torch.tensor([rank]))
+            except MemtError as exc:
+                assert exc.code == "tp_position_mismatch"
+            else:
+                raise AssertionError("misaligned TP positions accepted")
+    finally:
+        dist.destroy_process_group()
+
+
 class TestMemtGenericBackends(unittest.TestCase):
+    @unittest.skipUnless(torch.distributed.is_gloo_available(), "Gloo unavailable")
+    def test_tp2_eviction_save_reload(self):
+        with tempfile.TemporaryDirectory() as td:
+            torch.multiprocessing.spawn(_roundtrip_rank, args=(td, os.getenv("YUZURI_TEST_CUDA") == "1"), nprocs=2)
+
     def test_structure_auto_detection_without_model_names(self):
         # 1. Compressed MLA + Indexer pool -> Dsv4CompressedMLABackend
         r_dsv = types.SimpleNamespace(

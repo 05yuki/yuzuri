@@ -32,6 +32,7 @@ ON = os.environ.get("YUZURI_MEMT") == "1"
 _MEMT_RPC_METHODS = frozenset(
     {
         "yuzuri_memt_stage_mount",
+        "yuzuri_memt_confirm_mount",
         "yuzuri_memt_release_mount",
         "yuzuri_memt_commit_begin",
         "yuzuri_memt_commit_stage_chunk",
@@ -140,6 +141,8 @@ def _scheduler(m):
                         snapshot_path=payload["snapshot_path"],
                         snapshot_sha256=payload["snapshot_sha256"],
                     )
+                elif method == "yuzuri_memt_confirm_mount":
+                    res = ctrl.confirm_mount(payload["rid"])
                 elif method == "yuzuri_memt_release_mount":
                     ctrl.release_mount(payload["rid"])
                     res = {"released": payload["rid"]}
@@ -276,26 +279,31 @@ class MemtWireMiddleware:
                 adapter_sha256=manifest.get("memt_adapter_sha256", "none"),
                 prefix_tokens=int(manifest_sparse_kv_meta(manifest)["kept_tokens"]),
             )
-            if self._rpc_caller is not None:
-                staged_rid = f"memt-{uuid.uuid4().hex}"
-                ok, rpc_msg = await self._rpc_caller(
-                    "yuzuri_memt_stage_mount",
-                    {
-                        "rid": staged_rid,
-                        "snapshot_path": directive.snapshot_path,
-                        "snapshot_sha256": directive.snapshot_sha256,
-                    },
-                )
-                if not ok:
-                    st, cd, msg_txt = _parse_rpc_error(rpc_msg)
-                    resp = _error_response(st, cd, msg_txt)
-                    return await resp(scope, receive, send)
+            if self._rpc_caller is None:
+                resp = _error_response(503, "mount_unavailable", "No scheduler attached for readonly memory.")
+                return await resp(scope, receive, send)
+            if parsed_body is None:
+                resp = _error_response(400, "invalid_json", "Readonly requests require a JSON object.")
+                return await resp(scope, receive, send)
+            staged_rid = f"memt-{uuid.uuid4().hex}"
+            ok, rpc_msg = await self._rpc_caller(
+                "yuzuri_memt_stage_mount",
+                {
+                    "rid": staged_rid,
+                    "snapshot_path": directive.snapshot_path,
+                    "snapshot_sha256": directive.snapshot_sha256,
+                },
+            )
+            if not ok:
+                st, cd, msg_txt = _parse_rpc_error(rpc_msg)
+                resp = _error_response(st, cd, msg_txt)
+                return await resp(scope, receive, send)
 
         forward_body = raw_body
         if parsed_body is not None:
             cleaned = strip_memory_fields_from_body(parsed_body)
             if staged_rid is not None:
-                cleaned.setdefault("rid", staged_rid)
+                cleaned["rid"] = staged_rid
             forward_body = json.dumps(cleaned, ensure_ascii=False).encode("utf-8")
 
         body_sent = False
@@ -313,11 +321,18 @@ class MemtWireMiddleware:
         resp_status = 200
         start_message: Optional[Dict[str, Any]] = None
         json_buf: List[bytes] = []
-        sse_carry = ""
+        sse_carry = b""
+        rejected = False
+        confirmed = False
 
         async def wrapped_send(message):
             nonlocal resp_is_sse, resp_is_json, resp_status, start_message, sse_carry
+            nonlocal rejected, confirmed
+            if rejected:
+                return
             if message["type"] == "http.response.start":
+                if message.get("status", 200) != 200:
+                    return await send(message)
                 resp_status = int(message.get("status", 200))
                 hdrs = list(message.get("headers", ()))
                 ct = ""
@@ -332,7 +347,9 @@ class MemtWireMiddleware:
                 for hk, hv in resp_headers_kv.items():
                     hdrs.append((hk.lower().encode("latin-1"), hv.encode("latin-1")))
                 new_start = dict(message, headers=hdrs)
-                if resp_is_json:
+                if resp_is_json or staged_rid is not None:
+                    # ASGI starts SSE before its generator has submitted the request.
+                    # Wait for the first body before checking the scheduler lease.
                     start_message = new_start
                     return
                 await send(new_start)
@@ -341,6 +358,18 @@ class MemtWireMiddleware:
             if message["type"] == "http.response.body":
                 chunk = message.get("body", b"")
                 more = bool(message.get("more_body", False))
+                if staged_rid is not None and start_message is not None and not confirmed:
+                    if not chunk and more:
+                        return
+                    ok, _ = await self._rpc_caller("yuzuri_memt_confirm_mount", {"rid": staged_rid})
+                    if not ok:
+                        rejected = True
+                        resp = _error_response(502, "mount_not_applied", "Could not confirm the memory mount.")
+                        return await resp(scope, receive, send)
+                    confirmed = True
+                    if not resp_is_json:
+                        await send(start_message)
+                        start_message = None
                 if resp_is_json:
                     json_buf.append(chunk)
                     if not more:
@@ -560,6 +589,8 @@ def _http(m):
             if hasattr(tm, "auto_create_handle_loop"):
                 tm.auto_create_handle_loop()
             results = await tm.rpc_communicator(req_obj)
+            if not results:
+                return False, "No scheduler acknowledged the MemT RPC."
             errors = [r.message for r in results if not r.success]
             if errors:
                 return False, str(errors[0] or "")

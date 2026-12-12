@@ -13,11 +13,6 @@ HOT = os.path.join(ROOT, "python", "yuzuri", "tree", "srt", "layers", "moe", "kt
 
 
 def _load_hot():
-    if "torch" in sys.modules:
-        spec = importlib.util.spec_from_file_location("kt_kv_hot_lend_under_test", HOT)
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-        return mod
     fake_dist = types.SimpleNamespace(
         ReduceOp=types.SimpleNamespace(MIN="MIN", MAX="MAX", SUM="SUM"),
         all_reduce=lambda *a, **kw: None,

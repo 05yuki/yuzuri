@@ -1,3 +1,4 @@
+import importlib.util
 import json
 import unittest
 
@@ -25,6 +26,7 @@ def _stream_parse(text: str, chunk_size: int = 7):
     return "".join(normal_parts), [by_idx[k] for k in sorted(by_idx)]
 
 
+@unittest.skipIf(importlib.util.find_spec("sglang") is None, "sglang not installed")
 class TestQwen3CoderToolEnd(unittest.TestCase):
     def test_normal_write_with_japanese_and_quotes(self):
         body = "「雨が降っている」\n彼は\"静かに\"言った。\n" * 200

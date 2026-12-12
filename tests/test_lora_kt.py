@@ -85,6 +85,7 @@ class TestLoraKt(unittest.TestCase):
             self.assertEqual([n for n, _ in o.named_modules()], ["a"])
         self.assertEqual([n for n, _ in o.named_modules()], ["a", "m"])
 
+    @unittest.skipIf(importlib.util.find_spec("torch") is None, "torch not installed")
     def test_mirror_wrapped_params(self):
         import torch
         import torch.nn as nn
@@ -140,6 +141,7 @@ class TestLoraKt(unittest.TestCase):
         self.assertAlmostEqual(lora_kt.rslora_scaling(32, 32, True), 32.0 / math.sqrt(32))
         self.assertAlmostEqual(lora_kt.rslora_scaling(16, 64, True), 2.0)
 
+    @unittest.skipIf(importlib.util.find_spec("torch") is None, "torch not installed")
     def test_normalize_gdn_qkv_z_weights_mathematical_equivalence(self):
         import torch
 
@@ -179,6 +181,7 @@ class TestLoraKt(unittest.TestCase):
         got = torch.cat([x @ a_s.T @ b_s.T for a_s, b_s in zip(a_slices, b_slices)], dim=-1)
         self.assertTrue(torch.allclose(got, expected, atol=1e-5))
 
+    @unittest.skipIf(importlib.util.find_spec("torch") is None, "torch not installed")
     def test_normalize_gdn_qkv_or_z_only(self):
         import torch
 
@@ -210,6 +213,7 @@ class TestLoraKt(unittest.TestCase):
         self.assertTrue(torch.all(b2[:qkv_dim] == 0))
         self.assertTrue(torch.all(b2[qkv_dim:] == 1))
 
+    @unittest.skipIf(importlib.util.find_spec("torch") is None, "torch not installed")
     def test_install_hooks_on_stub_modules(self):
         import torch
 

@@ -262,16 +262,16 @@ def rewrite_sse_data_line(
 def rewrite_sse_chunk(
     raw: bytes,
     receipt: MemoryMountReceipt,
-    carry: str = "",
+    carry: bytes = b"",
     *,
     adjust_prefix_usage: bool = False,
-) -> Tuple[bytes, str]:
-    """Stream-safe SSE chunk rewriter preserving line boundaries across arbitrary TCP frames."""
-    text = carry + raw.decode("utf-8", errors="replace")
-    if "\n" not in text:
-        return b"", text
-    lines = text.split("\n")
-    rem = lines.pop()  # incomplete trailing line carried to next frame
+) -> Tuple[bytes, bytes]:
+    """Decode only complete lines: a frame may split a UTF-8 code point."""
+    data = (carry or b"") + raw
+    complete, sep, rem = data.rpartition(b"\n")
+    if not sep:
+        return b"", rem
+    lines = complete.decode("utf-8", errors="replace").split("\n")
     out_lines = []
     for ln in lines:
         has_cr = ln.endswith("\r")

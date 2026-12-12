@@ -558,6 +558,11 @@ def observe_node_window(rows: int, node_used: int) -> None:
     if rows <= 0 or node_used < 0:
         return
     pts = NODE_STATE.setdefault("pts", {})
+    if not pts:
+        NODE_STATE["first"] = (rows, int(node_used))
+        NODE_STATE["repeat_peak"] = 0
+    elif rows == NODE_STATE.get("first", (None,))[0]:
+        NODE_STATE["repeat_peak"] = max(NODE_STATE["repeat_peak"], int(node_used))
     if rows not in pts or node_used > pts[rows]:
         pts[rows] = int(node_used)
         if node_used > 0:
@@ -574,6 +579,12 @@ def _node_need(rows: int) -> int:
     pts = NODE_STATE.get("pts") or {}
     if not pts:
         return 0
+    # A larger zero-growth window demonstrates that the initial allocation
+    # need not recur. Drop only that first observation, never a repeated peak.
+    first, initial = NODE_STATE.get("first", (None, 0))
+    if initial and pts.get(first) == initial and any(r > first and not v for r, v in pts.items()):
+        pts = dict(pts)
+        pts[first] = NODE_STATE["repeat_peak"]
     sizes = sorted(pts)
     at = [r for r in sizes if r >= rows]
     if at:
@@ -584,7 +595,7 @@ def _node_need(rows: int) -> int:
         return int(pts[r2] * rows / r2)
     r1 = sizes[-2]
     slope = max(0.0, (pts[r2] - pts[r1]) / float(r2 - r1))
-    return int(pts[r2] + slope * (rows - r2))
+    return max(max(pts.values()), int(pts[r2] + slope * (rows - r2)))
 
 
 def _node_cap(scheduler, cap: int, avail_override: int | None = None) -> int:
