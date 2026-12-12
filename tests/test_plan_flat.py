@@ -274,6 +274,18 @@ class FakePrefixAndNodeHeadroom(unittest.TestCase):
         # a size below a measured one is priced by it
         self.assertEqual(m._node_need(4096), (1 << 30) + 8192 * (64 << 10))
 
+    def test_node_need_records_zero_growth_larger_windows(self):
+        m = plan()
+        m.NODE_ON, m.NODE_MARGIN = True, 4 << 30
+        m.NODE_STATE["pts"] = {}
+        # first 1024-row window incurs one-time 10 GiB host allocation; larger windows take 0 bytes
+        m.observe_node_window(1024, 10 << 30)
+        m.observe_node_window(2048, 0)
+        m.observe_node_window(4096, 0)
+        # must not extrapolate 10 GiB/1024 * 32768 = 320 GiB
+        self.assertEqual(m._node_need(32768), 0)
+        self.assertEqual(m._node_cap(None, 32768, avail_override=120 << 30), 32768)
+
     def test_node_margin_is_the_min_watermark_unless_set(self):
         m = plan()
         m.NODE_ON, m.NODE_MARGIN = True, -1

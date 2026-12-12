@@ -555,13 +555,14 @@ NODE_WATCH = NodeWatch()
 
 def observe_node_window(rows: int, node_used: int) -> None:
     """Record what a prefill window took on its fullest node at its peak (NodeWatch), the most for each size."""
-    if rows <= 0 or node_used <= 0:
+    if rows <= 0 or node_used < 0:
         return
     pts = NODE_STATE.setdefault("pts", {})
-    if node_used > pts.get(rows, 0):
+    if rows not in pts or node_used > pts[rows]:
         pts[rows] = int(node_used)
-        print(f"[kt-plan] host node: a window of {rows} rows took {node_used >> 20} MiB on its fullest node at its peak "
-              f"(the most for that size)", flush=True)
+        if node_used > 0:
+            print(f"[kt-plan] host node: a window of {rows} rows took {node_used >> 20} MiB on its fullest node at its peak "
+                  f"(the most for that size)", flush=True)
 
 
 def _node_need(rows: int) -> int:
