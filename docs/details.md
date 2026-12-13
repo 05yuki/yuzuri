@@ -288,7 +288,12 @@ immediately before the next prompt. The scheduler does not wait for every hot sl
 Increasing the limit can affect a single request too.
 Unless overridden, `serve.py` requests decode CUDA graph sizes from 1 through `N` when `N > 1`
 to avoid computing padded expert rows. Capturing more graphs can cost startup time and memory.
-For linear-attention models, the launcher scales the profile's state slots with `N` unless `--mamba-slots` is set.
+When `KT_MULTI_GRAPH_OFFLOAD=1` (default) and `torch_memory_saver` is active, Yuzuri isolates `bs >= 2`
+decode graphs in a separate pauseable pool and offloads them to CPU while traffic is single-request,
+resuming on demand when concurrent decode arrives.
+For linear-attention models, the launcher scales the profile's state slots with `N` unless `--mamba-slots` is set;
+with `KT_MAMBA_SLOT_OFFLOAD=1` (default) under `kt_kv_vmm`, unused tail slots above `KT_MAMBA_BASE_SLOTS` (8)
+are offloaded to host RAM until a higher slot index is touched, keeping single-request hot expert slots intact.
 The KV pool is shared across active sequences. A full-context pool does not promise `N` simultaneous full-length sequences.
 
 ## Several models on the same cards

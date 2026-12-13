@@ -41,6 +41,8 @@ TABLE = {
     "kv_pool_seams": ("tier 1 13 prefill-lend, 15 kv-lend-plan, 17 host-kv", NEED, "the pool configurator's part"),
     "scheduler_seams": ("tier 1 13 prefill-lend, 15 kv-lend-plan, 17 host-kv", NEED, "the scheduler's part"),
     "lend_no_replay_graph": ("tier 1 13 prefill-lend", NEED, "no replay-tail graph over lent weights"),
+    "multi_graph_offload": ("-", OPT, "pause bs>=2 decode CUDA graphs in TMS when single-request"),
+    "mamba_slot_offload": ("-", OPT, "offload unused multi-request MambaPool slots to host RAM via VMM"),
     "moe_layer_kt_methods": ("tier 1 14 stream-prefill, 16 hot-lend, 26 gguf-lend", NEED, "FusedMoE's part in the expert methods"),
     "kt_ep_methods": ("tier 1 11 placement, 14 stream-prefill, 16 hot-lend, 18 stream-mmq, 19 cpu-gpu-overlap, 20 expert-cache, 26 gguf-lend", NEED, "the KT expert method"),
     "hicache_staging_cap": ("tier 1 21 hicache", OPT, "HiCache's write-back staging buffer within SGLANG_HICACHE_STAGING_MB"),
