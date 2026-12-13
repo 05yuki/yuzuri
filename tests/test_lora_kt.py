@@ -277,7 +277,7 @@ class TestLoraKt(unittest.TestCase):
             _seam.undo(mark)
             _seam.end(mark)
 
-    @unittest.skipIf(importlib.util.find_spec("sglang") is None, "sglang not installed")
+    @unittest.skipIf(importlib.util.find_spec("sglang") is None or importlib.util.find_spec("transformers") is None, "sglang/transformers not installed")
     def test_sglang_package_finder_e2e_isolated(self):
         code = (
             "import math, types, torch\n"

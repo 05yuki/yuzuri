@@ -47,3 +47,28 @@ jobs:
           python -m pip install --no-deps sglang==0.5.10.post1
           python -m unittest discover -s tests -p test_qwen3_coder_tool_end.py -v
       - run: bash -n setup.sh
+      - name: Static undefined-name check (ruff F821)
+        if: matrix.python == '3.12'
+        run: |
+          python -m pip install ruff
+          ruff check --select F821 python/yuzuri/hooks/ python/yuzuri/memt/ tools/
+
+  compile-cuda-c:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install CUDA 12.8 nvcc + driver/cudart headers
+        run: |
+          wget -q https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb
+          sudo dpkg -i cuda-keyring_1.1-1_all.deb
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq cuda-nvcc-12-8 cuda-cudart-dev-12-8 cuda-driver-dev-12-8
+          echo "/usr/local/cuda-12.8/bin" >> "$GITHUB_PATH"
+      - name: Compile kv_vmm.c and p12 CUDA kernels across sm_80..sm_120
+        run: |
+          set -euo pipefail
+          gcc -O2 -shared -fPIC python/yuzuri/csrc/kv_vmm.c             -I/usr/local/cuda-12.8/include -L/usr/local/cuda-12.8/lib64/stubs -lcuda             -o /tmp/libkv_vmm.so
+          for arch in sm_80 sm_89 sm_90 sm_120; do
+            echo "=== Compiling p12 for ${arch} ==="
+            nvcc -O3 -arch="${arch}" --shared -Xcompiler -fPIC               python/yuzuri/csrc/p12_v2.cu python/yuzuri/csrc/p12_moe.cu               -o "/tmp/libyuzuri_p12_${arch}.so"
+          done

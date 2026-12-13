@@ -129,7 +129,12 @@ NVFP4 groups run on FlashInfer's cuTile MoE at the checkpoint's precision.
 ## Lossless 12-bit BF16 (`p12`)
 
 `p12` (`p12_runtime.py`, `hooks/p12_linear.py`, `hooks/p12_moe.py`, `kt_kv_hot_lend.py`, `csrc/p12_v2.cu`,
-`csrc/p12_moe.cu`) integrates [LLM-Fold12](https://github.com/05yuki/LLM-Fold12)'s exact 12-bit BF16 weight packing
+`csrc/p12_moe.cu`) adapts [LLM-Fold12](https://github.com/05yuki/LLM-Fold12)'s 12-bit BF16 weight packing
+(zero-normalized: `-0.0` maps to `+0.0`). **Format note:** Yuzuri maintains its own fork of the `p12` kernels and uses
+distinct wire layouts from standalone [LLM-Fold12 `FORMAT.md`](https://github.com/05yuki/LLM-Fold12/blob/main/FORMAT.md)
+(which uses a per-tensor Top-15 non-contiguous exponent LUT): here, static dense weights (`hooks/p12_linear.py`) use a
+contiguous `base..base+14` 15-exponent window + CSR escapes, hot-lend GPU slots pack per-expert slices in VMM memory,
+and CPU arenas use the 64-byte-header `P12B` layout — these byte layouts are not interchangeable across repos.
 into Yuzuri's BF16 paths.
 
 ### Format
