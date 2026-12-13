@@ -252,6 +252,40 @@ A hot-expert placement file (`--placement`) chooses the resident experts.
 Without one the loader's trivial placement serves.
 Expert placement can shift NLL by about 0.01 nats/token. Hold placement and hot count fixed when testing numerical parity.
 
+## Concurrent requests
+
+`--max-running-requests N` limits the number of active requests for one model. The default is 1.
+For example, with a limit of four, a new prompt can join three decoding streams if there is enough capacity.
+The scheduler can pause the three streams, prefill the fourth prompt, then decode all four together.
+If all slots are occupied, another prompt normally waits for a slot to open.
+
+### Why prefill takes priority
+
+The goal is to finish a group of requests quickly while keeping aggregate generation throughput high.
+Prefill needs scratch space for streamed experts and kernel workspaces.
+Decode benefits from keeping frequently selected experts in VRAM.
+Switching between these layouts can require remapping pages and copying weights.
+
+SGLang normally selects an eligible prefill batch before a decode batch.
+Completed prefills join the running batch. Decode can proceed whenever no prefill can be scheduled,
+even if requests remain queued. Admission depends on request slots, token budgets and available memory.
+This description assumes separate prefill and decode batches. Mixed chunks or a nonzero prefill/decode interval
+can change the order on engines that support those options.
+
+Yuzuri sizes prefill chunks and manages the memory shared between phases.
+Consecutive streamed forwards can keep the same prefill window open across requests.
+A short non-streamed extend can close that window even during a sequence of prefills.
+Hot slots can shrink as requests claim KV pages. Refilling them can be deferred to avoid paying for a refill
+immediately before the next prompt. The scheduler does not wait for every hot slot to return before decoding.
+
+### Choosing the request limit
+
+Increasing the limit can affect a single request too.
+Unless overridden, `serve.py` requests decode CUDA graph sizes from 1 through `N` when `N > 1`
+to avoid computing padded expert rows. Capturing more graphs can cost startup time and memory.
+For linear-attention models, the launcher scales the profile's state slots with `N` unless `--mamba-slots` is set.
+The KV pool is shared across active sequences. A full-context pool does not promise `N` simultaneous full-length sequences.
+
 ## Several models on the same cards
 
 Servers take turns on the GPUs: the requested model runs on all cards and sockets while the others wait in host memory
@@ -395,12 +429,21 @@ GLM has no hot slots because its config directory contains no expert tensors.
   1. `tools/check.py --json after.json` against the default server.
   2. `tools/check.py --json before.json` against `serve.py --features base`.
   3. `tools/check.py --compare before.json after.json`.
-- **Concurrent requests (measured):** Qwen3.5-35B-A3B bf16, four 512-token Japanese prose requests (tokens over wall
-  time) with `serve.py --max-running-requests 4`:
-  - TP=2: 93.9 tok/s sequential, 198.2 tok/s together.
-  - TP=1: 53.1 tok/s sequential, 85.2 tok/s together.
-  - A 52,000-token prompt arriving while three streams decode completes alongside all three with no KV row left in host
-    memory during that prefill.
+### Concurrent request measurements
+
+Four Japanese prose requests generated 512 tokens each on Qwen3.5-35B-A3B BF16 with `serve.py --max-running-requests 4`.
+Rates are total generated tokens divided by elapsed wall time.
+
+| Configuration | Sent sequentially | Sent together |
+|---|---:|---:|
+| TP=2 | 93.9 tok/s | 198.2 tok/s |
+| TP=1 | 53.1 tok/s | 85.2 tok/s |
+
+Both columns used the same request limit. The comparison varies arrival patterns.
+It does not isolate the effect of changing the limit or compare prefill-first scheduling with mixed batches.
+
+In a separate check, a 52,000-token prompt arrived while three streams were decoding.
+All four requests completed. No KV rows remained in host memory during that prefill.
 
 ## Checked against
 
@@ -433,9 +476,7 @@ It imports every hooked SGLang module, prints the startup report, and exits 1 if
   (`cuMemAddressReserve`, `cuMemMap`), and GPU experts run on FlashInfer/p12 CUDA kernels.
 - **GPU generation.** Yuzuri imposes no compute-capability minimum beyond the base server (and widens DSV4-family
   sparse attention to SM89 and pre-SM80). Only SM120 16 GB has been measured so far.
-- **Concurrency.** One request runs at a time by default; `serve.py --max-running-requests N` captures decode CUDA
-  graphs for each batch size up to `N` so no step pads CPU rows. Long prompts hold other streams while prefilling; hot
-  slots shrink as active requests fill KV pages; linear-attention models reserve state slots for `N` requests.
+- **Concurrency.** The default limit is one active request. See [concurrent requests](#concurrent-requests) for batching, latency and memory costs.
 - **Host memory and launch time.** Host KV at 1M context requires host RAM for the full pool. Launch takes minutes
   while kt-kernel pins experts in host RAM.
 - **First launch on new cards.** Measures prefill memory cost before reporting ready (sizing SGLang's initial buffers

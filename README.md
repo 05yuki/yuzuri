@@ -148,9 +148,21 @@ yuzuri/tools/serve.py ... --features stream-prefill,prefill-lend
 
 Weights and scales stay in the checkpoint's native precision (NVFP4 runs W4A4 when activation scales are stored, W4A16 otherwise). The GPU kernels above are those measured on SM120.
 
+## Concurrent requests
+
+By default, `serve.py` runs one request at a time. Add `--max-running-requests 4` to allow up to four active requests.
+The server starts work as requests arrive, without waiting for a full batch.
+
+Yuzuri uses SGLang's prefill-first scheduling to favor aggregate throughput and shorten the time to finish a group of requests.
+When the scheduler admits a new prompt, ongoing streams can pause while it prefills.
+Consecutive streamed prefills can reuse the same GPU workspace.
+When decode resumes, the ready requests generate tokens together in a batch.
+
+This trade-off can increase the gap between tokens in an existing stream.
+See [scheduling and memory use](docs/details.md#concurrent-requests) and [four-request measurements](docs/details.md#concurrent-request-measurements).
+
 ## Limits and SGLang compatibility
 
-- **Concurrency.** One request runs at a time by default; `serve.py --max-running-requests 4` enables batched decode (long prompts pause other streams while prefilling). See [docs/details.md](docs/details.md#benchmark-methodology) for 4-request measurements.
 - **Hardware scope.** NVIDIA CUDA only (relies on CUDA VMM `cuMemAddressReserve`/`cuMemMap` and FlashInfer/p12 CUDA kernels). Measured on SM120 16 GB at TP=1 and TP=2; EP, DP attention and PP are not tested.
 - **Host RAM and startup.** Host KV at 1M context requires host RAM for the full pool; launch takes minutes while kt-kernel pins experts. First launch on new cards calibrates prefill memory cost and caches it.
 - **SGLang versions.** Yuzuri pins no SGLang version; hooks inspect function signatures rather than source lines and print their status (`on`, `tree`, `off`, `gone`, `idle`) under `[yuzuri-features]`. Check a new SGLang commit on CPU before launch with `<server venv>/bin/python tools/check-hooks.py`. See [docs/details.md](docs/details.md#checked-against) for tested SGLang commits.
