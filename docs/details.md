@@ -171,6 +171,11 @@ Total storage is ~12 bits/weight (~25% smaller than BF16) with bit-exact reconst
   - `M > 16`: unpacks into a bounded scratch buffer (allocated inside `kt_lend.scratch_region()` during prefill so it
     holds 0 physical VRAM during decode, and chunked for large matrices such as `lm_head`) and calls cuBLAS BF16 GEMM.
 
+### Measured memory savings
+
+P12B reduced host RAM use by 14.2 GiB on Qwen3.5-35B-A3B and 48.6 GiB on Flash-Next (241 GB).
+On the latter, 131K prefill throughput increased by 34.0%.
+
 ### Build and switches
 
 - Built automatically by `setup.sh --package` into `python/yuzuri/tree/srt/layers/quantization/libyuzuri_p12.so` when
@@ -245,7 +250,41 @@ tools/serve.py --package --venv <the server's venv> --config-dir <model dir> \
 
 A hot-expert placement file (`--placement`) chooses the resident experts.
 Without one the loader's trivial placement serves.
-Which experts are resident moves the NLL by about 0.01 nat; compare NLL only at the same placement and hot count.
+Expert placement can shift NLL by about 0.01 nats/token. Hold placement and hot count fixed when testing numerical parity.
+
+## Concurrent requests
+
+`--max-running-requests N` limits the number of active requests for one model. The default is 1.
+For example, with a limit of four, a new prompt can join three decoding streams if there is enough capacity.
+The scheduler can pause the three streams, prefill the fourth prompt, then decode all four together.
+If all slots are occupied, another prompt normally waits for a slot to open.
+
+### Why prefill takes priority
+
+The goal is to finish a group of requests quickly while keeping aggregate generation throughput high.
+Prefill needs scratch space for streamed experts and kernel workspaces.
+Decode benefits from keeping frequently selected experts in VRAM.
+Switching between these layouts can require remapping pages and copying weights.
+
+SGLang normally selects an eligible prefill batch before a decode batch.
+Completed prefills join the running batch. Decode can proceed whenever no prefill can be scheduled,
+even if requests remain queued. Admission depends on request slots, token budgets and available memory.
+This description assumes separate prefill and decode batches. Mixed chunks or a nonzero prefill/decode interval
+can change the order on engines that support those options.
+
+Yuzuri sizes prefill chunks and manages the memory shared between phases.
+Consecutive streamed forwards can keep the same prefill window open across requests.
+A short non-streamed extend can close that window even during a sequence of prefills.
+Hot slots can shrink as requests claim KV pages. Refilling them can be deferred to avoid paying for a refill
+immediately before the next prompt. The scheduler does not wait for every hot slot to return before decoding.
+
+### Choosing the request limit
+
+Increasing the limit can affect a single request too.
+Unless overridden, `serve.py` requests decode CUDA graph sizes from 1 through `N` when `N > 1`
+to avoid computing padded expert rows. Capturing more graphs can cost startup time and memory.
+For linear-attention models, the launcher scales the profile's state slots with `N` unless `--mamba-slots` is set.
+The KV pool is shared across active sequences. A full-context pool does not promise `N` simultaneous full-length sequences.
 
 ## Several models on the same cards
 
@@ -274,7 +313,9 @@ yuzuri/tools/front.py --port 8000 --serve-arg "--package --venv <the server's ve
 ## Variables the tools set
 
 A user sets none of these: `serve.py` fills them from the profile and the plan.
-They are listed so a log can be read; see [docs/env.md](env.md) for the complete generated table.
+[env.md](env.md) lists variables read directly by Python. Its defaults are code fallbacks.
+The BF16 profile in `tools/auto_profile.py` sets `KT_BF16_P12_ARENA=1` for kt-kernel and
+`KT_BF16_HYBRID_PREFILL=1` for hybrid prefill.
 
 - `KT_PREFILL_LEND=1`, `KT_PREFILL_LEND_HINT` (the measured chunk's file).
 - `KT_KV_VMM=1`, `KT_KV_VMM_LIB` (the built `libkv_vmm.so`).
@@ -304,7 +345,76 @@ Details for the [README Results](../README.md#results) table:
   text NLL compares `on` against `off` only.
 - **Hot slots:** total GPU-resident expert slots across all layers and cards at first decode (`on` borrows free KV
   pages and free card VRAM; `off` uses a fixed `--hot` count per layer).
-- **Launches:** All 15 `on` rows (TP=2 all 9 models including DeepSeek-V4.1-Flash (1017), and TP=1 all 6 models) were re-measured on 2026-12-12/13 with unified `P12B` BF16 CPU arenas (`KT_BF16_P12_ARENA=1`), per-expert BF16 hybrid CPU+GPU prefill (`KT_BF16_HYBRID_PREFILL=1`, `MR6xNR2` L1d decode-once `gemm_bf16_p12`, LPT expert sort, and `recommended_nth(n/32)`), and `p12` BF16 dense-layer compression (`YUZURI_P12=1`) using `tools/nll.py` and `tools/check.py --prompt 35000 --long 131072` (0 server log errors across all 15 runs). All 15 `on` rows ran with full prefill plan active (`serve.py` defaults for the 14 existing configs; recipe `serve.sh` defaults for DeepSeek-V4.1-Flash (1017) TP=2 with 1M native pool and `p12` active on 65 BF16 dense layers). Qwen4 rows run on SGLang PR #55182 (`b69214f35e`). Qwen4 and Flash-Next BF16 `off` rows are launches on 2026-12-05 (`--features base --free-min-gb 2.5 --hot 1`, `YUZURI_P12=0`). Other `off` rows take decode/NLL from 2026-11-17 and pool/hot/prefill/long-decode from 2026-11-16 on the same host (MiMo `off` uses 2026-11-16 in all columns with FP8 KV and `--swa-full-tokens-ratio 0.0657`, while `on` keeps BF16 KV).
+
+### Launch settings
+
+Two RTX 5070 Ti 16 GB, two EPYC 7452, 512 GB DDR4, one request at a time (`TP=2`: both cards and sockets; `TP=1`: one card and its socket).
+
+- **On.** We measured all 15 configurations on December 12–13, 2026 with the full prefill plan.
+  DeepSeek-V4.1-Flash (1017) used the recipe's `serve.sh` defaults with p12 on 65 BF16 dense layers.
+  The other 14 used `serve.py` defaults.
+  BF16 experts used `KT_BF16_P12_ARENA=1` and `KT_BF16_HYBRID_PREFILL=1`.
+  BF16 dense layers used `YUZURI_P12=1`.
+  We ran `tools/nll.py` and `tools/check.py --prompt 35000 --long 131072`.
+- **Off.** We used `serve.py --features base --free-min-gb 2.5` with 4,096-token chunks and the largest fixed `--hot` count that fit.
+  Qwen4 and Flash-Next BF16 used `--hot 1` and `YUZURI_P12=0` on December 5, 2026.
+  For the remaining baselines, pool size, hot slots, prefill and long decode come from November 16, 2026.
+  Decode and NLL come from November 17 except for MiMo, which uses November 16 throughout.
+- **Qwen4.** Both settings used SGLang PR #55182 (`b69214f35e`).
+
+### TP=2 comparison
+
+MiMo uses BF16 KV with Yuzuri on and FP8 KV with `--swa-full-tokens-ratio 0.0657` off.
+The comparison includes the effect of changing KV precision.
+DeepSeek has no baseline row.
+
+| model | experts | setting | pool | hot slots | decode | 35K prefill | 131K prefill | long decode | NLL |
+|---|---|---|---|---|---|---|---|---|---|
+| Qwen4-35B-A3B | bf16 (p12+P12B) | on | 1,048,576 | 4,123 (103–104 a layer) | 115.5 tok/s | 7,093 tok/s | 7,675 tok/s | 80.8 tok/s | 1.6508 |
+| | bf16 | off | 760,448 | 1 a layer | 40.3 tok/s | 351 tok/s | 357 tok/s | 40.4 tok/s | 1.6484 |
+| Qwen3.8-Flash-Next | NVFP4 (ModelOpt, W4A4) | on | 262,144 | 5,538 (115–116 a layer) | 68.9 tok/s | 4,665 tok/s | 4,329 tok/s | 59.4 tok/s | 1.5912 |
+| | | off | 262,144 | 27 a layer | 46.6 tok/s | 287 tok/s | 283 tok/s | 46.0 tok/s | 1.5882 |
+| Qwen3.8-Flash-Next | GGUF IQ3_S | on | 262,144 | 3,414 (71–72 a layer) | 80.0 tok/s | 4,822 tok/s | 4,532 tok/s | 62.0 tok/s | 1.6000 |
+| | | off | 262,144 | 28 a layer | 54.0 tok/s | 437 tok/s | 438 tok/s | 53.7 tok/s | 1.5973 |
+| Qwen3.8-Flash-Next | bf16 (p12+P12B) | on | 262,144 | 2,004 (41–42 a layer) | 48.2 tok/s | 3,002 tok/s | 3,014 tok/s | 36.8 tok/s | 1.5775 |
+| | bf16 | off | 262,144 | 1 a layer | 22.2 tok/s | 144 tok/s | 144 tok/s | 22.0 tok/s | 1.5794 |
+| Qwen3.5-35B-A3B | bf16 (p12+P12B) | on | 262,144 | 4,830 (120–121 a layer) | 128.9 tok/s | 9,789 tok/s | 6,644 tok/s | 82.1 tok/s | 1.7754 |
+| | bf16 | off | 262,144 | 54 a layer | 55.0 tok/s | 440 tok/s | 435 tok/s | 49.6 tok/s | 1.7766 |
+| Gemma 4 26B-A4B | bf16 (p12+P12B) | on | 262,144 | 1,706 (56–57 a layer) | 112.1 tok/s | 5,448 tok/s | 2,508 tok/s | 42.9 tok/s | 10.1846 |
+| | bf16 | off | 88,859 | 1 a layer | 36.2 tok/s | 223 tok/s | does not fit the pool | | 10.1520 |
+| MiMo-V2.6-Flash | MXFP4 | on | 1,048,576 | 1,346 (28–29 a layer) | 55.6 tok/s | 1,955 tok/s | 1,219 tok/s | 41.8 tok/s | 1.2355 |
+| | | off | 637,143 | 1 a layer | 27.3 tok/s | 95 tok/s | 94 tok/s | 22.0 tok/s | 1.2334 |
+| GLM-5.3-Flash | NVFP4, FP8 dense | on | 1,048,576 | none | 25.2 tok/s | 2,090 tok/s | 2,259 tok/s | 25.3 tok/s | 1.0752 |
+| | | off | 610,560 | none | 24.5 tok/s | 94 tok/s | 94 tok/s | 23.7 tok/s | 1.0752 |
+| DeepSeek-V4.1-Flash (1017) | MXFP4, bf16 dense (p12) | on | 1,048,576 | 906 (22–23 a layer) | 56.6 tok/s | 3,530 tok/s | 3,911 tok/s | 44.1 tok/s | 0.7174 |
+
+### TP=1 comparison
+
+Two baseline prompts fell short of 35,000 tokens because of pool limits.
+Flash-Next NVFP4 used 17,240 tokens and Gemma used 30,762.
+Their rates cover different prompt lengths from the corresponding on rows.
+
+| model | experts | setting | pool | hot slots | decode | 35K prefill | 131K prefill | long decode | NLL |
+|---|---|---|---|---|---|---|---|---|---|
+| Qwen4-35B-A3B | bf16 (p12+P12B) | on | 1,048,576 | 1,608 (40–41 a layer) | 74.9 tok/s | 5,805 tok/s | 5,531 tok/s | 51.5 tok/s | 1.6484 |
+| | bf16 | off | 242,560 | 1 a layer | 33.1 tok/s | 219 tok/s | 220 tok/s | 32.8 tok/s | 1.6488 |
+| Qwen3.8-Flash-Next | NVFP4 (ModelOpt, W4A4) | on | 262,144 | 1,135 (23–24 a layer) | 40.4 tok/s | 4,019 tok/s | 3,784 tok/s | 32.0 tok/s | 1.5949 |
+| | | off | 18,240 | 1 a layer | 33.2 tok/s | 166 tok/s (17,240 tokens) | does not fit the pool | | 1.5902 |
+| Qwen3.8-Flash-Next | GGUF IQ3_S | on | 262,144 | 1,430 (29–30 a layer) | 44.6 tok/s | 3,067 tok/s | 3,240 tok/s | 35.7 tok/s | 1.5987 |
+| | | off | 196,416 | 1 a layer | 39.5 tok/s | 267 tok/s | 269 tok/s | 39.2 tok/s | 1.5947 |
+| Qwen3.8-Flash-Next | bf16 (p12+P12B) | on | 262,144 | 354 (7–8 a layer) | 35.4 tok/s | 1,448 tok/s | 1,679 tok/s | 29.5 tok/s | 1.5784 |
+| | bf16 | off | 6,784 | 1 a layer | 21.1 tok/s | does not fit the pool | does not fit the pool | | 1.5775 |
+| Qwen3.5-35B-A3B | bf16 (p12+P12B) | on | 262,144 | 1,982 (49–50 a layer) | 79.3 tok/s | 7,462 tok/s | 4,314 tok/s | 47.6 tok/s | 1.7758 |
+| | bf16 | off | 262,144 | 3 a layer | 36.2 tok/s | 227 tok/s | 223 tok/s | 32.2 tok/s | 1.7755 |
+| Gemma 4 26B-A4B | bf16 (p12+P12B) | on | 262,144 | 721 (24–25 a layer) | 75.7 tok/s | 3,270 tok/s | 1,487 tok/s | 31.9 tok/s | 10.1329 |
+| | bf16 | off | 31,762 | 1 a layer | 28.5 tok/s | 132 tok/s (30,762 tokens) | does not fit the pool | | 10.1983 |
+
+Long prompts reclaim GPU memory from hot slots.
+The slots become available again when KV entries are freed.
+GLM has no hot slots because its config directory contains no expert tensors.
+
+### Additional measurements
+
 - **Short/medium cold prose prefill (`cached_tokens == 0`, 2026-12-08):**
   - Qwen3.5-35B-A3B TP=2: `T=512` 1185.6 tok/s (431.9 ms), `T=1024` 1714.7 tok/s, `T=2048` 2873.4 tok/s, `T=4096` 4596.4 tok/s
   - Qwen4-35B-A3B TP=2: `T=512` 1067.6 tok/s (479.6 ms), `T=1024` 1758.4 tok/s, `T=2048` 3053.1 tok/s, `T=4096` 4685.0 tok/s
@@ -319,12 +429,21 @@ Details for the [README Results](../README.md#results) table:
   1. `tools/check.py --json after.json` against the default server.
   2. `tools/check.py --json before.json` against `serve.py --features base`.
   3. `tools/check.py --compare before.json after.json`.
-- **Concurrent requests (measured):** Qwen3.5-35B-A3B bf16, four 512-token Japanese prose requests (tokens over wall
-  time) with `serve.py --max-running-requests 4`:
-  - TP=2: 93.9 tok/s sequential, 198.2 tok/s together.
-  - TP=1: 53.1 tok/s sequential, 85.2 tok/s together.
-  - A 52,000-token prompt arriving while three streams decode completes alongside all three with no KV row left in host
-    memory during that prefill.
+### Concurrent request measurements
+
+Four Japanese prose requests generated 512 tokens each on Qwen3.5-35B-A3B BF16 with `serve.py --max-running-requests 4`.
+Rates are total generated tokens divided by elapsed wall time.
+
+| Configuration | Sent sequentially | Sent together |
+|---|---:|---:|
+| TP=2 | 93.9 tok/s | 198.2 tok/s |
+| TP=1 | 53.1 tok/s | 85.2 tok/s |
+
+Both columns used the same request limit. The comparison varies arrival patterns.
+It does not isolate the effect of changing the limit or compare prefill-first scheduling with mixed batches.
+
+In a separate check, a 52,000-token prompt arrived while three streams were decoding.
+All four requests completed. No KV rows remained in host memory during that prefill.
 
 ## Checked against
 
@@ -357,9 +476,7 @@ It imports every hooked SGLang module, prints the startup report, and exits 1 if
   (`cuMemAddressReserve`, `cuMemMap`), and GPU experts run on FlashInfer/p12 CUDA kernels.
 - **GPU generation.** Yuzuri imposes no compute-capability minimum beyond the base server (and widens DSV4-family
   sparse attention to SM89 and pre-SM80). Only SM120 16 GB has been measured so far.
-- **Concurrency.** One request runs at a time by default; `serve.py --max-running-requests N` captures decode CUDA
-  graphs for each batch size up to `N` so no step pads CPU rows. Long prompts hold other streams while prefilling; hot
-  slots shrink as active requests fill KV pages; linear-attention models reserve state slots for `N` requests.
+- **Concurrency.** The default limit is one active request. See [concurrent requests](#concurrent-requests) for batching, latency and memory costs.
 - **Host memory and launch time.** Host KV at 1M context requires host RAM for the full pool. Launch takes minutes
   while kt-kernel pins experts in host RAM.
 - **First launch on new cards.** Measures prefill memory cost before reporting ready (sizing SGLang's initial buffers
@@ -371,7 +488,8 @@ It imports every hooked SGLang module, prints the startup report, and exits 1 if
 
 ## Tests
 
-- **CPU unit tests (no SGLang, no GPU):** `python -m unittest discover -s tests` tests hook seams against stand-in
+- **Unit tests.** Run with Python 3.10 or newer in an environment with PyTorch and SGLang.
+  `python -m unittest discover -s tests` tests hook seams against stand-in
   modules, feature/manifest/license/doc-file tables, `docs/env.md` parity, prefill planning, hot-lend rank logic, and
   `p12` linear safety checks.
 - **Reference NLL:** `tools/ref-nll-hf.py` scores the same 24 pieces as `tools/nll.py` directly in `transformers`
