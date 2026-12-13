@@ -1053,7 +1053,7 @@ def _window_chunk(req, rem: int, done: int, cap: int, scheduler=None) -> int:
         # (the pages a prompt is given are mostly on the card already), and the later windows fell to the plan's
         # chunk (Flash-Next NVFP4 on one card, 11-13)
         prefix = getattr(req, "prefix_indices", None)
-        need_of = getattr(kt_kv_vmm, "prompt_rows_need", lambda t, p=None: 0) if (e and not HOST_KV_AFTER) else None
+        need_of = getattr(kt_kv_vmm, "prompt_rows_need", lambda t, p=None: 0) if e else None
         if live is not None and not e and not HOST_KV_AFTER:
             # a room that was read has no row of this window in it, set aside or not: its tokens' rows come to
             # the card at its forward (kt_kv_vmm._rows_now) out of what the chunk leaves. A prompt prefilled
@@ -1504,7 +1504,7 @@ def chunk_for(scheduler, chunk: int) -> int:
         idle = max(0, -_max_over_ranks(scheduler, -getattr(kt_kv_vmm, "prompt_rows_idle", lambda: 0)()))
         kv_net = max(0, kv_asked_after - idle)
         own_cost = (CARRY if n > 1 else 0) + _own(c, done + rem, lpc) + swa_cost(c)
-        if not PROBING[0] and c > 16384 and kv_net > max(0, int(room - own_cost)):
+        if not PROBING[0] and kt_lend.STATE.get("phase") != "prefill" and c > 16384 and kv_net > max(0, int(room - own_cost)):
             # Adding 1..max(3, n//2) chunks while keeping chunk >= 16384 fits prompt KV on GPU
             # to avoid HOST ROWS IN A PREFILL (6-11x prefill slowdown on large chunks) without
             # shrinking calibration / 35K / 131K chunks below 16384 where MoE sweep cost dominates (7ed201e).
@@ -1538,7 +1538,8 @@ def chunk_for(scheduler, chunk: int) -> int:
             kv_need = (kv_asked_after if kv_asked_after is not None else
                        _max_over_ranks(scheduler, getattr(kt_kv_vmm, "prompt_rows_need", lambda t, p=None: 0)(
                            rem, getattr(req, "prefix_indices", None))))
-            kv_need = max(0, min(kv_need, kv_budget + idle))
+            in_pf = kt_lend.STATE.get("phase") == "prefill"
+            kv_need = max(0, min(kv_need, kv_budget + (0 if in_pf else idle)))
             if kv_need and kt_lend.STATE.get("phase") == "prefill":
                 left = int(kt_lend.STATE.get("dec_free", 0) or 0) + kt_lend.hot_standing() - kt_kv_vmm.margin_standing() - int(
                     kt_lend.STATE.get("rows_in_window", 0) or 0)

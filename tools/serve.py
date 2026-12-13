@@ -2,7 +2,8 @@
 """Serve a model with Yuzuri: probe the host, size the launch, set the profile's knobs, start SGLang.
 
 usage: serve.py --package --venv SERVER_VENV [--profile auto|FILE.json] --config-dir DIR [--experts DIR | --gguf DIR]
-                [--draft-dir DIR] [--tp 1|2] [--context T] [--host 127.0.0.1] [--port 8080] [--hot N] [--chunk C]
+                [--draft-dir DIR] [--tp 1|2] [--context T] [--host 127.0.0.1] [--port 8080]
+                [--max-running-requests auto|N] [--hot N] [--chunk C]
                 [--kv-dtype bf16|fp8] [--mamba-slots N] [--threads N] [--placement FILE] [--hot-seed JSON]
                 [--draft-hot FILE] [--log-dir DIR] [--cache-dir DIR] [--env KEY=VALUE ...] [--background] [--dry-run]
                 [--no-plan]
@@ -288,6 +289,31 @@ def io_threads(env: dict, checkpoint: str, cache_dir: str, nodes) -> str:
     return f"drive reads ({dev['device']}): " + ("; ".join(said) if said else "everything already set")
 
 
+def auto_max_running_requests(plan: dict, cap: int = 4,
+                              graph_step: int = 256 << 20,
+                              headroom_min: int = 2 << 30,
+                              max_share: float = 0.15) -> int:
+    """Choose 1..cap concurrent requests from a single-request launch plan without hardcoding model names.
+
+    Requires full context KV to fit on the card (card_context >= context), keeps extra linear-attention state
+    slots + per-batch-size decode CUDA graphs (~256 MiB/graph) within max_share (15%) of left_for_hot so
+    single-request hot slots and prefill chunks do not regress, and leaves at least headroom_min (2 GiB).
+    """
+    ctx = int(plan.get("context") or 0)
+    card_ctx = int(plan.get("card_context") if plan.get("card_context") is not None else ctx)
+    if ctx > 0 and card_ctx < ctx:
+        return 1
+    left_1 = float(plan.get("left_for_hot") or 0.0)
+    if left_1 <= float(headroom_min):
+        return 1
+    lin_1 = float((plan.get("terms") or {}).get("linear_states") or 0.0)
+    for n in range(max(1, int(cap)), 1, -1):
+        extra = (n - 1) * (lin_1 + float(graph_step))
+        if extra <= left_1 * float(max_share) and left_1 - extra >= float(headroom_min):
+            return n
+    return 1
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--profile", default="auto", help="auto (built from the checkpoint), or a JSON captured with tools/profile-from-launch.py")
@@ -305,8 +331,9 @@ def main():
                     help="address the server listens on (default 127.0.0.1: this machine only). SGLang has no "
                          "authentication unless --server-arg=\"--api-key KEY\" sets one: give 0.0.0.0 only on a "
                          "network where every machine may use the model")
-    ap.add_argument("--max-running-requests", type=int, default=1,
-                    help="requests SGLang runs at once (default 1); a long prompt holds the others while it prefills")
+    ap.add_argument("--max-running-requests", default="auto",
+                    help="requests SGLang runs at once ('auto' chooses 1..4 from VRAM headroom, or an explicit integer); "
+                         "a long prompt holds the others while it prefills")
     ap.add_argument("--hot", type=int)
     ap.add_argument("--free-min-gb", type=float,
                     help="GiB of each card the plan keeps free of weights and pool (default: the profile's, 1)")
@@ -438,46 +465,74 @@ def main():
         raise SystemExit(f"{len(gpus)} GPUs, tp {tp}")
     d = prof["defaults"][str(tp)]
     kv_dtype = a.kv_dtype or d["kv_dtype"]
+    raw_mrr = str(a.max_running_requests).strip().lower()
+    mrr_auto = raw_mrr == "auto"
+    if mrr_auto:
+        max_running_requests = 1
+    else:
+        try:
+            max_running_requests = int(raw_mrr)
+        except ValueError:
+            raise SystemExit(f"--max-running-requests must be 'auto' or an integer >= 1 (got {a.max_running_requests!r})")
+        if max_running_requests < 1:
+            raise SystemExit("--max-running-requests is 1 or more")
     # the profile's state slots are one running request's; more running requests take as many times more
-    mamba_slots = a.mamba_slots or d["mamba_slots"] * max(1, a.max_running_requests)
+    mamba_slots = a.mamba_slots or d["mamba_slots"] * max(1, max_running_requests)
     pools = d["pools"]
     ranks = gpus[:tp]
-    plan_cmd = [sys.executable, os.path.join(HERE, "plan-launch.py"), a.config_dir, "--tp", str(tp),
-                "--kv-dtype", kv_dtype, "--mamba-slots", str(mamba_slots), "--embed-host", str(w.get("embed_host", 0)),
-                "--min-hot", str(prof.get("min_hot", 1)), "--free-min-gb", str(a.free_min_gb if a.free_min_gb is not None else d.get("free_min_gb", 1.0)), "--json"]
-    if a.context:
-        plan_cmd += ["--context", str(a.context)]
-    if a.host_reserve_gb is not None:
-        plan_cmd += ["--host-reserve-gb", str(a.host_reserve_gb)]
-    if a.host_extra_gb:
-        plan_cmd += ["--host-extra-gb", str(a.host_extra_gb)]
-    if prof.get("max_context"):
-        plan_cmd += ["--max-context", str(prof["max_context"])]
-    if a.gguf:
-        plan_cmd += ["--gguf", a.gguf]
-    elif a.experts and w.get("experts_from"):
-        plan_cmd += ["--experts-from", a.experts]
-    if w.get("draft") == "none" or not a.draft_dir:
-        plan_cmd += ["--draft-bytes", "0"]
-    elif w.get("draft_bytes_assumed"):
-        plan_cmd += ["--draft-bytes", str(int(w["draft_bytes_assumed"] * 2**30 / tp))]  # the draft dir's share per rank
-    # the profile's measured constants when they are for this TP:
-    # they only make the plan's printed arithmetic closer; nothing sized by it moves with them
-    cal_tp = str((prof.get("constants") or {}).get("from", {}).get("tp") or (list(prof["defaults"])[0] if len(prof["defaults"]) == 1 else ""))
-    if prof.get("constants") and cal_tp == str(tp):
-        plan_cmd += ["--constants", pf]
-    # the launch's own command says where the per-layer token table is: read from a file it is not RAM
-    words = [str(w) for w in prof.get("command", [])] + [w for x in a.server_arg for w in shlex.split(x)]
-    if any(w == "--ple-offload-backend=file" or (w == "--ple-offload-backend" and words[k + 1:k + 2] == ["file"])
-           for k, w in enumerate(words)):
-        plan_cmd += ["--table-in-file"]
-    if a.beside:
-        plan_cmd += ["--beside"]
-    if os.environ.get("YUZURI_PARK") == "1" or "YUZURI_PARK=1" in a.env:
-        plan_cmd += ["--park"]
-    plan = json.loads(sh(plan_cmd))
+
+    def _build_plan_cmd(ms: int):
+        c = [sys.executable, os.path.join(HERE, "plan-launch.py"), a.config_dir, "--tp", str(tp),
+             "--kv-dtype", kv_dtype, "--mamba-slots", str(ms), "--embed-host", str(w.get("embed_host", 0)),
+             "--min-hot", str(prof.get("min_hot", 1)), "--free-min-gb",
+             str(a.free_min_gb if a.free_min_gb is not None else d.get("free_min_gb", 1.0)), "--json"]
+        if a.context:
+            c += ["--context", str(a.context)]
+        if a.host_reserve_gb is not None:
+            c += ["--host-reserve-gb", str(a.host_reserve_gb)]
+        if a.host_extra_gb:
+            c += ["--host-extra-gb", str(a.host_extra_gb)]
+        if prof.get("max_context"):
+            c += ["--max-context", str(prof["max_context"])]
+        if a.gguf:
+            c += ["--gguf", a.gguf]
+        elif a.experts and w.get("experts_from"):
+            c += ["--experts-from", a.experts]
+        if w.get("draft") == "none" or not a.draft_dir:
+            c += ["--draft-bytes", "0"]
+        elif w.get("draft_bytes_assumed"):
+            c += ["--draft-bytes", str(int(w["draft_bytes_assumed"] * 2**30 / tp))]  # the draft dir's share per rank
+        # the profile's measured constants when they are for this TP:
+        # they only make the plan's printed arithmetic closer; nothing sized by it moves with them
+        cal_tp = str((prof.get("constants") or {}).get("from", {}).get("tp") or (list(prof["defaults"])[0] if len(prof["defaults"]) == 1 else ""))
+        if prof.get("constants") and cal_tp == str(tp):
+            c += ["--constants", pf]
+        # the launch's own command says where the per-layer token table is: read from a file it is not RAM
+        words = [str(w) for w in prof.get("command", [])] + [w for x in a.server_arg for w in shlex.split(x)]
+        if any(w == "--ple-offload-backend=file" or (w == "--ple-offload-backend" and words[k + 1:k + 2] == ["file"])
+               for k, w in enumerate(words)):
+            c += ["--table-in-file"]
+        if a.beside:
+            c += ["--beside"]
+        if os.environ.get("YUZURI_PARK") == "1" or "YUZURI_PARK=1" in a.env:
+            c += ["--park"]
+        return c
+
+    plan = json.loads(sh(_build_plan_cmd(mamba_slots)))
     if plan.get("stop"):
         raise SystemExit(plan["stop"])
+    if mrr_auto:
+        max_running_requests = auto_max_running_requests(plan, cap=4)
+        lin_1 = (plan.get("terms") or {}).get("linear_states") or 0
+        print(f"  max_running_requests: {max_running_requests} (auto: left_for_hot "
+              f"{(plan.get('left_for_hot') or 0) / (1 << 30):.2f} GiB, "
+              f"linear_states {lin_1 / (1 << 30):.2f} GiB/req, "
+              f"card_context {plan.get('card_context')}/{plan.get('context')})")
+        if max_running_requests > 1 and not a.mamba_slots and lin_1 > 0:
+            mamba_slots = d["mamba_slots"] * max_running_requests
+            plan = json.loads(sh(_build_plan_cmd(mamba_slots)))
+            if plan.get("stop"):
+                raise SystemExit(plan["stop"])
     context = context_length = plan["context"]
     mem_fraction = plan["mem_fraction"]
     names_off = {f["name"] for f in feat_off}
@@ -709,16 +764,16 @@ def main():
     if mem_fraction is None and "--mem-fraction-static" in cmd:
         i = cmd.index("--mem-fraction-static")
         del cmd[i:i + 2]
-    if a.max_running_requests < 1:
+    if max_running_requests < 1:
         raise SystemExit("--max-running-requests is 1 or more")
     if "--max-running-requests" in cmd:
-        cmd[cmd.index("--max-running-requests") + 1] = str(a.max_running_requests)
+        cmd[cmd.index("--max-running-requests") + 1] = str(max_running_requests)
     else:
-        cmd += ["--max-running-requests", str(a.max_running_requests)]
-    if a.max_running_requests > 1 and not any("--cuda-graph-bs-decode" in x for x in cmd + a.server_arg):
+        cmd += ["--max-running-requests", str(max_running_requests)]
+    if max_running_requests > 1 and not any("--cuda-graph-bs-decode" in x for x in cmd + a.server_arg):
         # a decode graph for every number of running requests: SGLang captures a few sizes and pads a batch up
         # to the next one, and the CPU computes the padding rows' experts too (three requests cost what four do)
-        cmd += ["--cuda-graph-bs-decode"] + [str(n) for n in range(1, a.max_running_requests + 1)]
+        cmd += ["--cuda-graph-bs-decode"] + [str(n) for n in range(1, max_running_requests + 1)]
     for more in a.server_arg:
         cmd += shlex.split(more)
     if a.wrap:

@@ -259,7 +259,7 @@ Expert placement can shift NLL by about 0.01 nats/token. Hold placement and hot 
 
 ## Concurrent requests
 
-`--max-running-requests N` limits the number of active requests for one model. The default is 1.
+`--max-running-requests N` limits the number of active requests for one model. The default is `auto`, which picks 1 to 4 from the launch plan's VRAM headroom (keeping extra linear-attention states and decode CUDA graphs within 15% of spare VRAM with at least 2 GiB left, and falling back to 1 when full-context KV does not fit on the card). Pass an explicit integer to override.
 For example, with a limit of four, a new prompt can join three decoding streams if there is enough capacity.
 The scheduler can pause the three streams, prefill the fourth prompt, then decode all four together.
 If all slots are occupied, another prompt normally waits for a slot to open.
@@ -481,7 +481,7 @@ It imports every hooked SGLang module, prints the startup report, and exits 1 if
   (`cuMemAddressReserve`, `cuMemMap`), and GPU experts run on FlashInfer/p12 CUDA kernels.
 - **GPU generation.** Yuzuri imposes no compute-capability minimum beyond the base server (and widens DSV4-family
   sparse attention to SM89 and pre-SM80). Only SM120 16 GB has been measured so far.
-- **Concurrency.** The default limit is one active request. See [concurrent requests](#concurrent-requests) for batching, latency and memory costs.
+- **Concurrency.** The default is `auto` (1 to 4 active requests from VRAM headroom; falls back to 1 when headroom is tight). See [concurrent requests](#concurrent-requests) for batching, latency and memory costs.
 - **Host memory and launch time.** Host KV at 1M context requires host RAM for the full pool. Launch takes minutes
   while kt-kernel pins experts in host RAM.
 - **First launch on new cards.** Measures prefill memory cost before reporting ready (sizing SGLang's initial buffers

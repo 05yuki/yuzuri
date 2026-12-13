@@ -486,26 +486,66 @@ def _rows_now(index: int, loc, seq: int = 0) -> None:
                 SPOTS[t.data_ptr()].pop(k, None)
         torch.cuda.synchronize(index)
         later = []
-    if got < cost:
-        # and what the card has free past this forward's own memory as the plan measured it (nothing measured at
-        # a launch's first prompts: 4,096 rows against the 80 MiB of spots a flushed 1,024-token prompt left,
-        # Gemma 4, 11-12). p.cost(rows, seq) is measured from kt_lend's pf_abase (same base as kt_ledger.window_free),
-        # so allocations already live above pf_abase are already counted in own; cap at _room_now so placement never
-        # exceeds free driver VRAM.
-        try:
-            from sglang.srt.layers.moe import kt_lend as _kl, kt_prefill_plan as p
+    got_evict = got
+    try:
+        from sglang.srt.layers.moe import kt_lend as _kl, kt_prefill_plan as p
 
-            rows = int(loc.numel())
-            own = int(p.cost(rows, seq))
-            abase = _kl.STATE.get("pf_abase")
-            above = max(0, int(torch.cuda.memory_allocated(index) - abase)) if abase is not None else 0
+        rows = int(loc.numel())
+        own = int(p.cost(rows, seq))
+        abase = _kl.STATE.get("pf_abase")
+        above = max(0, int(torch.cuda.memory_allocated(index) - abase)) if abase is not None else 0
+    except Exception:
+        _kl = None
+        own, above = 0, 0
+    avail = _room_now(index)
+    usable = max(0, min(avail, avail + above - own))
+    # When concurrent long prefills exhaust the window's free headroom while standing hot slots still
+    # hold spare VRAM (hot_stays), borrow just enough slots from the hot lend (bounded by decode's
+    # closing room so end_window always fits) instead of spilling this extend's KV rows to host memory.
+    # Every rank must enter the all_reduce unconditionally (a rank whose card holds more prefix tokens
+    # may have cost == 0 while its peer needs slots, which would deadlock if guarded by got < cost).
+    if _kl is not None and _kl.STATE.get("hot_stays"):
+        try:
+            from sglang.srt.layers.moe import kt_kv_hot_lend as _h
+
+            if _h.LAYERS and _h.STATE.get("lent_slots"):
+                lent = int(_h.STATE.get("lent_slots", 0) or 0)
+                if got + usable < cost:
+                    short = (cost - got) - usable
+                    pf_delta = _kl.STATE.get("pf_delta")
+                    if pf_delta is not None:
+                        # Live decode-return headroom: current window free (past margin) plus standing hot slots,
+                        # minus any net VRAM gained by pausing weights over mapping scratch at window start.
+                        dec_left = avail + int(_h.standing_bytes()) - max(0, int(pf_delta))
+                    else:
+                        dec_left = (int(_kl.STATE.get("dec_free", 0) or 0) + int(_h.standing_bytes())
+                                    - margin_standing() - int(_kl.STATE.get("rows_in_window", 0) or 0))
+                    ask = min(short, max(0, dec_left))
+                    n_slots = min(lent, _h.slots_for(ask)) if ask > 0 else 0
+                else:
+                    n_slots = 0
+                if _h._world() > 1:
+                    n_slots = _h._over_ranks([n_slots], torch.distributed.ReduceOp.MAX)[0]
+                n_slots = min(lent, int(n_slots))
+                if n_slots > 0:
+                    freed = _h.shrink(0, "a window's rows", slots=n_slots, keep=True)
+                    _kl.STATE["pf_free"] = int(_kl.STATE.get("pf_free", 0) or 0) + freed
+                    avail = _room_now(index)
+                    usable = max(0, min(avail, avail + above - own))
         except Exception:
-            own, above = 0, 0
-        avail = _room_now(index)
-        got += max(0, min(cost - got, avail, avail + above - own))
+            pass
+    if got < cost:
+        got += min(cost - got, usable)
     if got <= 0:
         return
     used = _spot_place(index, first, gen, int(loc.numel()), "a window's rows", got) if first else 0
+    if used > got_evict:
+        try:
+            from sglang.srt.layers.moe import kt_lend as _kl_row
+
+            _kl_row.STATE["rows_in_window"] = int(_kl_row.STATE.get("rows_in_window", 0) or 0) + (used - got_evict)
+        except Exception:
+            pass
     if later and got - used > 0:
         _spot_place(index, later, gen, int(FLIGHT.get("ahead", 0) or 0), "the pages ahead", got - used)
 
