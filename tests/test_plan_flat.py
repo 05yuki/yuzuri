@@ -424,5 +424,112 @@ class FakePrefixAndNodeHeadroom(unittest.TestCase):
         self.assertGreaterEqual(m._own(17536, 35000), m._own(17536, 17536))
 
 
+    def _run_host_kv_after_case(self, free_mib, cap, kv_asked_mib, idle_mib, own_per_1k_mib, prompt_len=131072):
+        import sys, types
+        # Build synthetic linear cost table up to cap
+        pts = [(r, prompt_len, int(r * own_per_1k_mib / 1000.0), 0) for r in (4096, 8192, 16384, 32768, cap) if r <= cap]
+        m = plan([pts])
+        m.HOST_KV_AFTER = True
+        m.ENABLED = True
+        m.MARGIN = 128 * M
+        m._free_now = lambda s: free_mib * M
+        m._stream_from = lambda: 1024
+        m._max_over_ranks = lambda s, v: int(v)
+        m._node_cap = lambda s, c: c
+        m._carry_in = lambda s: None
+        m._sync = lambda s: None
+        m._reduce = lambda s, v, **k: list(v)
+        placed = []
+        fake_lend = types.SimpleNamespace(
+            STATE={"phase": "decode", "fw": None, "scratch_kept": 0, "dec_free": 0, "rows_in_window": 0},
+            MARGIN=0,
+            hot_standing=lambda: 0,
+        )
+        fake_kpl = types.SimpleNamespace(
+            loan_estimate=lambda s, r: 0,
+            swa_terms=lambda: None,
+            bind_tree=lambda s: None,
+            swa_room=lambda *a, **k: None,
+        )
+        fake_vmm = types.SimpleNamespace(
+            prompt_rows_need=lambda t, p=None: kv_asked_mib * M,
+            prompt_rows_idle=lambda: idle_mib * M,
+            prompt_rows_room=lambda: (free_mib + 1024) * M,
+            prompt_rows=lambda t, b, p=None: (placed.append(b), b)[1],
+            margin_standing=lambda: 0,
+        )
+        fake_ledger = types.SimpleNamespace(predict_chunk=lambda *a, **k: None)
+        fake_torch = types.SimpleNamespace(cuda=types.SimpleNamespace(current_device=lambda: 0))
+        fake_moe = types.SimpleNamespace(
+            kt_lend=fake_lend, kt_kv_prefill_lend=fake_kpl, kt_kv_vmm=fake_vmm, kt_ledger=fake_ledger
+        )
+        saved = {k: sys.modules.get(k) for k in (
+            "torch", "sglang", "sglang.srt", "sglang.srt.layers",
+            "sglang.srt.layers.moe", "sglang.srt.mem_cache", "sglang.srt.mem_cache.common",
+        )}
+        sys.modules["torch"] = fake_torch
+        sys.modules["sglang"] = types.SimpleNamespace()
+        sys.modules["sglang.srt"] = types.SimpleNamespace()
+        sys.modules["sglang.srt.layers"] = types.SimpleNamespace()
+        sys.modules["sglang.srt.layers.moe"] = fake_moe
+        sys.modules["sglang.srt.mem_cache"] = types.SimpleNamespace()
+        sys.modules["sglang.srt.mem_cache.common"] = types.SimpleNamespace(match_kv_cache=lambda *a, **k: None)
+        class FakeReq:
+            rid = "r_kv_after"
+            origin_input_ids = list(range(prompt_len))
+            output_ids = []
+            prefix_len = 0
+            prefix_indices = []
+            extend_input_len = prompt_len
+            return_logprob = False
+            fill_ids = list(range(prompt_len))
+        class FakeSched:
+            chunked_req = None
+            waiting_queue = [FakeReq()]
+            page_size = 64
+            tree_cache = None
+        try:
+            c = m.chunk_for(FakeSched(), cap)
+            return c, placed
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    sys.modules.pop(k, None)
+                else:
+                    sys.modules[k] = v
+
+    def test_host_kv_after_adds_chunk_to_fit_prompt_kv(self):
+        # 1-1 case: 3x43691 uses all 7090 MiB leaving 0 MiB for 1210 MiB net KV; 4x32768 fits all KV
+        c, placed = self._run_host_kv_after_case(
+            free_mib=7218, cap=49152, kv_asked_mib=1860, idle_mib=650, own_per_1k_mib=162.2
+        )
+        self.assertEqual(c, 32768)
+        self.assertEqual(placed, [1860 * M])
+
+    def test_host_kv_after_adds_two_chunks_on_tight_room(self):
+        # 6-3 case: 6x21846 uses all 3354 MiB leaving 0 MiB for 640 MiB net KV; 8x16384 fits all KV
+        c, placed = self._run_host_kv_after_case(
+            free_mib=3482, cap=32768, kv_asked_mib=960, idle_mib=320, own_per_1k_mib=153.5
+        )
+        self.assertLessEqual(c, 16448)
+        self.assertEqual(placed, [960 * M])
+
+    def test_host_kv_after_does_not_double_chunks_when_kv_exceeds_budget(self):
+        # 7ed201e guard: Flash-Next NVFP4 TP=1 131K (n=9, 14592) where fitting 2500 MiB net KV
+        # would require doubling chunks to 18; must keep n=9 instead of regressing throughput.
+        c, _ = self._run_host_kv_after_case(
+            free_mib=5128, cap=16384, kv_asked_mib=2500, idle_mib=0, own_per_1k_mib=328.9
+        )
+        self.assertGreaterEqual(c, 14528)
+
+    def test_host_kv_after_keeps_35k_above_16k_floor(self):
+        # Flash-Next NVFP4 TP=1 35K (2x17536): shrinking to 3x11712 drops below 16384 and
+        # adds +50% CPU MoE sweeps (-34% throughput); must stay at 2x17536.
+        c, _ = self._run_host_kv_after_case(
+            free_mib=5258, cap=18432, kv_asked_mib=1120, idle_mib=0, own_per_1k_mib=289.0, prompt_len=35000
+        )
+        self.assertGreaterEqual(c, 17472)
+
+
 if __name__ == "__main__":
     unittest.main()

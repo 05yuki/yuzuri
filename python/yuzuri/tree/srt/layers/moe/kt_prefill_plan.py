@@ -1495,6 +1495,28 @@ def chunk_for(scheduler, chunk: int) -> int:
             return _window_chunk(req, rem, done, chunk, scheduler)
         print(f"[kt-prefill-plan] {rem} tokens left of a prompt planned in chunks of {PLAN[req.rid]}: forwards "
               f"measured to sequence {longest()} since, planned again", flush=True)
+    kv_asked_after = None
+    if new_prompt and HOST_KV_AFTER:
+        from sglang.srt.layers.moe import kt_kv_vmm
+
+        kv_asked_after = _max_over_ranks(scheduler, getattr(kt_kv_vmm, "prompt_rows_need", lambda t, p=None: 0)(
+            rem, getattr(req, "prefix_indices", None)))
+        idle = max(0, -_max_over_ranks(scheduler, -getattr(kt_kv_vmm, "prompt_rows_idle", lambda: 0)()))
+        kv_net = max(0, kv_asked_after - idle)
+        own_cost = (CARRY if n > 1 else 0) + _own(c, done + rem, lpc) + swa_cost(c)
+        if not PROBING[0] and c > 16384 and kv_net > max(0, int(room - own_cost)):
+            # Adding 1..max(3, n//2) chunks while keeping chunk >= 16384 fits prompt KV on GPU
+            # to avoid HOST ROWS IN A PREFILL (6-11x prefill slowdown on large chunks) without
+            # shrinking calibration / 35K / 131K chunks below 16384 where MoE sweep cost dominates (7ed201e).
+            max_n = min(256, n + max(3, n // 2))
+            for n_try in range(n + 1, max_n + 1):
+                c_try = min(chunk, max(ALIGN, _even(rem, n_try)))
+                if c_try >= c or c_try < 16384:
+                    continue
+                own_try = (CARRY if n_try > 1 else 0) + _own(c_try, done + rem, lpc) + swa_cost(c_try)
+                if own_try + kv_net <= room:
+                    c, n = c_try, n_try
+                    break
     if swa is not None and swa[1] > 0:
         # the SWA tokens the room holds past the chunk's own cost, at least the chunk's rows
         # held at once plus the window and two pages (sglang's need for it)
@@ -1510,19 +1532,20 @@ def chunk_for(scheduler, chunk: int) -> int:
         from sglang.srt.layers.moe import kt_kv_vmm
 
         if HOST_KV_AFTER:
-            # chunk was sized on the layers' own cost; move only the rows that fit in the leftover room
+            # chunk was sized on the layers' own cost (plus bounded +<=50% chunks if needed to fit prompt KV)
             own_cost = (CARRY if n > 1 else 0) + _own(c, done + rem, lpc) + swa_cost(c)
             kv_budget = max(0, int(room - own_cost))
-            kv_need = _max_over_ranks(scheduler, getattr(kt_kv_vmm, "prompt_rows_need", lambda t, p=None: 0)(
-                rem, getattr(req, "prefix_indices", None)))
-            idle = max(0, -_max_over_ranks(scheduler, -getattr(kt_kv_vmm, "prompt_rows_idle", lambda: 0)()))
+            kv_need = (kv_asked_after if kv_asked_after is not None else
+                       _max_over_ranks(scheduler, getattr(kt_kv_vmm, "prompt_rows_need", lambda t, p=None: 0)(
+                           rem, getattr(req, "prefix_indices", None))))
             kv_need = max(0, min(kv_need, kv_budget + idle))
             if kv_need and kt_lend.STATE.get("phase") == "prefill":
                 left = int(kt_lend.STATE.get("dec_free", 0) or 0) + kt_lend.hot_standing() - kt_kv_vmm.margin_standing() - int(
                     kt_lend.STATE.get("rows_in_window", 0) or 0)
                 kv_need = max(0, min(kv_need, -_max_over_ranks(scheduler, -left) + idle))
             elif kv_need:
-                kv_need = max(0, min(kv_need, -_max_over_ranks(scheduler, -kt_kv_vmm.prompt_rows_room()) + idle))
+                now = max(0, min(kv_need, -_max_over_ranks(scheduler, -kt_kv_vmm.prompt_rows_room()) + idle))
+                kv_later, kv_need = kv_need - now, now
         ROWS_UP.add(req.rid)
         if kv_later > 0 and n > 1:
             ROWS_LATER[req.rid] = [kv_later, 2]
