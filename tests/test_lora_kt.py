@@ -458,6 +458,50 @@ class TestLoraKt(unittest.TestCase):
         self.assertIs(backend.lm_head_batch_info, lm_bi)
         self.assertIs(backend.lm_head_pass_batch_infos, lm_pass)
 
+    @unittest.skipIf(importlib.util.find_spec("torch") is None, "torch not installed")
+    def test_pack_p12_bf16_matrix_bit_exact_and_escape_limit(self):
+        import torch
+
+        torch.manual_seed(0)
+        W = (torch.randn(16, 64) * 0.05).to(torch.bfloat16)
+        # Inject extreme exponents so escapes are exercised
+        W[0, 3] = torch.tensor(1e-20, dtype=torch.bfloat16)
+        W[7, 29] = torch.tensor(-1e20, dtype=torch.bfloat16)
+
+        for by_col in (False, True):
+            packed = lora_kt.pack_p12_bf16_matrix(W, by_col=by_col, max_esc=64)
+            self.assertIsNotNone(packed)
+            sm, ex, lut_pair, ptr, esc_idx, esc_val, esc_cnt = packed
+            self.assertGreaterEqual(esc_cnt, 1)
+            lut_bytes = int(lut_pair[0].item()).to_bytes(8, "little", signed=True) + int(
+                lut_pair[1].item()
+            ).to_bytes(8, "little", signed=True)
+            # Reconstruct every element bit-exactly (zero-normalized)
+            R, C = W.shape
+            recon = torch.zeros((R, C), dtype=torch.float32)
+            for r in range(R):
+                for c in range(C):
+                    b = int(sm[r, c].item())
+                    eb = int(ex[r, c >> 1].item())
+                    code = (eb >> 4) if (c & 1) else (eb & 0xF)
+                    if code < 15:
+                        e = lut_bytes[code]
+                        bits = ((b & 0x80) << 8) | (e << 7) | (b & 0x7F)
+                        val = torch.tensor([bits], dtype=torch.uint16).view(torch.bfloat16).float().item()
+                        recon[r, c] = val
+            if not by_col:
+                for r in range(R):
+                    for i in range(int(ptr[r].item()), int(ptr[r + 1].item())):
+                        recon[r, int(esc_idx[i].item())] = float(esc_val[i].item())
+            else:
+                for c in range(C):
+                    for i in range(int(ptr[c].item()), int(ptr[c + 1].item())):
+                        recon[int(esc_idx[i].item()), c] = float(esc_val[i].item())
+            self.assertTrue(torch.equal(recon.to(torch.bfloat16), W))
+
+        # Tight max_esc returns None for graceful fallback
+        self.assertIsNone(lora_kt.pack_p12_bf16_matrix(W, by_col=False, max_esc=0))
+
 
 if __name__ == "__main__":
     unittest.main()

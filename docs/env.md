@@ -6,7 +6,7 @@ The launcher sets what a run needs. A variable here is a switch for a measuremen
 
 Default is the value the code falls back to. A dash means the code only checks whether it is set, or takes the default from elsewhere.
 
-333 names.
+334 names.
 
 ## KT_
 
@@ -213,6 +213,7 @@ Default is the value the code falls back to. A dash means the code only checks w
 | `KT_NVFP4_DECODE_G2` | `"16,4"` | kt_nvfp4_decode.py |
 | `KT_NVFP4_DECODE_ROWS` | `"4"` | kt_nvfp4_decode.py |
 | `KT_NVFP4_STREAM_W16` | `"0"` | kt_stream_prefill_nvfp4.py |
+| `KT_P12_LORA` | `"1"` | lora_kt.py |
 | `KT_PLAN_NODE_NEED` | `""` | kt_lend.py, kt_prefill_plan.py |
 | `KT_PREFILL_KV_LEND` | `"0"` | kt_kv_prefill_lend.py |
 | `KT_PREFILL_KV_LEND_CHECK` | `"0"` | kt_kv_prefill_lend.py |
@@ -344,7 +345,7 @@ Default is the value the code falls back to. A dash means the code only checks w
 | `YUZURI_P12` | - | p12_runtime.py |
 | `YUZURI_P12_LIB` | - | p12_runtime.py |
 | `YUZURI_PACKAGE` | `"0"` | _boot.py, check-hooks.py |
-| `YUZURI_PARK` | - | kt_park.py, park.py, serve.py |
+| `YUZURI_PARK` | - | kt_park.py, lora_kt.py, park.py, serve.py |
 | `YUZURI_PARK_LIST` | - | kt_park.py |
 | `YUZURI_RUN_DIR` | - | _features.py |
 

@@ -24,6 +24,7 @@ Flash-Next) takes its text model's, when the text model defines one; with KT or 
 from __future__ import annotations
 
 import contextlib
+import ctypes
 import glob
 import json
 import math
@@ -40,6 +41,7 @@ REPLACES = [
     "srt/lora/lora_manager.py",
     "srt/lora/mem_pool.py",
     "srt/lora/utils.py",
+    "srt/lora/layers.py",
     "srt/layers/attention/deepseek_v4_backend.py",
 ]
 
@@ -622,6 +624,259 @@ def without(model, cls):
         model.__dict__.pop("named_modules", None)
 
 
+_P12_LORA_LIB = [False]  # False = uninitialized, None = unavailable, CDLL = loaded
+_P12_LORA_Y_MID = {}  # (device_index, rows_a) -> static float32[8, rows_a]
+_P12_LORA_MAX_M = 8
+
+
+def _p12_lora_enabled() -> bool:
+    return os.environ.get("KT_P12_LORA", "1") == "1"
+
+
+def _load_p12_lora_lib():
+    if _P12_LORA_LIB[0] is not False:
+        return _P12_LORA_LIB[0]
+    if not _p12_lora_enabled():
+        _P12_LORA_LIB[0] = None
+        return None
+    here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    so = os.path.join(here, "tree", "srt", "layers", "quantization", "libyuzuri_p12.so")
+    if not os.path.isfile(so):
+        _P12_LORA_LIB[0] = None
+        return None
+    try:
+        lib = ctypes.CDLL(so)
+        if not (hasattr(lib, "p12_lora_shrink_bf16") and hasattr(lib, "p12_lora_expand_add_bf16")):
+            _P12_LORA_LIB[0] = None
+            return None
+        lib.p12_lora_shrink_bf16.argtypes = [ctypes.c_void_p] * 10 + [ctypes.c_int] * 5 + [ctypes.c_void_p]
+        lib.p12_lora_shrink_bf16.restype = None
+        lib.p12_lora_expand_add_bf16.argtypes = [ctypes.c_void_p] * 11 + [ctypes.c_int] * 6 + [ctypes.c_void_p]
+        lib.p12_lora_expand_add_bf16.restype = None
+        _P12_LORA_LIB[0] = lib
+        return lib
+    except OSError:
+        _P12_LORA_LIB[0] = None
+        return None
+
+
+def pack_p12_bf16_matrix(W_bf16, *, by_col: bool = False, max_esc: int | None = None):
+    """Pack a 2D BF16 matrix [R, C] (even C) into canonical p12-lut + CSR escape tensors on CPU.
+
+    When by_col=False, escapes are grouped by row (for A [rows_a, K]).
+    When by_col=True, escapes are grouped by column (for transposed B_T [max_r, N]).
+    Returns (sm, ex, lut_pair, ptr, esc_idx, esc_val, esc_count), or None if esc_count > max_esc.
+    """
+    import torch
+
+    W_cpu = W_bf16.detach().to(device="cpu", dtype=torch.bfloat16).contiguous()
+    R, C = W_cpu.shape
+    u16 = W_cpu.view(torch.uint16).to(torch.int32)
+    exp = (u16 >> 7) & 0xFF
+    cnt = torch.bincount(exp.reshape(-1), minlength=256)
+    top15 = cnt.topk(15).indices.tolist()
+    lut_bytes = bytes(top15 + [0])
+    lut_lo = int.from_bytes(lut_bytes[:8], "little", signed=True)
+    lut_hi = int.from_bytes(lut_bytes[8:], "little", signed=True)
+
+    inv = torch.full((256,), 15, dtype=torch.int32)
+    for idx, e in enumerate(top15):
+        inv[e] = idx
+    code = inv[exp]
+    sm = (((u16 >> 8) & 0x80) | (u16 & 0x7F)).to(torch.uint8)
+    ex = ((code[:, 0::2] & 0xF) | ((code[:, 1::2] & 0xF) << 4)).to(torch.uint8)
+    esc_mask = code == 15
+    if not by_col:
+        r_idx, c_idx = esc_mask.nonzero(as_tuple=True)
+        esc_count = int(r_idx.numel())
+        if max_esc is not None and esc_count > max_esc:
+            return None
+        ptr = torch.zeros(R + 1, dtype=torch.int32)
+        if esc_count:
+            ptr[1:] = torch.cumsum(torch.bincount(r_idx, minlength=R), dim=0)
+        esc_idx = c_idx.to(torch.int32)
+        esc_val = W_cpu[r_idx, c_idx].float()
+    else:
+        c_idx, k_idx = esc_mask.T.nonzero(as_tuple=True)
+        esc_count = int(c_idx.numel())
+        if max_esc is not None and esc_count > max_esc:
+            return None
+        ptr = torch.zeros(C + 1, dtype=torch.int32)
+        if esc_count:
+            ptr[1:] = torch.cumsum(torch.bincount(c_idx, minlength=C), dim=0)
+        esc_idx = k_idx.to(torch.int32)
+        esc_val = W_cpu[k_idx, c_idx].float()
+    lut_pair = torch.tensor([lut_lo, lut_hi], dtype=torch.int64)
+    return sm, ex, lut_pair, ptr, esc_idx, esc_val, esc_count
+
+
+def _maybe_park_buffers():
+    if os.environ.get("YUZURI_PARK") == "1":
+        try:
+            from sglang.srt.layers.moe import kt_park
+
+            return kt_park.buffers()
+        except Exception:
+            pass
+    return contextlib.nullcontext()
+
+
+def _alloc_p12_lora_state(A_buf, B_buf):
+    """Allocate static CUDA-graph-safe p12-lut buffers mirroring [S, rows_a, K] and [S, N, max_r]."""
+    import torch
+
+    if A_buf is None or B_buf is None or A_buf.dim() != 3 or B_buf.dim() != 3:
+        return None
+    if A_buf.dtype != torch.bfloat16 or B_buf.dtype != torch.bfloat16:
+        return None
+    if not A_buf.is_cuda or not B_buf.is_cuda:
+        return None
+    S, rows_a, K = A_buf.shape
+    Sb, N, max_r = B_buf.shape
+    if S != Sb or max_r <= 0 or (rows_a % max_r) != 0:
+        return None
+    n_slices = rows_a // max_r
+    if n_slices not in (1, 2) or (K & 3) != 0 or (N & 3) != 0:
+        return None
+    dev = A_buf.device
+    max_esc_a = max(256, (rows_a * K) // 64)
+    max_esc_b = max(256, (max_r * N) // 64)
+    with _maybe_park_buffers():
+        state = {
+            "S": S,
+            "rows_a": rows_a,
+            "K": K,
+            "N": N,
+            "max_r": max_r,
+            "n_slices": n_slices,
+            "max_esc_a": max_esc_a,
+            "max_esc_b": max_esc_b,
+            "a_sm": torch.zeros((S, rows_a, K), dtype=torch.uint8, device=dev),
+            "a_ex": torch.zeros((S, rows_a, K >> 1), dtype=torch.uint8, device=dev),
+            "a_lut": torch.zeros((S, 2), dtype=torch.int64, device=dev),
+            "a_rp": torch.zeros((S, rows_a + 1), dtype=torch.int32, device=dev),
+            "a_ec": torch.zeros((S, max_esc_a), dtype=torch.int32, device=dev),
+            "a_ev": torch.zeros((S, max_esc_a), dtype=torch.float32, device=dev),
+            "b_sm": torch.zeros((S, max_r, N), dtype=torch.uint8, device=dev),
+            "b_ex": torch.zeros((S, max_r, N >> 1), dtype=torch.uint8, device=dev),
+            "b_lut": torch.zeros((S, 2), dtype=torch.int64, device=dev),
+            "b_cp": torch.zeros((S, N + 1), dtype=torch.int32, device=dev),
+            "b_ek": torch.zeros((S, max_esc_b), dtype=torch.int32, device=dev),
+            "b_ev": torch.zeros((S, max_esc_b), dtype=torch.float32, device=dev),
+            "valid": [True] * S,
+        }
+    return state
+
+
+def _pack_slot_into_p12_state(state: dict, slot: int, A_slot, B_slot) -> None:
+    if state is None or slot < 0 or slot >= state["S"]:
+        return
+    pa = pack_p12_bf16_matrix(A_slot, by_col=False, max_esc=state["max_esc_a"])
+    pb = pack_p12_bf16_matrix(B_slot.transpose(0, 1).contiguous(), by_col=True, max_esc=state["max_esc_b"])
+    if pa is None or pb is None:
+        state["valid"][slot] = False
+        return
+    a_sm, a_ex, a_lut, a_rp, a_ec, a_ev, a_cnt = pa
+    b_sm, b_ex, b_lut, b_cp, b_ek, b_ev, b_cnt = pb
+    state["a_sm"][slot].copy_(a_sm, non_blocking=True)
+    state["a_ex"][slot].copy_(a_ex, non_blocking=True)
+    state["a_lut"][slot].copy_(a_lut, non_blocking=True)
+    state["a_rp"][slot].copy_(a_rp, non_blocking=True)
+    if a_cnt:
+        state["a_ec"][slot, :a_cnt].copy_(a_ec, non_blocking=True)
+        state["a_ev"][slot, :a_cnt].copy_(a_ev, non_blocking=True)
+    state["b_sm"][slot].copy_(b_sm, non_blocking=True)
+    state["b_ex"][slot].copy_(b_ex, non_blocking=True)
+    state["b_lut"][slot].copy_(b_lut, non_blocking=True)
+    state["b_cp"][slot].copy_(b_cp, non_blocking=True)
+    if b_cnt:
+        state["b_ek"][slot, :b_cnt].copy_(b_ek, non_blocking=True)
+        state["b_ev"][slot, :b_cnt].copy_(b_ev, non_blocking=True)
+    state["valid"][slot] = True
+
+
+def _run_p12_lora_decode(layer, base_output, x, first_output_dim: int):
+    """Run p12-lut LoRA shrink + expand-add in-place for M <= 8 decode batches (CUDA-graph safe)."""
+    import torch
+
+    state = getattr(layer, "_yuzuri_p12_lora", None)
+    if state is None or not all(state["valid"]):
+        return None
+    if (
+        not isinstance(x, torch.Tensor)
+        or not isinstance(base_output, torch.Tensor)
+        or x.dim() != 2
+        or base_output.dim() != 2
+        or x.dtype != torch.bfloat16
+        or base_output.dtype != torch.bfloat16
+        or not x.is_contiguous()
+        or not base_output.is_contiguous()
+    ):
+        return None
+    M = x.shape[0]
+    if M <= 0 or M > _P12_LORA_MAX_M or x.shape[1] != state["K"] or base_output.shape[1] != state["N"]:
+        return None
+    if (first_output_dim & 3) != 0:
+        return None
+    bi = layer.lora_backend.get_batch_info()
+    if bi is None:
+        return None
+    wi = getattr(bi, "req_weight_indices", None)
+    if wi is None or getattr(bi, "bs", 0) != M:
+        return None
+    lib = _load_p12_lora_lib()
+    if lib is None:
+        return None
+
+    key = (x.device.index, state["rows_a"])
+    y_mid = _P12_LORA_Y_MID.get(key)
+    if y_mid is None:
+        with _maybe_park_buffers():
+            y_mid = torch.zeros((_P12_LORA_MAX_M, state["rows_a"]), dtype=torch.float32, device=x.device)
+        _P12_LORA_Y_MID[key] = y_mid
+
+    stream = torch.cuda.current_stream(x.device).cuda_stream
+    lib.p12_lora_shrink_bf16(
+        x.data_ptr(),
+        state["a_sm"].data_ptr(),
+        state["a_ex"].data_ptr(),
+        state["a_lut"].data_ptr(),
+        state["a_rp"].data_ptr(),
+        state["a_ec"].data_ptr(),
+        state["a_ev"].data_ptr(),
+        wi.data_ptr(),
+        bi.lora_ranks.data_ptr(),
+        y_mid.data_ptr(),
+        M,
+        state["rows_a"],
+        state["K"],
+        state["max_r"],
+        state["max_esc_a"],
+        stream,
+    )
+    lib.p12_lora_expand_add_bf16(
+        y_mid.data_ptr(),
+        state["b_sm"].data_ptr(),
+        state["b_ex"].data_ptr(),
+        state["b_lut"].data_ptr(),
+        state["b_cp"].data_ptr(),
+        state["b_ek"].data_ptr(),
+        state["b_ev"].data_ptr(),
+        wi.data_ptr(),
+        bi.lora_ranks.data_ptr(),
+        bi.scalings.data_ptr(),
+        base_output.data_ptr(),
+        M,
+        state["N"],
+        state["rows_a"],
+        state["max_r"],
+        first_output_dim,
+        state["max_esc_b"],
+        stream,
+    )
+    return base_output
+
+
 def _install_pool(m):
     def make(orig):
         def _has_moe_module(base_model):
@@ -630,6 +885,88 @@ def _install_pool(m):
         return _has_moe_module
 
     wrap(m.LoRAMemoryPool, "_has_moe_module", ["base_model"], make)
+
+    def make_load(orig):
+        def load_lora_weight_to_buffer(
+            self,
+            uid,
+            buffer_id,
+            lora_adapter,
+            lora_modules,
+            lora_embed_tokens_module,
+            lora_lm_head_module,
+        ):
+            got = orig(
+                self,
+                uid,
+                buffer_id,
+                lora_adapter,
+                lora_modules,
+                lora_embed_tokens_module,
+                lora_lm_head_module,
+            )
+            if uid is not None and _load_p12_lora_lib() is not None and lora_modules:
+                for layer_mods in lora_modules:
+                    for lora_mod in layer_mods.values():
+                        state = getattr(lora_mod, "_yuzuri_p12_lora", None)
+                        if state is None:
+                            continue
+                        _pack_slot_into_p12_state(state, buffer_id, lora_mod.A_buffer[buffer_id], lora_mod.B_buffer[buffer_id])
+            return got
+
+        return load_lora_weight_to_buffer
+
+    if hasattr(m.LoRAMemoryPool, "load_lora_weight_to_buffer"):
+        wrap(
+            m.LoRAMemoryPool,
+            "load_lora_weight_to_buffer",
+            [
+                "self",
+                "uid",
+                "buffer_id",
+                "lora_adapter",
+                "lora_modules",
+                "lora_embed_tokens_module",
+                "lora_lm_head_module",
+            ],
+            make_load,
+        )
+
+
+def _install_layers(m):
+    def _wrap_layer(cls_name: str, first_dim_fn):
+        cls = getattr(m, cls_name, None)
+        if cls is None:
+            return
+
+        def make_set(orig):
+            def set_lora_info(self, A_buffer, B_buffer):
+                got = orig(self, A_buffer, B_buffer)
+                if _load_p12_lora_lib() is not None:
+                    self._yuzuri_p12_lora = _alloc_p12_lora_state(A_buffer, B_buffer)
+                return got
+
+            return set_lora_info
+
+        def make_apply(orig):
+            def apply_lora(self, base_output, x):
+                got = _run_p12_lora_decode(self, base_output, x, first_dim_fn(self))
+                if got is not None:
+                    return got
+                return orig(self, base_output, x)
+
+            return apply_lora
+
+        wrap(cls, "set_lora_info", ["self", "A_buffer", "B_buffer"], make_set)
+        wrap(cls, "apply_lora", ["self", "base_output", "x"], make_apply)
+
+    _wrap_layer("ReplicatedLinearWithLoRA", lambda self: int(getattr(self, "first_output_dim", 0) or 0))
+    _wrap_layer("ColumnParallelLinearWithLoRA", lambda self: 0)
+    _wrap_layer(
+        "MergedColumnParallelLinearWithLoRA",
+        lambda self: int(self.base_layer.output_partition_sizes[0]) if self._get_lora_n_slices() == 2 else 0,
+    )
+    _wrap_layer("RowParallelLinearWithLoRA", lambda self: 0)
 
 
 def _install_dsv4_tail(m):
@@ -670,4 +1007,5 @@ after_import("sglang.srt.lora.utils", _install_utils)
 after_import("sglang.srt.lora.lora", _install_lora)
 after_import("sglang.srt.lora.lora_manager", _install_manager)
 after_import("sglang.srt.lora.mem_pool", _install_pool)
+after_import("sglang.srt.lora.layers", _install_layers)
 after_import("sglang.srt.layers.attention.deepseek_v4_backend", _install_dsv4_tail)
