@@ -297,6 +297,119 @@ class TestLoraKt(unittest.TestCase):
         res = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=60)
         self.assertEqual(res.returncode, 0, msg=f"stdout={res.stdout}\nstderr={res.stderr}")
 
+    def test_dsv41_targets_and_hidden_dims(self):
+        targets = [
+            "engram.wkv",
+            "self_attn.wkv",
+            "self_attn.wo_b",
+            "self_attn.wq_a",
+            "self_attn.wq_b",
+            "shared_experts.w1",
+            "shared_experts.w2",
+            "shared_experts.w3",
+        ]
+        self.assertEqual(
+            set(lora_kt.normalize_dsv41_targets(targets, fuse_wqa_wkv=True)),
+            {"engram.wkv", "self_attn.wqkv_a", "self_attn.wq_b", "self_attn.wo_b", "gate_up_proj", "down_proj"},
+        )
+        self.assertEqual(
+            set(lora_kt.normalize_dsv41_targets(targets, fuse_wqa_wkv=False)),
+            {"engram.wkv", "self_attn.wq_a", "self_attn.wkv", "self_attn.wq_b", "self_attn.wo_b", "gate_up_proj", "down_proj"},
+        )
+        # shared_experts must never be classified as routed experts
+        self.assertEqual(
+            lora_kt.routed_of([
+                "base_model.model.model.layers.0.mlp.shared_experts.w1.lora_A.weight",
+                "base_model.model.model.layers.1.engram.wkv.lora_B.weight",
+            ]),
+            [],
+        )
+        cfg = types.SimpleNamespace(
+            model_type="deepseek_v41_text",
+            hidden_size=5120,
+            q_lora_rank=1280,
+            head_dim=512,
+            num_attention_heads=64,
+            o_groups=8,
+            o_lora_rank=1024,
+            engram_max_ngram_size=4,
+            engram_n_heads=8,
+            engram_head_dim=256,
+            hc_mult=4,
+            moe_intermediate_size=2304,
+            n_shared_experts=1,
+        )
+        self.assertEqual(lora_kt.dsv41_hidden_dim("self_attn.wqkv_a", cfg), (5120, 1792))
+        self.assertEqual(lora_kt.dsv41_hidden_dim("self_attn.wq_a", cfg), (5120, 1280))
+        self.assertEqual(lora_kt.dsv41_hidden_dim("self_attn.wkv", cfg), (5120, 512))
+        self.assertEqual(lora_kt.dsv41_hidden_dim("self_attn.wq_b", cfg), (1280, 32768))
+        self.assertEqual(lora_kt.dsv41_hidden_dim("self_attn.wo_b", cfg), (8192, 5120))
+        self.assertEqual(lora_kt.dsv41_hidden_dim("engram.wkv", cfg), (6144, 25600))
+        self.assertEqual(lora_kt.dsv41_hidden_dim("gate_up_proj", cfg), (5120, 4608))
+        self.assertEqual(lora_kt.dsv41_hidden_dim("down_proj", cfg), (2304, 5120))
+
+    @unittest.skipIf(importlib.util.find_spec("torch") is None, "torch not installed")
+    def test_normalize_dsv41_wqa_wkv_weights_mathematical_equivalence(self):
+        import torch
+
+        torch.manual_seed(7)
+        r, hidden, q_rank, h_dim = 4, 16, 12, 8
+        a_q = torch.randn(r, hidden)
+        b_q = torch.randn(q_rank, r)
+        a_kv = torch.randn(r, hidden)
+        b_kv = torch.randn(h_dim, r)
+        a_eng = torch.randn(r, 24)
+        b_eng = torch.randn(32, r)
+
+        weights = {
+            "base_model.model.model.layers.1.self_attn.wq_a.lora_A.weight": a_q.clone(),
+            "base_model.model.model.layers.1.self_attn.wq_a.lora_B.weight": b_q.clone(),
+            "base_model.model.model.layers.1.self_attn.wkv.lora_A.weight": a_kv.clone(),
+            "base_model.model.model.layers.1.self_attn.wkv.lora_B.weight": b_kv.clone(),
+            "base_model.model.model.layers.1.engram.wkv.lora_A.weight": a_eng.clone(),
+            "base_model.model.model.layers.1.engram.wkv.lora_B.weight": b_eng.clone(),
+        }
+        lora_kt.normalize_dsv41_wqa_wkv_weights(weights, q_lora_rank=q_rank, head_dim=h_dim, fuse=True)
+
+        # engram.wkv must stay completely untouched!
+        self.assertIn("base_model.model.model.layers.1.engram.wkv.lora_A.weight", weights)
+        self.assertIn("base_model.model.model.layers.1.engram.wkv.lora_B.weight", weights)
+        a_key = "base_model.model.model.layers.1.self_attn.wqkv_a.lora_A.weight"
+        b_key = "base_model.model.model.layers.1.self_attn.wqkv_a.lora_B.weight"
+        self.assertIn(a_key, weights)
+        self.assertIn(b_key, weights)
+        self.assertEqual(tuple(weights[a_key].shape), (2 * r, hidden))
+        self.assertEqual(tuple(weights[b_key].shape), (q_rank + h_dim, r))
+
+        # 2-slice ReplicatedLinearWithLoRA forward equivalence
+        x = torch.randn(5, hidden)
+        expected = torch.cat([x @ a_q.T @ b_q.T, x @ a_kv.T @ b_kv.T], dim=-1)
+        a0, a1 = weights[a_key].split(r, dim=0)
+        b0, b1 = weights[b_key].split([q_rank, h_dim], dim=0)
+        got = torch.cat([x @ a0.T @ b0.T, x @ a1.T @ b1.T], dim=-1)
+        self.assertTrue(torch.allclose(got, expected, atol=1e-5))
+
+    def test_configure_dsv41_lora_modules_and_wrapper_attr_mirror(self):
+        base = types.SimpleNamespace(
+            _parameters={},
+            reduce_results=True,
+            use_decode_attn_tp=False,
+            quant_method="fp8_method",
+            deepgemm_mxfp8_input=True,
+        )
+        wrapper = types.SimpleNamespace(base_layer=base, _parameters={}, first_output_dim=0)
+        fake_model = types.SimpleNamespace(modules=lambda: [wrapper])
+        manager = types.SimpleNamespace(
+            base_hf_config=types.SimpleNamespace(q_lora_rank=1280),
+            lora_modules=[{"model.layers.0.self_attn.wqkv_a": wrapper}],
+        )
+        lora_kt._configure_dsv41_lora_modules(manager)
+        lora_kt.mirror_wrapped_params(fake_model)
+        self.assertEqual(wrapper.first_output_dim, 1280)
+        self.assertTrue(wrapper.reduce_results)
+        self.assertEqual(wrapper.quant_method, "fp8_method")
+        self.assertFalse(wrapper.deepgemm_mxfp8_input)
+
 
 if __name__ == "__main__":
     unittest.main()

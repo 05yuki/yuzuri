@@ -43,6 +43,20 @@ REPLACES = [
 _ROUTED = re.compile(r"(^|\.)experts(\.|$)")  # mlp.experts.17.gate_proj, mlp.experts.gate_up_proj; not shared_expert(s)
 _PART = re.compile(r"\.lora_(A|B|embedding_A|embedding_B)(\.|$)")
 _GDN_QKVZ_PARTS = frozenset({"in_proj_qkv", "in_proj_z", "in_proj_q", "in_proj_k", "in_proj_v"})
+_DSV41_QUALIFIED_TARGETS = frozenset(
+    {"self_attn.wqkv_a", "self_attn.wq_a", "self_attn.wkv", "self_attn.wq_b", "self_attn.wo_b", "engram.wkv"}
+)
+_DSV41_REPLICATED = frozenset({"self_attn.wqkv_a", "self_attn.wq_a", "self_attn.wkv", "engram.wkv"})
+_DSV41_ROW_PARALLEL = frozenset({"self_attn.wo_b"})
+_DSV41_ATTN_TP = frozenset({"self_attn.wq_b", "self_attn.wo_b"})
+_DSV41_MODEL_TYPES = frozenset({"deepseek_v4", "deepseek_v41", "deepseek_v41_text"})
+_MIRRORED_WRAPPER_ATTRS = (
+    "reduce_results",
+    "use_decode_attn_tp",
+    "quant_method",
+    "block_fp8_mxfp8_ready",
+    "weight_scale_inv",
+)
 
 
 def safetensors_names(path: str) -> list:
@@ -77,6 +91,123 @@ def normalize_gdn_qkvz_targets(targets: set) -> set:
     if targets & _GDN_QKVZ_PARTS:
         return (targets - _GDN_QKVZ_PARTS) | {"in_proj_qkvz"}
     return targets
+
+
+def _dsv41_fuse_wqa_wkv() -> bool:
+    return os.environ.get("SGLANG_OPT_FUSE_WQA_WKV", "1") != "0"
+
+
+def normalize_dsv41_targets(target_modules, fuse_wqa_wkv: bool | None = None):
+    """Pre-normalize DeepSeek-V4.1 Phase 1 Dense-LoRA target names before SGLang's leaf mapping.
+
+    - Preserves qualified names (self_attn.wq_b, self_attn.wo_b, engram.wkv, self_attn.wqkv_a / wq_a / wkv)
+      so self_attn.wq_b is never collapsed into indexer.wq_b and self_attn.wkv never collides with engram.wkv.
+    - Maps shared_experts.w1 / w3 -> gate_up_proj and shared_experts.w2 -> down_proj.
+    - Maps self_attn.wq_a / self_attn.wkv -> self_attn.wqkv_a when fuse_wqa_wkv is enabled.
+    """
+    if isinstance(target_modules, str):
+        return target_modules
+    fuse = _dsv41_fuse_wqa_wkv() if fuse_wqa_wkv is None else bool(fuse_wqa_wkv)
+    out = []
+    for name in target_modules:
+        qual = ".".join(name.split(".")[-2:])
+        leaf = name.split(".")[-1]
+        if qual in ("self_attn.wq_a", "self_attn.wkv"):
+            out.append("self_attn.wqkv_a" if fuse else qual)
+        elif qual in _DSV41_QUALIFIED_TARGETS:
+            out.append(qual)
+        elif qual in ("shared_experts.w1", "shared_experts.w3") or leaf in ("w1", "w3"):
+            out.append("gate_up_proj")
+        elif qual == "shared_experts.w2" or leaf == "w2":
+            out.append("down_proj")
+        else:
+            out.append(name)
+    return out
+
+
+def dsv41_hidden_dim(module_name: str, config) -> tuple[int, int] | None:
+    """Return (in_dim, out_dim) for DeepSeek-V4 / V4.1 Dense-LoRA modules, or None if not applicable."""
+    cfg = config.get_text_config() if hasattr(config, "get_text_config") else config
+    hidden = getattr(cfg, "hidden_size", None)
+    if not isinstance(hidden, int) or hidden <= 0:
+        return None
+    if module_name == "self_attn.wqkv_a":
+        return hidden, int(cfg.q_lora_rank) + int(cfg.head_dim)
+    if module_name == "self_attn.wq_a":
+        return hidden, int(cfg.q_lora_rank)
+    if module_name == "self_attn.wkv":
+        return hidden, int(cfg.head_dim)
+    if module_name == "self_attn.wq_b":
+        return int(cfg.q_lora_rank), int(cfg.num_attention_heads) * int(cfg.head_dim)
+    if module_name == "self_attn.wo_b":
+        return int(cfg.o_groups) * int(cfg.o_lora_rank), hidden
+    if module_name == "engram.wkv":
+        n_cols = (int(cfg.engram_max_ngram_size) - 1) * int(cfg.engram_n_heads)
+        return n_cols * int(cfg.engram_head_dim), hidden * (int(cfg.hc_mult) + 1)
+    mtype = getattr(cfg, "model_type", "")
+    if mtype in _DSV41_MODEL_TYPES and module_name in ("gate_up_proj", "down_proj"):
+        inter = int(cfg.moe_intermediate_size) * int(getattr(cfg, "n_shared_experts", 1) or 1)
+        return (hidden, inter * 2) if module_name == "gate_up_proj" else (inter, hidden)
+    return None
+
+
+def normalize_dsv41_wqa_wkv_weights(
+    weights: dict,
+    q_lora_rank: int | None = None,
+    head_dim: int | None = None,
+    fuse: bool | None = None,
+) -> None:
+    """Fuse self_attn.wq_a + self_attn.wkv LoRA weights into self_attn.wqkv_a (2-slice ReplicatedLinear).
+
+    Matches SGLang's ReplicatedLinearWithLoRA with first_output_dim = q_lora_rank:
+      - lora_A shape: [2 * r, hidden] -> cat([A_wq_a, A_wkv], dim=-2)
+      - lora_B shape: [q_lora_rank + head_dim, r] -> cat([B_wq_a, B_wkv], dim=-2)
+    Strictly matches '.self_attn.wkv.' so 'engram.wkv' is never touched.
+    """
+    if not (_dsv41_fuse_wqa_wkv() if fuse is None else bool(fuse)):
+        return
+    import torch
+
+    for weight_name in list(weights.keys()):
+        if weight_name not in weights or ".self_attn.wq_a." not in weight_name:
+            continue
+        wkv_name = weight_name.replace(".self_attn.wq_a.", ".self_attn.wkv.", 1)
+        fused_name = weight_name.replace(".self_attn.wq_a.", ".self_attn.wqkv_a.", 1)
+        qa_w = weights.pop(weight_name)
+        kv_w = weights.pop(wkv_name, None)
+        cat_dim = qa_w.dim() - 2
+        if "lora_A" in weight_name:
+            if kv_w is None:
+                kv_w = torch.zeros_like(qa_w)
+            weights[fused_name] = torch.cat((qa_w, kv_w), dim=cat_dim)
+        else:
+            if kv_w is None:
+                if head_dim is None:
+                    raise ValueError(
+                        f"DSV4.1 adapter has {weight_name} without {wkv_name} and head_dim could not be inferred."
+                    )
+                kv_shape = list(qa_w.shape)
+                kv_shape[cat_dim] = head_dim
+                kv_w = torch.zeros(kv_shape, dtype=qa_w.dtype, device=qa_w.device)
+            weights[fused_name] = torch.cat((qa_w, kv_w), dim=cat_dim)
+
+    for weight_name in list(weights.keys()):
+        if weight_name not in weights or ".self_attn.wkv." not in weight_name:
+            continue
+        fused_name = weight_name.replace(".self_attn.wkv.", ".self_attn.wqkv_a.", 1)
+        kv_w = weights.pop(weight_name)
+        cat_dim = kv_w.dim() - 2
+        if "lora_A" in weight_name:
+            weights[fused_name] = torch.cat((torch.zeros_like(kv_w), kv_w), dim=cat_dim)
+        else:
+            if q_lora_rank is None:
+                raise ValueError(
+                    f"DSV4.1 adapter has {weight_name} without self_attn.wq_a and q_lora_rank could not be inferred."
+                )
+            qa_shape = list(kv_w.shape)
+            qa_shape[cat_dim] = q_lora_rank
+            qa_w = torch.zeros(qa_shape, dtype=kv_w.dtype, device=kv_w.device)
+            weights[fused_name] = torch.cat((qa_w, kv_w), dim=cat_dim)
 
 
 def rslora_scaling(lora_alpha: float, r: int, use_rslora: bool) -> float:
@@ -185,13 +316,56 @@ def _install_config(m):
 
 
 def _install_utils(m):
-    def make(orig):
+    if hasattr(m, "PRESERVED_LORA_TARGET_NAMES"):
+        m.PRESERVED_LORA_TARGET_NAMES = m.PRESERVED_LORA_TARGET_NAMES | _DSV41_QUALIFIED_TARGETS
+    if hasattr(m, "REPLICATED_LINEAR_LORA_NAMES"):
+        for k in sorted(_DSV41_REPLICATED):
+            if k not in m.REPLICATED_LINEAR_LORA_NAMES:
+                m.REPLICATED_LINEAR_LORA_NAMES.append(k)
+    if hasattr(m, "ROW_PARALLELISM_LINEAR_LORA_NAMES"):
+        for k in sorted(_DSV41_ROW_PARALLEL):
+            if k not in m.ROW_PARALLELISM_LINEAR_LORA_NAMES:
+                m.ROW_PARALLELISM_LINEAR_LORA_NAMES.append(k)
+    if hasattr(m, "ATTN_TP_LORA_MODULE_NAMES"):
+        m.ATTN_TP_LORA_MODULE_NAMES = m.ATTN_TP_LORA_MODULE_NAMES | _DSV41_ATTN_TP
+    if hasattr(m, "_KNOWN_LORA_TARGET_MODULES"):
+        m._KNOWN_LORA_TARGET_MODULES = m._KNOWN_LORA_TARGET_MODULES | _DSV41_QUALIFIED_TARGETS
+
+    def make_targets(orig):
         def get_normalized_target_modules(target_modules):
-            return normalize_gdn_qkvz_targets(orig(target_modules))
+            return normalize_gdn_qkvz_targets(orig(normalize_dsv41_targets(target_modules)))
 
         return get_normalized_target_modules
 
-    wrap(m, "get_normalized_target_modules", ["target_modules"], make)
+    wrap(m, "get_normalized_target_modules", ["target_modules"], make_targets)
+
+    if hasattr(m, "get_stacked_multiply"):
+        def make_stacked(orig):
+            def get_stacked_multiply(module_name, base_model=None):
+                if module_name == "self_attn.wqkv_a":
+                    return 2
+                return orig(module_name, base_model)
+
+            return get_stacked_multiply
+
+        wrap(m, "get_stacked_multiply", ["module_name", "base_model"], make_stacked)
+
+    if hasattr(m, "get_default_hidden_dim"):
+        def make_hidden(orig):
+            def get_default_hidden_dim(module_name, config, layer_idx, lora_added_vocab_size=0):
+                got = dsv41_hidden_dim(module_name, config)
+                if got is not None:
+                    return got
+                return orig(module_name, config, layer_idx, lora_added_vocab_size)
+
+            return get_default_hidden_dim
+
+        wrap(
+            m,
+            "get_default_hidden_dim",
+            ["module_name", "config", "layer_idx", "lora_added_vocab_size"],
+            make_hidden,
+        )
 
 
 def _install_lora(m):
@@ -216,6 +390,16 @@ def _install_lora(m):
             dims = _gdn_dims(self.base_hf_config)
             qkv_dim, z_dim = dims if dims is not None else (None, None)
             normalize_gdn_qkv_z_weights(weights, qkv_dim=qkv_dim, z_dim=z_dim)
+            cfg = (
+                self.base_hf_config.get_text_config()
+                if hasattr(self.base_hf_config, "get_text_config")
+                else self.base_hf_config
+            )
+            normalize_dsv41_wqa_wkv_weights(
+                weights,
+                q_lora_rank=getattr(cfg, "q_lora_rank", None),
+                head_dim=getattr(cfg, "head_dim", None),
+            )
 
         return _normalize_in_proj_qkvz
 
@@ -275,10 +459,12 @@ def _install_manager(m):
         def init_lora_modules(self):
             if not _kt():
                 got = orig(self)
+                _configure_dsv41_lora_modules(self)
                 mirror_wrapped_params(self.base_model)
                 return got
             with without(self.base_model, m.FusedMoE):
                 got = orig(self)
+            _configure_dsv41_lora_modules(self)
             mirror_wrapped_params(self.base_model)
             return got
 
@@ -287,11 +473,27 @@ def _install_manager(m):
     wrap(m.LoRAManager, "init_lora_modules", ["self"], make_modules, needs=("FusedMoE", "self.base_model.named_modules"))
 
 
+def _configure_dsv41_lora_modules(manager) -> None:
+    """Set first_output_dim on wrapped self_attn.wqkv_a modules for 2-slice ReplicatedLinearWithLoRA."""
+    cfg = getattr(manager, "base_hf_config", None)
+    if cfg is not None and hasattr(cfg, "get_text_config"):
+        cfg = cfg.get_text_config()
+    q_lora_rank = getattr(cfg, "q_lora_rank", None) or 0
+    if not q_lora_rank:
+        return
+    for layer_mods in getattr(manager, "lora_modules", ()) or ():
+        for mod_name, lora_mod in layer_mods.items():
+            if mod_name.endswith("self_attn.wqkv_a") and hasattr(lora_mod, "first_output_dim"):
+                lora_mod.first_output_dim = int(q_lora_rank)
+
+
 def mirror_wrapped_params(model) -> int:
-    """Mirror extra nn.Parameter attributes (e.g. p12_sm/p12_ex) from base_layer onto LoRA wrappers.
+    """Mirror extra nn.Parameter and runtime attributes from base_layer onto LoRA wrappers.
 
     BaseLayerWithLoRA mirrors weight and bias; mirroring any additional base_layer parameters preserves
-    module.get_parameter(...) paths recorded by kt_lend before LoRAManager wraps the layers.
+    module.get_parameter(...) paths recorded by kt_lend before LoRAManager wraps the layers, and
+    mirroring runtime attributes keeps model-specific checks (e.g. DeepSeek-V4.1 wo_b.reduce_results
+    and wq_b.quant_method) working while disabling deepgemm_mxfp8_input so LoRA receives BF16 inputs.
     """
     mirrored = 0
     for mod in model.modules():
@@ -302,6 +504,11 @@ def mirror_wrapped_params(model) -> int:
             if param is not None and pname not in mod._parameters and not hasattr(mod, pname):
                 mod._parameters[pname] = param
                 mirrored += 1
+        for attr in _MIRRORED_WRAPPER_ATTRS:
+            if hasattr(base, attr) and not hasattr(mod, attr):
+                setattr(mod, attr, getattr(base, attr))
+        if hasattr(base, "deepgemm_mxfp8_input"):
+            setattr(mod, "deepgemm_mxfp8_input", False)
     return mirrored
 
 

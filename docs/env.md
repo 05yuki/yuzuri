@@ -6,7 +6,7 @@ The launcher sets what a run needs. A variable here is a switch for a measuremen
 
 Default is the value the code falls back to. A dash means the code only checks whether it is set, or takes the default from elsewhere.
 
-332 names.
+333 names.
 
 ## KT_
 
@@ -317,6 +317,7 @@ Default is the value the code falls back to. A dash means the code only checks w
 | `SGLANG_MM_PROCESSOR_DEVICE` | - | mm_processor_device.py |
 | `SGLANG_MXFP4_MOE_FP32` | - | mxfp4_fp32.py |
 | `SGLANG_MXFP4_MOE_FP32_SYNC` | `"0"` | mxfp4_fp32_moe.py |
+| `SGLANG_OPT_FUSE_WQA_WKV` | `"1"` | lora_kt.py |
 | `SGLANG_P12_GEMV_MAX_M` | `"16"` | p12_runtime.py |
 | `SGLANG_P12_LINEAR` | - | p12_linear.py |
 | `SGLANG_P12_MIN_ELEMS` | `"131072"` | p12_linear.py |
