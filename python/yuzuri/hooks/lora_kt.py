@@ -21,6 +21,8 @@ The buffers are sized by the model's get_hidden_dim. A multimodal wrapper that h
 config-driven default that knows no attention output gate: qkv 3584 a rank where the weights are 6656 on a 2-GPU
 Flash-Next) takes its text model's, when the text model defines one; with KT or without.
 """
+from __future__ import annotations
+
 import contextlib
 import glob
 import json

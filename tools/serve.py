@@ -327,22 +327,51 @@ def redact_env(env: dict[str, str]) -> dict[str, str]:
 def auto_max_running_requests(plan: dict, cap: int = 4,
                               graph_step: int = 256 << 20,
                               headroom_min: int = 2 << 30,
-                              max_share: float = 0.15) -> int:
+                              max_share: float = 0.15,
+                              *,
+                              host_kv: bool = True,
+                              offload_graphs: bool = True,
+                              offload_mamba: bool = True,
+                              active_floor: int = 512 << 20) -> int:
     """Choose 1..cap concurrent requests from a single-request launch plan without hardcoding model names.
 
-    Requires full context KV to fit on the card (card_context >= context), keeps extra linear-attention state
-    slots + per-batch-size decode CUDA graphs (~256 MiB/graph) within max_share (15%) of left_for_hot so
-    single-request hot slots and prefill chunks do not regress, and leaves at least headroom_min (2 GiB).
+    When host KV (kv-vmm + host-kv) and multi-graph offload (KT_MULTI_GRAPH_OFFLOAD=1) are active, idle bs>=2
+    decode graphs and extra Mamba slots (KT_MAMBA_SLOT_OFFLOAD=1) stay in host RAM while kt_prefill_plan sizes
+    prefill chunks to live VRAM, so cap (4) is selected by default unless the card's total dynamic room
+    (left_for_hot + kv_pool) cannot hold the active restore footprint (one bs=n decode graph plus active linear
+    states). When host KV or graph offload is disabled, falls back to the static VRAM-only headroom budget.
     """
+    cap_n = max(1, int(cap))
+    terms = plan.get("terms") or {}
+    left_1 = float(plan.get("left_for_hot") or 0.0)
+    lin_1 = float(terms.get("linear_states") or 0.0)
+
+    if host_kv and offload_graphs:
+        if not offload_mamba and lin_1 > 0:
+            if left_1 <= float(headroom_min):
+                return 1
+            for n in range(cap_n, 1, -1):
+                extra = (n - 1) * lin_1
+                if extra <= left_1 * float(max_share) and left_1 - extra >= float(headroom_min):
+                    return n
+            return 1
+        kv_pool = terms.get("kv_pool")
+        if kv_pool is None:
+            return cap_n
+        dynamic_room = left_1 + float(kv_pool)
+        for n in range(cap_n, 1, -1):
+            active_need = float(graph_step) + (n - 1) * lin_1
+            if dynamic_room - active_need >= float(active_floor):
+                return n
+        return 1
+
     ctx = int(plan.get("context") or 0)
     card_ctx = int(plan.get("card_context") if plan.get("card_context") is not None else ctx)
     if ctx > 0 and card_ctx < ctx:
         return 1
-    left_1 = float(plan.get("left_for_hot") or 0.0)
     if left_1 <= float(headroom_min):
         return 1
-    lin_1 = float((plan.get("terms") or {}).get("linear_states") or 0.0)
-    for n in range(max(1, int(cap)), 1, -1):
+    for n in range(cap_n, 1, -1):
         extra = (n - 1) * (lin_1 + float(graph_step))
         if extra <= left_1 * float(max_share) and left_1 - extra >= float(headroom_min):
             return n
@@ -553,24 +582,41 @@ def main():
             c += ["--park"]
         return c
 
+    names_off = {f["name"] for f in feat_off}
+    host_kv_on = not (names_off & {"kv-vmm", "host-kv"})
+    extra_env = dict(kv.split("=", 1) for kv in a.env if "=" in kv)
+
+    def _flag_on(key: str, default: str = "1") -> bool:
+        val = extra_env.get(key, os.environ.get(key, str(prof.get("env", {}).get(key, default))))
+        return str(val) == "1"
+
+    offload_graphs_on = _flag_on("KT_MULTI_GRAPH_OFFLOAD", "1")
+    offload_mamba_on = host_kv_on and _flag_on("KT_MAMBA_SLOT_OFFLOAD", "1")
+
     plan = json.loads(sh(_build_plan_cmd(mamba_slots)))
     if plan.get("stop"):
         raise SystemExit(plan["stop"])
     if mrr_auto:
-        max_running_requests = auto_max_running_requests(plan, cap=4)
+        max_running_requests = auto_max_running_requests(
+            plan, cap=4,
+            host_kv=host_kv_on,
+            offload_graphs=offload_graphs_on,
+            offload_mamba=offload_mamba_on,
+        )
         lin_1 = (plan.get("terms") or {}).get("linear_states") or 0
-        print(f"  max_running_requests: {max_running_requests} (auto: left_for_hot "
-              f"{(plan.get('left_for_hot') or 0) / (1 << 30):.2f} GiB, "
+        print(f"  max_running_requests: {max_running_requests} (auto: host_kv={int(host_kv_on)}, "
+              f"offload_graphs={int(offload_graphs_on)}, offload_mamba={int(offload_mamba_on)}, "
+              f"left_for_hot {(plan.get('left_for_hot') or 0) / (1 << 30):.2f} GiB, "
               f"linear_states {lin_1 / (1 << 30):.2f} GiB/req, "
               f"card_context {plan.get('card_context')}/{plan.get('context')})")
         if max_running_requests > 1 and not a.mamba_slots and lin_1 > 0:
             mamba_slots = d["mamba_slots"] * max_running_requests
-            plan = json.loads(sh(_build_plan_cmd(mamba_slots)))
-            if plan.get("stop"):
-                raise SystemExit(plan["stop"])
+            if not offload_mamba_on:
+                plan = json.loads(sh(_build_plan_cmd(mamba_slots)))
+                if plan.get("stop"):
+                    raise SystemExit(plan["stop"])
     context = context_length = plan["context"]
     mem_fraction = plan["mem_fraction"]
-    names_off = {f["name"] for f in feat_off}
     if names_off & {"kv-vmm", "host-kv"}:
         # the pool at the context needs both: without them it is what the card holds, sized the way SGLang does
         context = context_length = plan["card_context"]

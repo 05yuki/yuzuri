@@ -152,7 +152,7 @@ Weights and scales stay in the checkpoint's native precision (NVFP4 runs W4A4 wh
 
 ## Concurrent requests
 
-By default, `serve.py` uses `--max-running-requests auto`, choosing 1 to 4 active requests from the card's VRAM headroom (full-context KV fit, extra linear-attention states and decode CUDA graphs within 15% of spare VRAM, and at least 2 GiB left for hot slots). Pass an explicit integer such as `--max-running-requests 1` or `--max-running-requests 4` to override it.
+By default, `serve.py` uses `--max-running-requests auto`. With host KV (`kv-vmm` + `host-kv`) and multi-graph / Mamba slot offload active, it defaults to 4 concurrent requests (stepping down only when the card's dynamic room cannot fit the active restore footprint) because idle `bs>=2` graphs and extra state slots live in host RAM while `kt_prefill_plan` sizes prefill chunks to live VRAM. When host KV or graph offload is disabled, it falls back to the static VRAM headroom budget (full-context KV fit, extra states and graphs within 15% of spare VRAM, and at least 2 GiB left). Pass an explicit integer such as `--max-running-requests 1` or `--max-running-requests 4` to override it.
 The server starts work as requests arrive, without waiting for a full batch.
 
 Yuzuri uses SGLang's prefill-first scheduling to favor aggregate throughput and shorten the time to finish a group of requests.

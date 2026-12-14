@@ -259,7 +259,7 @@ Expert placement can shift NLL by about 0.01 nats/token. Hold placement and hot 
 
 ## Concurrent requests
 
-`--max-running-requests N` limits the number of active requests for one model. The default is `auto`, which picks 1 to 4 from the launch plan's VRAM headroom (keeping extra linear-attention states and decode CUDA graphs within 15% of spare VRAM with at least 2 GiB left, and falling back to 1 when full-context KV does not fit on the card). Pass an explicit integer to override.
+`--max-running-requests N` limits the number of active requests for one model. The default is `auto`. When host KV (`kv-vmm` + `host-kv`) and multi-graph / Mamba slot offload are active, `auto` selects 4 concurrent requests by default (stepping down only if the card's total dynamic room cannot hold the active restore footprint of one `bs=N` decode graph plus active linear-attention states), since idle graphs and extra state slots are offloaded to host RAM and `kt_prefill_plan` dynamically sizes prefill chunks to live VRAM. When host KV or graph offload is disabled, it falls back to the static VRAM headroom budget (full-context KV fit, extra states and decode CUDA graphs within 15% of spare VRAM with at least 2 GiB left). Pass an explicit integer to override.
 For example, with a limit of four, a new prompt can join three decoding streams if there is enough capacity.
 The scheduler can pause the three streams, prefill the fourth prompt, then decode all four together.
 If all slots are occupied, another prompt normally waits for a slot to open.
