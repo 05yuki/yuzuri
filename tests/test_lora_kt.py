@@ -410,6 +410,52 @@ class TestLoraKt(unittest.TestCase):
         self.assertEqual(wrapper.quant_method, "fp8_method")
         self.assertFalse(wrapper.deepgemm_mxfp8_input)
 
+    def test_dsv41_late_layer_tail_rebind_and_restore(self):
+        full_bi = types.SimpleNamespace(use_cuda_graph=False, num_tokens=14080)
+        lm_bi = types.SimpleNamespace(tag="lm_full")
+        lm_pass = [types.SimpleNamespace(tag="lm_pass")]
+        backend = types.SimpleNamespace(
+            batch_info=full_bi,
+            lm_head_batch_info=lm_bi,
+            lm_head_pass_batch_infos=lm_pass,
+        )
+        seen = []
+
+        def fake_prepare(fb):
+            seen.append((list(fb.extend_seq_lens_cpu), fb.extend_num_tokens, list(fb.lora_ids), fb.batch_size))
+            backend.batch_info = types.SimpleNamespace(use_cuda_graph=False, num_tokens=fb.extend_num_tokens)
+            backend.lm_head_batch_info = types.SimpleNamespace(tag="lm_tail")
+
+        manager = types.SimpleNamespace(lora_backend=backend, prepare_lora_batch=fake_prepare)
+        fb = types.SimpleNamespace(
+            extend_seq_lens_cpu=[14080, 14080],
+            extend_seq_lens=None,
+            extend_num_tokens=28160,
+            lora_ids=["c30", None],
+            batch_size=2,
+        )
+        tail = types.SimpleNamespace(
+            extend_seq_lens_cpu=[128, 128],
+            local_lens_cpu=None,
+            extend_seq_lens=None,
+            pad_rows=4,
+        )
+        saved = lora_kt.rebind_lora_for_late_layer_tail(manager, fb, tail)
+        self.assertIsNotNone(saved)
+        self.assertEqual(seen, [([128, 128, 4], 260, ["c30", None, None], 3)])
+        self.assertEqual(backend.batch_info.num_tokens, 260)
+        # lm_head_batch_info preserved and forward_batch fields restored immediately
+        self.assertIs(backend.lm_head_batch_info, lm_bi)
+        self.assertEqual(fb.extend_seq_lens_cpu, [14080, 14080])
+        self.assertEqual(fb.extend_num_tokens, 28160)
+        self.assertEqual(fb.lora_ids, ["c30", None])
+        self.assertEqual(fb.batch_size, 2)
+
+        lora_kt.restore_lora_batch_info(manager, saved)
+        self.assertIs(backend.batch_info, full_bi)
+        self.assertIs(backend.lm_head_batch_info, lm_bi)
+        self.assertIs(backend.lm_head_pass_batch_infos, lm_pass)
+
 
 if __name__ == "__main__":
     unittest.main()

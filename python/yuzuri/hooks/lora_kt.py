@@ -40,6 +40,7 @@ REPLACES = [
     "srt/lora/lora_manager.py",
     "srt/lora/mem_pool.py",
     "srt/lora/utils.py",
+    "srt/layers/attention/deepseek_v4_backend.py",
 ]
 
 _ROUTED = re.compile(r"(^|\.)experts(\.|$)")  # mlp.experts.17.gate_proj, mlp.experts.gate_up_proj; not shared_expert(s)
@@ -420,9 +421,93 @@ def inner_hidden_dim(model):
     return None
 
 
+_ACTIVE_LORA_MANAGER = [None]
+
+
+def rebind_lora_for_late_layer_tail(manager, forward_batch, tail):
+    """Re-prepare LoRA batch_info for DeepSeek-V4.1 decoder SWA bounded replay tail rows.
+
+    From late_layer_start (layer 20) onward during long prefill (> SWA window), DeepSeek-V4.1
+    prunes hidden_states to each request's trailing SWA_WINDOW rows (LateLayerTail). Without
+    re-preparing LoRA segments for the tail row count, chunked SGMV kernels index past the
+    pruned tensor and trigger CUDA_ERROR_ILLEGAL_ADDRESS. Returns saved backend state to be
+    restored by restore_lora_batch_info on exit_late_layer_tail, or None if not applicable.
+    """
+    if manager is None or tail is None:
+        return None
+    backend = getattr(manager, "lora_backend", None)
+    prev_bi = getattr(backend, "batch_info", None)
+    if prev_bi is None or getattr(prev_bi, "use_cuda_graph", False):
+        return None
+    lora_ids = getattr(forward_batch, "lora_ids", None)
+    if not lora_ids:
+        return None
+    saved = (
+        prev_bi,
+        getattr(backend, "lm_head_batch_info", None),
+        getattr(backend, "lm_head_pass_batch_infos", None),
+    )
+    tail_lens = list(
+        tail.local_lens_cpu if getattr(tail, "local_lens_cpu", None) is not None else tail.extend_seq_lens_cpu
+    )
+    pad_rows = int(getattr(tail, "pad_rows", 0) or 0)
+    tail_lora_ids = list(lora_ids)
+    tail_bs = getattr(forward_batch, "batch_size", len(tail_lora_ids))
+    tail_extend_tensor = tail.extend_seq_lens
+    if pad_rows > 0:
+        tail_lens.append(pad_rows)
+        tail_lora_ids.append(None)
+        tail_bs = len(tail_lora_ids)
+        if tail_extend_tensor is not None:
+            import torch
+
+            tail_extend_tensor = torch.tensor(
+                tail_lens, dtype=tail_extend_tensor.dtype, device=tail_extend_tensor.device
+            )
+
+    orig_lens_cpu = forward_batch.extend_seq_lens_cpu
+    orig_lens = forward_batch.extend_seq_lens
+    orig_num_tokens = forward_batch.extend_num_tokens
+    orig_lora_ids = forward_batch.lora_ids
+    orig_bs = forward_batch.batch_size
+    try:
+        forward_batch.extend_seq_lens_cpu = tail_lens
+        forward_batch.extend_seq_lens = tail_extend_tensor
+        forward_batch.extend_num_tokens = sum(tail_lens)
+        forward_batch.lora_ids = tail_lora_ids
+        forward_batch.batch_size = tail_bs
+        manager.prepare_lora_batch(forward_batch)
+    finally:
+        forward_batch.extend_seq_lens_cpu = orig_lens_cpu
+        forward_batch.extend_seq_lens = orig_lens
+        forward_batch.extend_num_tokens = orig_num_tokens
+        forward_batch.lora_ids = orig_lora_ids
+        forward_batch.batch_size = orig_bs
+    if hasattr(backend, "lm_head_batch_info"):
+        backend.lm_head_batch_info = saved[1]
+    if hasattr(backend, "lm_head_pass_batch_infos"):
+        backend.lm_head_pass_batch_infos = saved[2]
+    return saved
+
+
+def restore_lora_batch_info(manager, saved) -> None:
+    """Restore full-extend LoRA batch_info after DeepSeek-V4.1 exit_late_layer_tail."""
+    if manager is None or saved is None:
+        return
+    backend = getattr(manager, "lora_backend", None)
+    if backend is None:
+        return
+    backend.batch_info = saved[0]
+    if hasattr(backend, "lm_head_batch_info"):
+        backend.lm_head_batch_info = saved[1]
+    if hasattr(backend, "lm_head_pass_batch_infos"):
+        backend.lm_head_pass_batch_infos = saved[2]
+
+
 def _install_manager(m):
     def make_state(orig):
         def init_state(self, max_lora_rank=None, target_modules=None, lora_paths=None):
+            _ACTIVE_LORA_MANAGER[0] = self
             inner_hidden_dim(self.base_model)
             return orig(self, max_lora_rank, target_modules, lora_paths)
 
@@ -541,8 +626,42 @@ def _install_pool(m):
     wrap(m.LoRAMemoryPool, "_has_moe_module", ["base_model"], make)
 
 
+def _install_dsv4_tail(m):
+    cls = getattr(m, "DeepseekV4AttnBackend", None)
+    if cls is None or not hasattr(cls, "enter_late_layer_tail"):
+        return
+
+    def make_enter(orig):
+        def enter_late_layer_tail(self, forward_batch):
+            saved = orig(self, forward_batch)
+            tail_meta = getattr(self, "tail_forward_metadata", None)
+            tail = getattr(tail_meta, "late_layer_tail", None) if tail_meta is not None else None
+            lora_saved = rebind_lora_for_late_layer_tail(_ACTIVE_LORA_MANAGER[0], forward_batch, tail)
+            stack = getattr(self, "_yuzuri_lora_tail_stack", None)
+            if stack is None:
+                stack = []
+                self._yuzuri_lora_tail_stack = stack
+            stack.append(lora_saved)
+            return saved
+
+        return enter_late_layer_tail
+
+    def make_exit(orig):
+        def exit_late_layer_tail(self, saved, forward_batch):
+            stack = getattr(self, "_yuzuri_lora_tail_stack", None)
+            if stack:
+                restore_lora_batch_info(_ACTIVE_LORA_MANAGER[0], stack.pop())
+            return orig(self, saved, forward_batch)
+
+        return exit_late_layer_tail
+
+    wrap(cls, "enter_late_layer_tail", ["self", "forward_batch"], make_enter)
+    wrap(cls, "exit_late_layer_tail", ["self", "saved", "forward_batch"], make_exit)
+
+
 after_import("sglang.srt.lora.lora_config", _install_config)
 after_import("sglang.srt.lora.utils", _install_utils)
 after_import("sglang.srt.lora.lora", _install_lora)
 after_import("sglang.srt.lora.lora_manager", _install_manager)
 after_import("sglang.srt.lora.mem_pool", _install_pool)
+after_import("sglang.srt.layers.attention.deepseek_v4_backend", _install_dsv4_tail)
