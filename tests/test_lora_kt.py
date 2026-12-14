@@ -422,6 +422,7 @@ class TestLoraKt(unittest.TestCase):
         seen = []
 
         def fake_prepare(fb):
+            self.assertFalse(getattr(fb, "return_logprob", False))
             seen.append((list(fb.extend_seq_lens_cpu), fb.extend_num_tokens, list(fb.lora_ids), fb.batch_size))
             backend.batch_info = types.SimpleNamespace(use_cuda_graph=False, num_tokens=fb.extend_num_tokens)
             backend.lm_head_batch_info = types.SimpleNamespace(tag="lm_tail")
@@ -433,6 +434,7 @@ class TestLoraKt(unittest.TestCase):
             extend_num_tokens=28160,
             lora_ids=["c30", None],
             batch_size=2,
+            return_logprob=True,
         )
         tail = types.SimpleNamespace(
             extend_seq_lens_cpu=[128, 128],

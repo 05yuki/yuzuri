@@ -470,12 +470,16 @@ def rebind_lora_for_late_layer_tail(manager, forward_batch, tail):
     orig_num_tokens = forward_batch.extend_num_tokens
     orig_lora_ids = forward_batch.lora_ids
     orig_bs = forward_batch.batch_size
+    has_ret_lp = hasattr(forward_batch, "return_logprob")
+    orig_ret_lp = getattr(forward_batch, "return_logprob", False)
     try:
         forward_batch.extend_seq_lens_cpu = tail_lens
         forward_batch.extend_seq_lens = tail_extend_tensor
         forward_batch.extend_num_tokens = sum(tail_lens)
         forward_batch.lora_ids = tail_lora_ids
         forward_batch.batch_size = tail_bs
+        if has_ret_lp:
+            forward_batch.return_logprob = False
         manager.prepare_lora_batch(forward_batch)
     finally:
         forward_batch.extend_seq_lens_cpu = orig_lens_cpu
@@ -483,6 +487,8 @@ def rebind_lora_for_late_layer_tail(manager, forward_batch, tail):
         forward_batch.extend_num_tokens = orig_num_tokens
         forward_batch.lora_ids = orig_lora_ids
         forward_batch.batch_size = orig_bs
+        if has_ret_lp:
+            forward_batch.return_logprob = orig_ret_lp
     if hasattr(backend, "lm_head_batch_info"):
         backend.lm_head_batch_info = saved[1]
     if hasattr(backend, "lm_head_pass_batch_infos"):
