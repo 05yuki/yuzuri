@@ -14,6 +14,7 @@ prefill-lend is active) and runs cuBLAS BF16 GEMM / batched matmul.
 """
 import ctypes
 import os
+import struct
 from typing import Dict, Optional, Tuple
 
 import torch
@@ -64,28 +65,28 @@ def _lib():
         return _LIB
     lib = ctypes.CDLL(_find_lib_path())
 
-    # Linear kernels
+    # Linear kernels (LLM-Fold12 core p12_v2.cu ABI: 16-byte exp_lut as int64 lut_lo, int64 lut_hi)
     lib.unpack_bf16_u16.restype = None
     lib.unpack_bf16_u16.argtypes = [
         ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
-        ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_uint, ctypes.c_void_p,
+        ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int64, ctypes.c_int64, ctypes.c_void_p,
     ]
     lib.unpack_h16.restype = None
     lib.unpack_h16.argtypes = [
         ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
-        ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_uint, ctypes.c_void_p,
+        ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int64, ctypes.c_int64, ctypes.c_void_p,
     ]
     lib.gemv_p12_bf16.restype = None
     lib.gemv_p12_bf16.argtypes = [
         ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
         ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int,
-        ctypes.c_uint, ctypes.c_void_p,
+        ctypes.c_int64, ctypes.c_int64, ctypes.c_void_p,
     ]
     lib.gemv_p12_h16.restype = None
     lib.gemv_p12_h16.argtypes = [
         ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
         ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int,
-        ctypes.c_uint, ctypes.c_void_p,
+        ctypes.c_int64, ctypes.c_int64, ctypes.c_void_p,
     ]
 
     # MoE kernels
@@ -158,6 +159,21 @@ def _ptr(t: torch.Tensor) -> ctypes.c_void_p:
 
 def _stream(dev: torch.device) -> ctypes.c_void_p:
     return ctypes.c_void_p(torch.cuda.current_stream(dev).cuda_stream)
+
+
+def _lut_pair(base_or_lut: int) -> Tuple[int, int]:
+    """Encode a contiguous 15-exponent window [base..base+14, 0] as (lut_lo, lut_hi) int64 pair."""
+    v = int(base_or_lut)
+    if 0 <= v < 256:
+        b = bytes([(v + i) & 0xFF for i in range(15)] + [0])
+        return struct.unpack("<qq", b)
+    lo = v & 0xFFFFFFFFFFFFFFFF
+    hi = (v >> 64) & 0xFFFFFFFFFFFFFFFF
+    if lo >= (1 << 63):
+        lo -= 1 << 64
+    if hi >= (1 << 63):
+        hi -= 1 << 64
+    return lo, hi
 
 
 def _kt_lend_mod():
@@ -270,9 +286,10 @@ def unpack_linear_bf16(
     """Bit-exact CUDA unpack from p12 planes back to [rows, cols] bfloat16."""
     if out is None:
         out = torch.empty((rows, cols), dtype=torch.bfloat16, device=sm.device)
+    lut_lo, lut_hi = _lut_pair(base)
     _lib().unpack_bf16_u16(
         _ptr(sm), _ptr(ex), _ptr(rowptr), _ptr(ecol), _ptr(ev),
-        _ptr(out), rows, cols, int(base), _stream(sm.device),
+        _ptr(out), rows, cols, lut_lo, lut_hi, _stream(sm.device),
     )
     return out
 
@@ -322,17 +339,18 @@ def linear_forward(
         and (sm.data_ptr() & 15) == 0
         and (ex.data_ptr() & 7) == 0
     )
+    lut_lo, lut_hi = _lut_pair(base)
     if can_gemv:
         out = torch.empty((m, rows), dtype=x2.dtype, device=dev)
         if is_bf16:
             lib.gemv_p12_bf16(
                 _ptr(sm), _ptr(ex), _ptr(rowptr), _ptr(ecol), _ptr(ev),
-                _ptr(x2), _ptr(out), m, rows, cols, int(base), st,
+                _ptr(x2), _ptr(out), m, rows, cols, lut_lo, lut_hi, st,
             )
         else:
             lib.gemv_p12_h16(
                 _ptr(sm), _ptr(ex), _ptr(rowptr), _ptr(ecol), _ptr(ev),
-                _ptr(x2), _ptr(out), m, rows, cols, int(base), st,
+                _ptr(x2), _ptr(out), m, rows, cols, lut_lo, lut_hi, st,
             )
         if bias is not None:
             out.add_(bias)
@@ -362,7 +380,7 @@ def linear_forward(
                 rp_slice = rowptr[r0 : r1 + 1]
                 unpack_fn(
                     _ptr(sm[r0:r1]), _ptr(ex[r0:r1]), _ptr(rp_slice), _ptr(ecol), _ptr(ev),
-                    _ptr(w_slice), nr, cols, int(base), st,
+                    _ptr(w_slice), nr, cols, lut_lo, lut_hi, st,
                 )
                 b_slice = bias[r0:r1] if bias is not None else None
                 out[:, r0:r1].copy_(F.linear(x2, w_slice, b_slice))
@@ -372,7 +390,7 @@ def linear_forward(
             w = w_flat[:need].view(rows, cols)
             unpack_fn(
                 _ptr(sm), _ptr(ex), _ptr(rowptr), _ptr(ecol), _ptr(ev),
-                _ptr(w), rows, cols, int(base), st,
+                _ptr(w), rows, cols, lut_lo, lut_hi, st,
             )
             out = F.linear(x2, w, bias)
     else:
@@ -389,7 +407,7 @@ def linear_forward(
                 rp_slice = rowptr[r0 : r1 + 1]
                 unpack_fn(
                     _ptr(sm[r0:r1]), _ptr(ex[r0:r1]), _ptr(rp_slice), _ptr(ecol), _ptr(ev),
-                    _ptr(w_slice), nr, cols, int(base), st,
+                    _ptr(w_slice), nr, cols, lut_lo, lut_hi, st,
                 )
                 b_slice = bias[r0:r1] if bias is not None else None
                 out[:, r0:r1].copy_(F.linear(x2, w_slice, b_slice))
@@ -399,12 +417,12 @@ def linear_forward(
             if is_bf16:
                 lib.unpack_bf16_u16(
                     _ptr(sm), _ptr(ex), _ptr(rowptr), _ptr(ecol), _ptr(ev),
-                    _ptr(w), rows, cols, int(base), st,
+                    _ptr(w), rows, cols, lut_lo, lut_hi, st,
                 )
             else:
                 lib.unpack_h16(
                     _ptr(sm), _ptr(ex), _ptr(rowptr), _ptr(ecol), _ptr(ev),
-                    _ptr(w), rows, cols, int(base), st,
+                    _ptr(w), rows, cols, lut_lo, lut_hi, st,
                 )
             out = F.linear(x2, w, bias)
             del w
@@ -419,7 +437,7 @@ def pack_moe_bf16_gpu(w_3d: torch.Tensor, chunk_experts: int = 32) -> Dict[str, 
     dev = w_3d.device if w_3d.is_cuda else torch.device("cuda", torch.cuda.current_device())
     sm_all = torch.empty((E, R, C), dtype=torch.uint8, device=dev)
     ex_all = torch.empty((E, R, C // 2), dtype=torch.uint8, device=dev)
-    bases = torch.empty(E, dtype=torch.int32, device=dev)
+    bases = torch.zeros((E, 16), dtype=torch.uint8, device=dev)
     row_counts = torch.zeros(E * R, dtype=torch.int32, device=dev)
     ecol_parts = []
     ev_parts = []
@@ -438,7 +456,8 @@ def pack_moe_bf16_gpu(w_3d: torch.Tensor, chunk_experts: int = 32) -> Dict[str, 
             h = torch.bincount(exp_nz, minlength=256).double() if exp_nz.numel() > 0 else torch.zeros(256, dtype=torch.float64, device=dev)
             cs = torch.cat([torch.zeros(1, dtype=torch.float64, device=dev), h.cumsum(0)])
             base = int((cs[15:] - cs[:-15]).argmax().item())
-            bases[e_idx] = base
+            bases[e_idx, :15] = torch.arange(base, base + 15, dtype=torch.int32, device=dev).bitwise_and(0xFF).to(torch.uint8)
+            bases[e_idx, 15] = 0
             code = exp - base
             esc = (code < 0) | (code > 14)
             sm = (((u >> 8) & 0x80) | (u & 0x7F)).to(torch.uint8)

@@ -64,11 +64,24 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq cuda-nvcc-12-8 cuda-cudart-dev-12-8 cuda-driver-dev-12-8
           echo "/usr/local/cuda-12.8/bin" >> "$GITHUB_PATH"
+      - name: Checkout pinned LLM-Fold12 core for p12 CUDA build
+        uses: actions/checkout@v4
+        with:
+          repository: 05yuki/LLM-Fold12
+          ref: e2afe5958b5ba3b0f944eb93760e5afb64cb1e20
+          path: third_party/LLM-Fold12
       - name: Compile kv_vmm.c and p12 CUDA kernels across sm_80..sm_120
         run: |
           set -euo pipefail
-          gcc -O2 -shared -fPIC python/yuzuri/csrc/kv_vmm.c             -I/usr/local/cuda-12.8/include -L/usr/local/cuda-12.8/lib64/stubs -lcuda             -o /tmp/libkv_vmm.so
+          gcc -O2 -shared -fPIC python/yuzuri/csrc/kv_vmm.c \
+            -I/usr/local/cuda-12.8/include -L/usr/local/cuda-12.8/lib64/stubs -lcuda \
+            -o /tmp/libkv_vmm.so
           for arch in sm_80 sm_89 sm_90 sm_120; do
             echo "=== Compiling p12 for ${arch} ==="
-            nvcc -O3 -arch="${arch}" --shared -Xcompiler -fPIC               python/yuzuri/csrc/p12_v2.cu python/yuzuri/csrc/p12_moe.cu               -o "/tmp/libyuzuri_p12_${arch}.so"
+            nvcc -O3 -arch="${arch}" --shared -Xcompiler -fPIC \
+              -Ithird_party/LLM-Fold12/csrc \
+              third_party/LLM-Fold12/csrc/p12_v2.cu \
+              third_party/LLM-Fold12/csrc/p12_moe.cu \
+              python/yuzuri/csrc/p12_hot_arena.cu \
+              -o "/tmp/libyuzuri_p12_${arch}.so"
           done

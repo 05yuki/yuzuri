@@ -31,8 +31,9 @@ It does nothing unless `YUZURI_PACKAGE=1`, which `serve.py --package` sets.
   `PYTHONPATH=python python3 -m yuzuri._features` prints the whole table.
 - `manifest.json` records the SGLang commit the hooks were checked on (`sglang_checked`). Nothing compares it.
 - `csrc/kv_vmm.c` is the KV library (`libkv_vmm.so`), built by `setup.sh --package` next to `kt_kv_vmm.py`.
-- `csrc/p12_v2.cu` and `csrc/p12_moe.cu` are the `p12` CUDA kernels (`libyuzuri_p12.so`), built by `setup.sh --package`
-  next to `p12_runtime.py` whenever `nvcc` is available.
+- `csrc/p12_hot_arena.cu` holds Yuzuri's KT hot-lend and `P12B` arena CUDA kernels, compiled together with the pinned
+  [LLM-Fold12](https://github.com/05yuki/LLM-Fold12) core (`csrc/p12_v2.cu`, `csrc/p12_moe.cu`) into `libyuzuri_p12.so`
+  by `setup.sh --package` next to `p12_runtime.py` whenever `nvcc` is available.
 
 ### Install mechanics and undo
 
