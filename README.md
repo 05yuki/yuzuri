@@ -1,3 +1,5 @@
+![Yuzuri — Dynamic VRAM Lending for SGLang & KTransformers](docs/yuzuri-cover.jpg)
+
 # Yuzuri
 
 Yuzuri speeds up long prompts and decoding for MoE models served with KTransformers and SGLang.
