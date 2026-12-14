@@ -135,7 +135,6 @@ distinct wire layouts from standalone [LLM-Fold12 `FORMAT.md`](https://github.co
 (which uses a per-tensor Top-15 non-contiguous exponent LUT): here, static dense weights (`hooks/p12_linear.py`) use a
 contiguous `base..base+14` 15-exponent window + CSR escapes, hot-lend GPU slots pack per-expert slices in VMM memory,
 and CPU arenas use the 64-byte-header `P12B` layout — these byte layouts are not interchangeable across repos.
-into Yuzuri's BF16 paths.
 
 ### Format
 

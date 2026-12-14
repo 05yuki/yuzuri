@@ -624,6 +624,7 @@ static long long place_range_impl(void* ptr, size_t off, size_t len, int to_devi
     }
     for (int i = 0; i < a->nch; i++) a->hostm[i] = i >= a->host_from;
   }
+  int failed = 0;
   for (int i = i0; i < i1; i++) {
     if (a->hostm[i] == !to_device) continue;
     if (!to_device && live_only && !a->h[i]) continue;
@@ -635,9 +636,13 @@ static long long place_range_impl(void* ptr, size_t off, size_t len, int to_devi
     CUdeviceptr at = a->va + (size_t)i * a->chunk;
     CUmemGenericAllocationHandle h;
     CUdeviceptr tmp;
-    if (!ok(cuMemCreate(&h, a->chunk, &p, 0), "cuMemCreate (place range)")) break;
+    if (!ok(cuMemCreate(&h, a->chunk, &p, 0), "cuMemCreate (place range)")) {
+      failed = 1;
+      break;
+    }
     if (!ok(cuMemAddressReserve(&tmp, a->chunk, a->chunk, 0, 0), "cuMemAddressReserve (place range)")) {
       cuMemRelease(h);
+      failed = 1;
       break;
     }
     int good = map_handle(tmp, a->chunk, h, a->device);
@@ -649,6 +654,7 @@ static long long place_range_impl(void* ptr, size_t off, size_t len, int to_devi
     cuMemAddressFree(tmp, a->chunk);
     if (!good) {
       cuMemRelease(h);
+      failed = 1;
       break;
     }
     if (a->h[i]) {
@@ -671,7 +677,7 @@ static long long place_range_impl(void* ptr, size_t off, size_t len, int to_devi
     n += a->chunk;
   }
   pthread_mutex_unlock(&mu);
-  return n;
+  return failed ? -1 : n;
 }
 
 long long kv_vmm_place_range(void* ptr, size_t off, size_t len, int to_device) {

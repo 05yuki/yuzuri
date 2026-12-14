@@ -59,9 +59,11 @@ def _get_tms():
 
 
 def _ensure_vram_for_resume(need_bytes: int) -> None:
-    """Borrow standing hot-lend slots if free VRAM is short of need_bytes + 64 MiB."""
-    if need_bytes <= 0:
-        return
+    """Borrow standing hot-lend slots if free VRAM is short of need_bytes + 64 MiB.
+
+    All TP ranks must participate unconditionally in _over_ranks even if one rank measured
+    need_bytes == 0 or lent == 0, to prevent rank-asymmetric all_reduce deadlocks.
+    """
     try:
         import torch
         from sglang.srt.layers.moe import kt_kv_hot_lend as h
@@ -70,15 +72,16 @@ def _ensure_vram_for_resume(need_bytes: int) -> None:
     if not getattr(h, "LAYERS", None):
         return
     lent = int(h.STATE.get("lent_slots", 0) or 0)
-    if lent <= 0:
-        return
     margin = 64 << 20
-    try:
-        free = int(torch.cuda.mem_get_info(torch.cuda.current_device())[0])
-    except Exception:
-        return
-    lack = (need_bytes + margin) - free
-    n = min(lent, h.slots_for(lack)) if lack > 0 else 0
+    n = 0
+    if need_bytes > 0 and lent > 0:
+        try:
+            free = int(torch.cuda.mem_get_info(torch.cuda.current_device())[0])
+            lack = (need_bytes + margin) - free
+            if lack > 0:
+                n = min(lent, h.slots_for(lack))
+        except Exception:
+            n = 0
     if h._world() > 1:
         n = h._over_ranks([n], torch.distributed.ReduceOp.MAX)[0]
     n = min(lent, int(n))

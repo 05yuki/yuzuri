@@ -40,9 +40,10 @@ def _get_vmm():
 
 
 def _ensure_vram_for_promote(need_bytes: int) -> None:
-    """Borrow standing hot-lend slots if free VRAM is short of need_bytes + 64 MiB."""
-    if need_bytes <= 0:
-        return
+    """Borrow standing hot-lend slots if free VRAM is short of need_bytes + 64 MiB.
+
+    All TP ranks participate unconditionally in _over_ranks even when need_bytes == 0 or lent == 0.
+    """
     try:
         import torch
         from sglang.srt.layers.moe import kt_kv_hot_lend as h
@@ -51,15 +52,16 @@ def _ensure_vram_for_promote(need_bytes: int) -> None:
     if not getattr(h, "LAYERS", None):
         return
     lent = int(h.STATE.get("lent_slots", 0) or 0)
-    if lent <= 0:
-        return
     margin = 64 << 20
-    try:
-        free = int(torch.cuda.mem_get_info(torch.cuda.current_device())[0])
-    except Exception:
-        return
-    lack = (need_bytes + margin) - free
-    n = min(lent, h.slots_for(lack)) if lack > 0 else 0
+    n = 0
+    if need_bytes > 0 and lent > 0:
+        try:
+            free = int(torch.cuda.mem_get_info(torch.cuda.current_device())[0])
+            lack = (need_bytes + margin) - free
+            if lack > 0:
+                n = min(lent, h.slots_for(lack))
+        except Exception:
+            n = 0
     if h._world() > 1:
         n = h._over_ranks([n], torch.distributed.ReduceOp.MAX)[0]
     n = min(lent, int(n))
@@ -112,18 +114,21 @@ def _tail_ranges(tensor, keep_slots: int, gran: int):
     return [(layer * layer_stride + keep_bytes, span) for layer in range(num_layers)]
 
 
-def _place_ranges(vmm, tensor_ranges, dev_flag: int) -> int:
+def _place_ranges(vmm, tensor_ranges, dev_flag: int) -> tuple[int, bool]:
     import ctypes
 
     lib = vmm._load()
     moved = 0
+    ok = True
     for tensor, ranges in tensor_ranges:
         ptr = ctypes.c_void_p(int(tensor.data_ptr()))
         for off, length in ranges:
             n = int(lib.kv_vmm_place_range(ptr, ctypes.c_size_t(off), ctypes.c_size_t(length), int(dev_flag)))
-            if n > 0:
+            if n < 0:
+                ok = False
+            elif n > 0:
                 moved += n
-    return moved
+    return moved, ok
 
 
 def _max_index(indices) -> int:
@@ -158,9 +163,15 @@ def _maybe_promote(pool, indices) -> None:
         torch.cuda.synchronize()
     except Exception:
         pass
-    moved = _place_ranges(vmm, ranges, 1)
-    pool._kt_mamba_offloaded = False
-    print(f"[yuzuri] promoted mamba slots >{pool._kt_mamba_keep_slots} back to GPU ({moved >> 20} MiB)", flush=True)
+    moved, ok = _place_ranges(vmm, ranges, 1)
+    if ok:
+        pool._kt_mamba_offloaded = False
+        print(f"[yuzuri] promoted mamba slots >{pool._kt_mamba_keep_slots} back to GPU ({moved >> 20} MiB)", flush=True)
+    else:
+        print(
+            f"[yuzuri] warning: partial mamba slot promote ({moved >> 20} MiB moved); keeping offload flag armed",
+            flush=True,
+        )
 
 
 def _install(m):
@@ -199,7 +210,7 @@ def _install(m):
                 torch.cuda.synchronize()
             except Exception:
                 pass
-            moved = _place_ranges(vmm, tensor_ranges, 0)
+            moved, _ok = _place_ranges(vmm, tensor_ranges, 0)
             if moved > 0:
                 self._kt_mamba_ranges = tensor_ranges
                 self._kt_mamba_offloaded_bytes = moved

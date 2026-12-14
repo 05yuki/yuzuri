@@ -71,6 +71,7 @@ TABLE = {
     "language_model_only_any": ("-", OPT, "--language-model-only for any model that reads it"),
     "lora_kt": ("-", OPT, "LoRA adapters of dense modules under KT"),
     "qwen3_coder_tool_end": ("-", OPT, "Qwen3CoderDetector streaming </tool_call> terminator"),
+    "hc_mix_m1": ("-", OPT, "HyperConnection low-rank mix and BF16/FP8 dense GEMV"),
 }
 
 _STATE = {}  # hook module -> [status, note]

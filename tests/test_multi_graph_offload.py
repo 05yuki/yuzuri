@@ -149,6 +149,39 @@ class MultiGraphOffloadTests(unittest.TestCase):
             self.assertEqual(prefill_backend.capture_records[0][1], "main_pool")
             self.assertEqual(tms.events, [])
 
+    def test_ensure_vram_calls_over_ranks_even_when_need_is_zero(self):
+        calls = []
+        fake_h = types.SimpleNamespace(
+            LAYERS=[1],
+            STATE={"lent_slots": 4},
+            _world=lambda: 2,
+            slots_for=lambda x: 1,
+            _over_ranks=lambda vals, op: calls.append((list(vals), op)) or [0],
+            release=lambda msg: None,
+        )
+        moe_mod = types.ModuleType("sglang.srt.layers.moe")
+        moe_mod.kt_kv_hot_lend = fake_h
+        fake_torch = types.SimpleNamespace(
+            cuda=types.SimpleNamespace(
+                current_device=lambda: 0,
+                mem_get_info=lambda dev=0: (8 << 30, 16 << 30),
+            ),
+            distributed=types.SimpleNamespace(ReduceOp=types.SimpleNamespace(MAX="MAX")),
+        )
+        with mock.patch.dict(
+            "sys.modules",
+            {
+                "torch": fake_torch,
+                "sglang": types.ModuleType("sglang"),
+                "sglang.srt": types.ModuleType("sglang.srt"),
+                "sglang.srt.layers": types.ModuleType("sglang.srt.layers"),
+                "sglang.srt.layers.moe": moe_mod,
+                "sglang.srt.layers.moe.kt_kv_hot_lend": fake_h,
+            },
+        ):
+            mgo._ensure_vram_for_resume(0)
+        self.assertEqual(calls, [([0], "MAX")])
+
 
 if __name__ == "__main__":
     unittest.main()

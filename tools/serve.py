@@ -289,6 +289,41 @@ def io_threads(env: dict, checkpoint: str, cache_dir: str, nodes) -> str:
     return f"drive reads ({dev['device']}): " + ("; ".join(said) if said else "everything already set")
 
 
+_SECRET_ENV_SUBSTRS = ("API_KEY", "TOKEN", "SECRET", "PASSWORD")
+
+
+def redact_cmd(cmd: list[str]) -> list[str]:
+    """Return a copy of argv with --api-key / --admin-api-key values replaced by <redacted>."""
+    out = []
+    hide_next = False
+    for tok in cmd:
+        if hide_next:
+            out.append("<redacted>")
+            hide_next = False
+            continue
+        if tok in ("--api-key", "--admin-api-key"):
+            out.append(tok)
+            hide_next = True
+        elif tok.startswith("--api-key="):
+            out.append("--api-key=<redacted>")
+        elif tok.startswith("--admin-api-key="):
+            out.append("--admin-api-key=<redacted>")
+        else:
+            out.append(tok)
+    return out
+
+
+def redact_env(env: dict[str, str]) -> dict[str, str]:
+    """Return filtered manifest env with secret-looking keys redacted."""
+    out = {}
+    for k, v in env.items():
+        if not k.startswith(("KT_", "SGLANG_", "CUDA_", "OMP_", "NCCL_", "TORCH")):
+            continue
+        ku = k.upper()
+        out[k] = "<redacted>" if any(s in ku for s in _SECRET_ENV_SUBSTRS) else v
+    return out
+
+
 def auto_max_running_requests(plan: dict, cap: int = 4,
                               graph_step: int = 256 << 20,
                               headroom_min: int = 2 << 30,
@@ -802,8 +837,8 @@ def main():
     # prints what the node holds after the load beside it
     if plan.get("node_need"):
         env["KT_PLAN_NODE_NEED"] = ",".join(f"{n}:{v}" for n, v in plan["node_need"].items())
-    manifest = {"profile": prof["name"], "command": cmd, "features": feat_on,
-                "env": {k: v for k, v in env.items() if k.startswith(("KT_", "SGLANG_", "CUDA_", "OMP_", "NCCL_", "TORCH"))},
+    manifest = {"profile": prof["name"], "command": redact_cmd(cmd), "features": feat_on,
+                "env": redact_env(env),
                 "plan": plan, "host": {k: host[k] for k in ("hostname", "kernel", "driver", "cuda_toolkit")}, "packages": {}}
     for n in ("torch", "flashinfer-python", "triton", "kt-kernel", "sglang"):
         try:
@@ -830,7 +865,7 @@ def main():
         print("! " + io_note)
     print("log directory:", run)
     if a.dry_run:
-        print(" ".join(cmd))
+        print(" ".join(redact_cmd(cmd)))
         return 0
     log = open(os.path.join(run, "server.log"), "ab")
     proc = subprocess.Popen(cmd, env=env, stdout=log, stderr=subprocess.STDOUT)
