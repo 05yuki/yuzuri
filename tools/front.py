@@ -490,6 +490,11 @@ def handler(front):
                     b = front.enter(memt_model)
                 except Refused as e:
                     return self._refuse(e)
+                up = front.upstream_name(memt_model)
+                if isinstance(body_obj, dict) and isinstance(model_hint, str) and up != model_hint:
+                    body_obj = dict(body_obj)
+                    body_obj["model"] = up
+                    body = json.dumps(body_obj, ensure_ascii=False).encode("utf-8")
                 try:
                     return self._proxy_request(b, "POST", self.path, body=body)
                 finally:
@@ -579,8 +584,10 @@ def launch(models, common, port, host, log_dir, serve, say=_say):
             # the front's serve.py arguments reach it in YUZURI_SERVE_ARGS, for it to pass on
             launcher = os.path.isfile(path) and os.access(path, os.X_OK)
             if launcher:
-                name = next((os.path.basename(os.path.normpath(v)) for v in envs.values() if os.path.isdir(v)),
-                            os.path.basename(os.path.dirname(os.path.abspath(path))))
+                name = envs.get("SGLANG_SERVED_NAME") or next(
+                    (os.path.basename(os.path.normpath(v)) for v in envs.values() if os.path.isdir(v)),
+                    os.path.basename(os.path.dirname(os.path.abspath(path))),
+                )
             else:
                 name = os.path.basename(os.path.normpath(path))
             if "--served-model-name" in own and not launcher:
@@ -596,7 +603,8 @@ def launch(models, common, port, host, log_dir, serve, say=_say):
             env = dict(os.environ, **envs)
             if launcher:
                 cmd = [path] + own
-                env["YUZURI_SERVE_ARGS"] = shlex.join(ours)
+                extra_serve = shlex.split(envs["YUZURI_SERVE_ARGS"]) if envs.get("YUZURI_SERVE_ARGS") else []
+                env["YUZURI_SERVE_ARGS"] = shlex.join(ours + extra_serve)
             else:
                 cmd = [sys.executable, serve, "--config-dir", path, "--background"] + ours + own
             say(f"starting {name}: {' '.join(shlex.quote(c) for c in (cmd if launcher else cmd[1:]))}"

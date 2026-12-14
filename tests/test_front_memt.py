@@ -306,6 +306,95 @@ class TestFrontMultiModelMemtAndLoRA(unittest.TestCase):
         st, _, raw = _http(base + "/v1/memory/commit", "POST", {"project_id": "w1", "chapter_id": "ch1-1", "text": "x"})
         self.assertEqual(st, 501)
 
+    def test_dual_memt_dsv41_1214_and_flash_next_with_lora_commit_rewrite(self):
+        dsv41 = FakeMultiModelBackend("deepseek-v41-flash-1214", parked=False, memt_enabled=True, loras=("dsv41-c90",))
+        fn = FakeMultiModelBackend("flash-next-uncensored-nvfp4-prose", parked=True, memt_enabled=True, loras=("c380",))
+        f, base = self._start(dsv41, fn)
+
+        # Ambiguous commit without model fails closed (400)
+        st, _, raw = _http(base + "/v1/memory/commit", "POST", {"project_id": "w1", "chapter_id": "ch1-1", "text": "x"})
+        self.assertEqual(st, 400)
+        self.assertEqual(json.loads(raw)["error"]["type"], "ambiguous_memt_backend")
+
+        # Commit targeting dsv41 LoRA adapter rewrites model -> '<parent>:<adapter>' without switching away from dsv41
+        st, _, _ = _http(
+            base + "/v1/memory/commit",
+            "POST",
+            {"model": "dsv41-c90", "project_id": "w1", "chapter_id": "ch1-1", "text": "hello"},
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(dsv41.seen_requests[-1][2]["model"], "deepseek-v41-flash-1214:dsv41-c90")
+        self.assertEqual(f.state()["switches"], 0)
+
+        # Chat targeting Flash-Next LoRA parks dsv41 and resumes Flash-Next
+        st, _, raw_fn = _http(
+            base + "/v1/chat/completions",
+            "POST",
+            {"model": "c380", "messages": [{"role": "user", "content": "hi"}]},
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(json.loads(raw_fn)["model"], "flash-next-uncensored-nvfp4-prose:c380")
+        self.assertTrue(dsv41.parked)
+        self.assertFalse(fn.parked)
+        self.assertEqual(f.state()["switches"], 1)
+
+        # Chat back to dsv41-c90 parks Flash-Next and resumes dsv41
+        st, _, raw_ds = _http(
+            base + "/v1/chat/completions",
+            "POST",
+            {"model": "dsv41-c90", "messages": [{"role": "user", "content": "hi again"}]},
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(json.loads(raw_ds)["model"], "deepseek-v41-flash-1214:dsv41-c90")
+        self.assertFalse(dsv41.parked)
+        self.assertTrue(fn.parked)
+        self.assertEqual(f.state()["switches"], 2)
+
+    def test_park_lora_pool_hook_wraps_init_buffers(self):
+        import contextlib
+        import types
+        from unittest import mock
+        from yuzuri.hooks import _seam, park
+
+        entered = []
+
+        @contextlib.contextmanager
+        def fake_buffers():
+            entered.append("enter")
+            try:
+                yield
+            finally:
+                entered.append("exit")
+
+        class FakePool:
+            def init_buffers(self, base_model):
+                entered.append(("init", base_model))
+                return "ok"
+
+        fake_mod = types.SimpleNamespace(LoRAMemoryPool=FakePool)
+        fake_park = types.SimpleNamespace(buffers=fake_buffers)
+        moe_mod = types.ModuleType("sglang.srt.layers.moe")
+        moe_mod.kt_park = fake_park
+
+        mark = _seam.begin("test_park_lora_pool")
+        try:
+            with mock.patch.object(park, "ON", True), mock.patch.dict(
+                "sys.modules",
+                {
+                    "sglang": types.ModuleType("sglang"),
+                    "sglang.srt": types.ModuleType("sglang.srt"),
+                    "sglang.srt.layers": types.ModuleType("sglang.srt.layers"),
+                    "sglang.srt.layers.moe": moe_mod,
+                    "sglang.srt.layers.moe.kt_park": fake_park,
+                },
+            ):
+                park._lora_pool(fake_mod)
+                self.assertEqual(FakePool().init_buffers("m"), "ok")
+        finally:
+            _seam.undo(mark)
+            _seam.end(mark)
+        self.assertEqual(entered, ["enter", ("init", "m"), "exit"])
+
 
 if __name__ == "__main__":
     unittest.main()

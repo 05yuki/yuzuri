@@ -8,7 +8,7 @@ from yuzuri._finder import after_import
 from yuzuri.hooks._seam import SeamError, wrap
 
 REPLACES = ["srt/model_executor/model_runner.py", "srt/managers/scheduler.py", "srt/entrypoints/http_server.py",
-            "srt/runtime_context.py"]
+            "srt/runtime_context.py", "srt/lora/mem_pool.py"]
 ON = os.environ.get("YUZURI_PARK") == "1"
 
 
@@ -131,7 +131,28 @@ def _buffers(m):
     wrap(type(ctx), "get_buffer", ["self", "name", "factory"], get_buffer)
 
 
+def _lora_pool(m):
+    """Allocate LoRA A/B memory pool buffers inside kt_park.buffers() so they leave the card on park."""
+    if not ON:
+        return
+    cls = getattr(m, "LoRAMemoryPool", None)
+    if cls is None or not hasattr(cls, "init_buffers"):
+        return
+
+    def init_buffers(orig):
+        def init_buffers(self, base_model):
+            from sglang.srt.layers.moe import kt_park
+
+            with kt_park.buffers():
+                return orig(self, base_model)
+
+        return init_buffers
+
+    wrap(cls, "init_buffers", ["self", "base_model"], init_buffers)
+
+
 after_import("sglang.srt.runtime_context", _buffers)
+after_import("sglang.srt.lora.mem_pool", _lora_pool)
 after_import("sglang.srt.model_executor.model_runner", _runner)
 after_import("sglang.srt.managers.scheduler", _scheduler)
 after_import("sglang.srt.entrypoints.http_server", _http)
