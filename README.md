@@ -28,7 +28,7 @@ We measured Qwen4 on a separate build (SGLang PR #55182, `b69214f35e`).
 | Gemma 4 26B-A4B | bf16 (p12+P12B) | 262,144 | 112.1 | 5,448 | 2,508 | 42.9 |
 | MiMo-V2.6-Flash | MXFP4 | 1,048,576 | 55.6 | 1,955 | 1,219 | 41.8 |
 | GLM-5.3-Flash | NVFP4, FP8 dense | 1,048,576 | 25.2 | 2,090 | 2,259 | 25.3 |
-| DeepSeek-V4.1-Flash (1017) | MXFP4, bf16 dense (p12) | 1,048,576 | 56.6 | 3,530 | 3,911 | 44.1 |
+| DeepSeek-V4.1-Flash (1017 / 1214) | MXFP4, bf16 dense (p12) | 1,048,576 | 56.6 | 3,530 | 3,911 | 44.1 |
 
 ### TP=1
 
