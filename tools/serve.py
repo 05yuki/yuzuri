@@ -358,6 +358,18 @@ def auto_max_running_requests(plan: dict, cap: int = 4,
         kv_pool = terms.get("kv_pool")
         if kv_pool is None:
             return cap_n
+        # Without hot-lend (hot_experts_per_layer == 0), promoting offloaded Mamba slots cannot
+        # borrow VRAM by shrinking hot expert slots, so extra linear_states must stay within the
+        # static headroom_min budget (2 GiB left) on left_1.
+        has_hot = plan.get("hot_experts_per_layer")
+        if lin_1 > 0 and has_hot is not None and int(has_hot) <= 0:
+            if left_1 <= float(headroom_min):
+                return 1
+            for n in range(cap_n, 1, -1):
+                extra = float(graph_step) + (n - 1) * lin_1
+                if left_1 - extra >= float(headroom_min):
+                    return n
+            return 1
         dynamic_room = left_1 + float(kv_pool)
         for n in range(cap_n, 1, -1):
             active_need = float(graph_step) + (n - 1) * lin_1

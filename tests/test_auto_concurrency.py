@@ -61,6 +61,21 @@ class AutoConcurrencyTests(unittest.TestCase):
         # 15% of 4.0 GiB = 0.60 GiB -> n=2 takes 0.44 GiB (ok), n=3 takes 0.88 GiB (> 0.60 GiB)
         self.assertEqual(self.serve.auto_max_running_requests(plan, offload_mamba=False), 2)
 
+    def test_no_hot_lend_mamba_uses_left_for_hot_room(self):
+        # Without hot-lend (hot_experts_per_layer=0), promoting Mamba slots cannot shrink hot slots:
+        # 1.06 GiB left (< 2 GiB headroom_min) must stay at 1 so 131K prefill keeps full VRAM room.
+        plan = {
+            "context": 1048576,
+            "card_context": 1048576,
+            "left_for_hot": 1.06 * GiB,
+            "hot_experts_per_layer": 0,
+            "terms": {"linear_states": 291 * (1 << 20), "kv_pool": 5.50 * GiB},
+        }
+        self.assertEqual(self.serve.auto_max_running_requests(plan), 1)
+        # On a larger card with > 2 GiB left, it still scales up cleanly
+        plan_big = dict(plan, left_for_hot=4.0 * GiB)
+        self.assertEqual(self.serve.auto_max_running_requests(plan_big), 4)
+
     # Static VRAM-only fallback (when host_kv=False or offload_graphs=False)
     def test_static_qwen35_tp2_picks_4(self):
         plan = {"context": 262144, "card_context": 262144, "left_for_hot": 9.07 * GiB, "terms": {"linear_states": 0.12 * GiB}}

@@ -296,7 +296,9 @@ decode graphs in a separate pauseable pool and offloads them to CPU while traffi
 resuming on demand when concurrent decode arrives.
 For linear-attention models, the launcher scales the profile's state slots with `N` unless `--mamba-slots` is set;
 with `KT_MAMBA_SLOT_OFFLOAD=1` (default) under `kt_kv_vmm`, unused tail slots above `KT_MAMBA_BASE_SLOTS` (8)
-are offloaded to host RAM until a higher slot index is touched, keeping single-request hot expert slots intact.
+are offloaded to pinned NUMA host RAM (RadixCache checkpoints on tail slots stay in host RAM), only the 2 MiB
+chunks touched by currently active tail slots are promoted on demand, and idle tail chunks are automatically
+demoted back to host RAM when requests finish, keeping single-request hot expert slots and prefill room intact.
 The KV pool is shared across active sequences. A full-context pool does not promise `N` simultaneous full-length sequences.
 
 ## Several models on the same cards
