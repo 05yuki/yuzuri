@@ -135,7 +135,8 @@ yuzuri/tools/serve.py ... --features stream-prefill,prefill-lend
 ### Optional features
 
 - **[Persistent memory](docs/details.md#persistent-sparse-kv-memory-yuzuri_memt).** Set `YUZURI_MEMT=1` to save selected KV entries and recurrent state for later requests.
-- **[Dynamic LoRA](docs/details.md#dynamic-dense-lora-under-kt-kernel-lora_kt).** Use SGLang's `--enable-lora` and `--lora-paths` to load dense adapters.
+- **[Dynamic LoRA](docs/details.md#dynamic-dense-lora-under-kt-kernel-lora_kt).** Use SGLang's `--enable-lora` and `--lora-paths` to load dense adapters (including DeepSeek-V4.1 Dense-LoRA across `LateLayerTail` pruning).
+  Set `KT_P12_LORA=1` to pack BF16 LoRA weights into bit-exact `p12` decode kernels (`M <= 8`, CUDA-graph and `YUZURI_PARK=1` safe).
   Adapters targeting routed experts are unsupported.
 - **Huge pages.** Set `KT_EXPERT_SHM_HUGEPAGE=1` to request huge pages for NVFP4 shared-memory expert arenas.
 
@@ -183,7 +184,7 @@ See [test commands and GPU checks](docs/details.md#tests).
 
 ## Related work
 
-- [LLM-Fold12](https://github.com/05yuki/LLM-Fold12) — exact 12-bit lossless BF16 weight packing (`p12`), integrated into Yuzuri's BF16 linear, MoE and hot-lend paths.
+- [LLM-Fold12](https://github.com/05yuki/LLM-Fold12) — exact 12-bit lossless BF16 weight packing (`p12`), pinned by `setup.sh` for Yuzuri's BF16 linear, MoE, hot-lend and `p12 LoRA` paths.
 - [Strata](https://github.com/Niko1221/Strata) — lends GPU expert-cache slots to the prompt path inside its own engine; Yuzuri lends dense weights and KV pool pages as well, inside SGLang.
 
 ## License

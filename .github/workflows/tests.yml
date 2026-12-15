@@ -68,7 +68,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: 05yuki/LLM-Fold12
-          ref: 9761ae8c720b1e8dffcca2d88a30be14cf845228
+          ref: 7bb5b76d243eb2e61bcc2611eabe98ad76939d3d
           path: third_party/LLM-Fold12
       - name: Compile kv_vmm.c and p12 CUDA kernels across sm_80..sm_120
         run: |

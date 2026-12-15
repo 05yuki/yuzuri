@@ -129,13 +129,13 @@ NVFP4 groups run on FlashInfer's cuTile MoE at the checkpoint's precision.
 
 ## Lossless 12-bit BF16 (`p12`)
 
-`p12` (`p12_runtime.py`, `hooks/p12_linear.py`, `hooks/p12_moe.py`, `kt_kv_hot_lend.py`, `csrc/p12_v2.cu`,
-`csrc/p12_moe.cu`) adapts [LLM-Fold12](https://github.com/05yuki/LLM-Fold12)'s 12-bit BF16 weight packing
-(zero-normalized: `-0.0` maps to `+0.0`). **Format note:** Yuzuri maintains its own fork of the `p12` kernels and uses
-distinct wire layouts from standalone [LLM-Fold12 `FORMAT.md`](https://github.com/05yuki/LLM-Fold12/blob/main/FORMAT.md)
-(which uses a per-tensor Top-15 non-contiguous exponent LUT): here, static dense weights (`hooks/p12_linear.py`) use a
-contiguous `base..base+14` 15-exponent window + CSR escapes, hot-lend GPU slots pack per-expert slices in VMM memory,
-and CPU arenas use the 64-byte-header `P12B` layout — these byte layouts are not interchangeable across repos.
+`p12` (`p12_runtime.py`, `hooks/p12_linear.py`, `hooks/p12_moe.py`, `hooks/lora_kt.py`, `kt_kv_hot_lend.py`) builds
+`libyuzuri_p12.so` from pinned [LLM-Fold12](https://github.com/05yuki/LLM-Fold12) (`csrc/p12_v2.cu`, `csrc/p12_moe.cu`,
+`csrc/p12_lora.cu`) together with Yuzuri's KT hot-lend and CPU-arena kernels (`python/yuzuri/csrc/p12_hot_arena.cu`).
+All variants perform bit-exact zero-normalized BF16 packing (`-0.0` maps to `+0.0`). **Format note:** `p12_lora` and
+dynamic `hot-lend` slots use `LLM-Fold12`'s per-tensor Top-15 non-contiguous exponent LUT (`p12-lut`), while static dense
+weights (`hooks/p12_linear.py`) use a contiguous `base..base+14` 15-exponent window + CSR escapes, and CPU arenas use the
+64-byte-header `P12B` layout — these wire layouts are documented side by side in [LLM-Fold12 `FORMAT.md`](https://github.com/05yuki/LLM-Fold12/blob/main/FORMAT.md) and are not byte-interchangeable with one another.
 
 ### Format
 
@@ -187,7 +187,8 @@ On the latter, 131K prefill throughput increased by 34.0%.
   `nvcc` is present (override library path with `YUZURI_P12_LIB`).
 - Active by default on BF16 checkpoints whenever `libyuzuri_p12.so` is present.
 - Global off: `YUZURI_P12=0` or `serve.py ... --without p12-bf16`.
-- Per-path overrides: `SGLANG_P12_LINEAR=0|1`, `SGLANG_P12_MOE=0|1`, `KT_KV_HOT_P12=0|1`, `KT_BF16_P12_ARENA=0|1`.
+- **Bit-exact `p12 LoRA` decode fast path** (`hooks/lora_kt.py`, `csrc/p12_lora.cu`): when `KT_P12_LORA=1`, BF16 LoRA `A` and `B` pools are packed in place into static `p12-lut` buffers (`B^T` coalesced layout, fixed `max_esc` CSR escape budget) for `M <= 8` decode steps. Works inside captured `bs=1..4` CUDA graphs and under `YUZURI_PARK=1`.
+- **Per-path overrides**: `SGLANG_P12_LINEAR=0|1`, `SGLANG_P12_MOE=0|1`, `KT_KV_HOT_P12=0|1`, `KT_BF16_P12_ARENA=0|1`, `KT_P12_LORA=0|1`.
 - Tuning: `SGLANG_P12_GEMV_MAX_M` (`16`), `SGLANG_P12_MIN_ELEMS` (`131072`), `SGLANG_P12_SKIP_LM_HEAD` (`0`),
   `KT_KV_HOT_P12_RING_CAP` (`524288`).
 
@@ -221,6 +222,8 @@ Opt-in (`YUZURI_MEMT=1`, off by default). Stores snapshots under `YUZURI_MEMORY_
 `hooks/lora_kt.py` enables SGLang's dynamic LoRA path (`--enable-lora --lora-paths`) alongside `--kt-weight-path` and `p12_linear`:
 
 - Works transparently over `p12_linear`-packed BF16 base weights (LoRA deltas add onto the `p12` linear output without unpacking base weights).
+- Supports **DeepSeek-V4.1 Dense-LoRA**: hooks `DeepseekV4AttnBackend.enter_late_layer_tail` / `exit_late_layer_tail` so LoRA `batch_info` rebinds cleanly to the pruned `LateLayerTail` row count (`SWA_WINDOW` rows from `late_layer_start=20` onward) on long prefills (`>128` tokens), suppressing `return_logprob` pruning mismatches and restoring full-batch metadata on exit.
+- **Bit-exact `p12 LoRA` decode fast path (`KT_P12_LORA=1`)**: pre-allocates static CUDA-graph-safe `p12-lut` buffers on `set_lora_info` and packs BF16 LoRA `A`/`B` weights in place on `load_lora_weight_to_buffer`, cutting 40-layer SM120 LoRA decode overhead by ~1.60× (`0.00000` max error vs BF16) for `M <= 8` while falling back to SGLang's native `csgmv` / `sgmm` for `M > 8` or prefill. Fully compatible with `YUZURI_PARK=1` and mixed LoRA ON/OFF multi-stream decode.
 - Automatically normalizes HuggingFace 2-way split GDN adapters (`in_proj_qkv` + `in_proj_z`, or either alone) into SGLang's fused 4-slice `in_proj_qkvz` layout, and honors PEFT `use_rslora=true` (`lora_alpha / sqrt(r)`).
 - Omit `--lora-target-modules` when using `in_proj_qkvz` or `out_proj` so `lora_kt` infers all target modules from the adapter safetensors.
 - Fail-closed guard: rejects adapters containing `mlp.experts.*` under `--kt-weight-path`, since routed experts reside in kt-kernel CPU arenas and GPU hot slots rather than SGLang dense linear layers.
@@ -315,8 +318,9 @@ yuzuri/tools/front.py --port 8000 --serve-arg "--package --venv <the server's ve
 - A parked server leaves 1.0–1.9 GiB on a card (CUDA context, kernels, library workspaces).
 - Host RAM determines which models coexist, as every server keeps its experts in RAM while parked; launching beside
   other servers that exceed host RAM stops with the numbers.
-- `--model` also accepts per-model `serve.py` arguments after the directory, or a custom launcher (`tools/front.py --help`).
+- `--model` also accepts per-model `serve.py` arguments after the directory, or a custom launcher such as `serve.sh` (preserving launcher arguments via `YUZURI_SERVE_ARGS`; see `tools/front.py --help`).
   `--backend <url>` puts the front in front of manually launched servers started with `YUZURI_PARK=1`.
+- **LoRA & MEMT routing and pool parking:** `front.py` discovers each backend's loaded LoRA adapter names for `/v1/models` and routes `/v1/chat/completions` and `/v1/memory/commit` requests to the owning backend. `hooks/park.py` parks and resumes LoRA weight pools (including `KT_P12_LORA=1` static buffers) alongside model weights and wraps `Scheduler.handle_rpc_request` so `yuzuri_park` / `yuzuri_resume` work on SGLang versions that enforce `RPC_METHODS` allowlists.
 - A server started with `YUZURI_PARK=1` parks and resumes via `POST /yuzuri/park` and `/yuzuri/resume`, returning HTTP
   503 while parked.
 

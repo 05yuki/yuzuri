@@ -69,7 +69,7 @@ for name in sorted(_patched.MODULES):
   fi
   # libyuzuri_p12.so: pinned LLM-Fold12 core (p12_v2.cu, p12_moe.cu, p12_lora.cu) + Yuzuri KT hot/arena kernels (p12_hot_arena.cu)
   LLM_FOLD12_REPO="${LLM_FOLD12_REPO:-https://github.com/05yuki/LLM-Fold12.git}"
-  LLM_FOLD12_COMMIT="${LLM_FOLD12_COMMIT:-9761ae8c720b1e8dffcca2d88a30be14cf845228}"
+  LLM_FOLD12_COMMIT="${LLM_FOLD12_COMMIT:-7bb5b76d243eb2e61bcc2611eabe98ad76939d3d}"
   p12_core_dir="${LLM_FOLD12_DIR:-}"
   if [[ -z "$p12_core_dir" ]]; then
     p12_cache="${YUZURI_CACHE:-$HOME/.cache/yuzuri}/llm-fold12"
