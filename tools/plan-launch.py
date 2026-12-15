@@ -141,8 +141,18 @@ def plan(host, model, a):
     # pools; the card's node then had 135 GiB of arenas and the rank's own to hold and the kernel killed the rank
     # at arena page faults (12-01). The ranks' own and the token table are on the ranks' nodes unless the pools reach
     # past them, where both go over the pools' nodes in turn (hooks/host_tensor_nodes.py).
+    # Automatic host reserve from physical checkpoint & host-KV footprint (no magic 42 GiB constant):
+    # dense/hc/lm_head host copy + host embed + eager host-KV pool (when context exceeds card_context)
+    # + 10 GiB per rank for Python, pinned streamer buffers, and prefill host window headroom.
+    if a.host_reserve_gb is None:
+        host_kv_total = kv * tp if (a.context > 0 and fit < a.context) else 0.0
+        host_reserve_bytes = float(model["gpu_resident_bytes"] + model["embed_bytes"]) + host_kv_total + float(10 * GiB * tp)
+        host_reserve_gb = host_reserve_bytes / GiB
+    else:
+        host_reserve_gb = float(a.host_reserve_gb)
+        host_reserve_bytes = host_reserve_gb * GiB
     rank_nodes = [(by_node.get(g["numa_node"]) or usable[0])["node"] for g in ranks]
-    own_rank = (a.host_reserve_gb + a.host_extra_gb) * GiB / max(1, len(rank_nodes))
+    own_rank = (host_reserve_gb + a.host_extra_gb) * GiB / max(1, len(rank_nodes))
 
     def node_room(x):
         return 0.9 * x["mem_total"] - x.get("mem_held", x.get("mem_kernel", 0)) - x.get("watermark_high", 0)
@@ -217,7 +227,7 @@ def plan(host, model, a):
     # (--host-reserve-gb, --host-extra-gb) and so do the zones' watermarks. V4.1-1017 up and parked held 383 GiB of
     # 499; Flash-Next with its table in a file passed "63 + 21 of nine tenths of 96", took over 100 GiB, and its
     # load crawled in reclaim (11-22)
-    own = int((a.host_reserve_gb + a.host_extra_gb) * GiB)
+    own = int((host_reserve_gb + a.host_extra_gb) * GiB)
     floor = sum(x.get("watermark_high", 0) for x in usable)
     if a.beside and ram_need + park_host + own > ram_usable - floor:
         stop = (f"this model beside the servers that are up does not fit in RAM: it takes {ram_need / GiB:.0f} GiB "
@@ -237,7 +247,7 @@ def plan(host, model, a):
         # A cache sized to the last byte leaves the node at its low watermark with nothing reclaimable (shared and
         # pinned memory, no swap), and the next allocation there is an out-of-memory kill
         kept = sum(x.get("watermark_high", 0) for x in usable)
-        cache = int(ram_usable - kept - park_host - (a.host_reserve_gb + a.host_extra_gb) * GiB)
+        cache = int(ram_usable - kept - park_host - (host_reserve_gb + a.host_extra_gb) * GiB)
         what = ""
         if a.gguf:
             # kt-kernel's GGUF cache can keep, beside an IQ1_M tensor's rows, a copy laid out for the CPU decode
@@ -331,8 +341,8 @@ def main():
     ap.add_argument("--mamba-slots", type=int, default=8)
     ap.add_argument("--embed-host", type=int, default=1)
     ap.add_argument("--draft-bytes", type=float)
-    ap.add_argument("--host-reserve-gb", type=float, default=42.0,
-                    help="RAM the server takes beside the experts, GiB (only read when the experts do not fit in RAM)")
+    ap.add_argument("--host-reserve-gb", type=float, default=None,
+                    help="RAM the server takes beside the experts, GiB (default: auto-sized from dense, embed, host KV, and per-rank runtime)")
     ap.add_argument("--host-extra-gb", type=float, default=0.0, help="more RAM the launch takes beside that, GiB")
     ap.add_argument("--table-in-file", action="store_true", help="the launch reads the per-layer token table from a file: it is not counted as RAM")
     ap.add_argument("--park", action="store_true", help="the server can park (YUZURI_PARK=1): the host copy it keeps while it waits is counted")
