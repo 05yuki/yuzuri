@@ -58,6 +58,25 @@ def _scheduler(m):
 
     S.yuzuri_park, S.yuzuri_resume = yuzuri_park, yuzuri_resume
 
+    if hasattr(m, "RPC_METHODS"):
+        def make_rpc(orig):
+            def handle_rpc_request(self, recv_req):
+                if getattr(recv_req, "method", None) in ("yuzuri_park", "yuzuri_resume"):
+                    error = None
+                    try:
+                        getattr(self, recv_req.method)()
+                    except Exception as e:
+                        error = str(e)
+                    gather = getattr(m, "control_request_all_gather_object", None)
+                    errors = gather(error) if gather is not None else [error]
+                    errors = [e for e in dict.fromkeys(errors) if e is not None]
+                    return m.RpcReqOutput(success=not errors, message="; ".join(errors))
+                return orig(self, recv_req)
+
+            return handle_rpc_request
+
+        wrap(S, "handle_rpc_request", ["self", "recv_req"], make_rpc)
+
 
 def _http(m):
     if not ON:
