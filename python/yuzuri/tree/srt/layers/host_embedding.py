@@ -94,7 +94,11 @@ def move_embedding_to_host(embed) -> int:
     w = embed.weight
     if not w.is_cuda or w.dtype != torch.bfloat16 or w.numel() == 0:
         return 0
-    host = torch.empty(w.shape, dtype=w.dtype, pin_memory=True)
+    try:
+        from sglang.srt.layers.moe import kt_pinned
+        host = kt_pinned.empty(w.shape, w.dtype)
+    except ImportError:
+        host = torch.empty(w.shape, dtype=w.dtype, pin_memory=True)
     host.copy_(w.data)
     torch.cuda.synchronize()
     w.data = host

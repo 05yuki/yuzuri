@@ -25,7 +25,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 
 # what every model runs with, under any profile (serve.py lays it under the profile's own environment)
 COMMON_ENV = {
-    "KT_EXPERT_SHM": "1", "KT_KV_VMM": "1", "KT_PREFILL_LEND": "1",
+    "KT_EXPERT_SHM": "1", "KT_KV_VMM": "1", "KT_PREFILL_LEND": "1", "KT_FAST_PINNED": "1",
     "KT_PREFILL_LEND_HINT": "{cache_dir}/lend-hint-{key}",
     "KT_KV_HOT_LEND": "1", "KT_KV_HOT_EXTRA": "auto", "KT_KV_HOT_SPARE_FLOOR_MB": "1024",
     "KT_KV_HOT_DYNAMIC_SLOTS": "1", "KT_KV_HOT_DYNAMIC_RESIDENT": "1",

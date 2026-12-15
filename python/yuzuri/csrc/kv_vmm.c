@@ -228,6 +228,15 @@ void* kv_vmm_malloc_split(ssize_t size, int device, size_t device_bytes, int num
 // widened for the prefill plan's cap), so the size costs no memory at setup.
 void* kv_vmm_malloc_lazy(ssize_t size, int device) { return alloc_range(size, device, 1, (size_t)-1, 0); }
 
+static int host_lazy(void) {
+  static int v = -1;
+  if (v < 0) {
+    const char* e = getenv("KV_VMM_HOST_LAZY");
+    v = (!e || !e[0] || e[0] != '0') ? 1 : 0;
+  }
+  return v;
+}
+
 void* kv_vmm_malloc_shadow(ssize_t size, int device) { return alloc_range(size, device, 2, (size_t)-1, 0); }
 
 static void* alloc_range(ssize_t size, int device, int lazy, size_t device_bytes, int numa) {
@@ -274,7 +283,9 @@ static void* alloc_range(ssize_t size, int device, int lazy, size_t device_bytes
       return NULL;
     }
   }
+  int lazy_h = split && host_lazy();
   for (int i = 0; i < a.nch && !lazy; i++) {
+    if (lazy_h && is_host(&a, i)) continue;
     if (!map_chunk(&a, i)) {
       for (int j = 0; j < i; j++) unmap_chunk(&a, j);
       if (a.zero)
@@ -304,7 +315,7 @@ void kv_vmm_free(void* ptr, ssize_t size, int device, void* stream) {
         cuMemRelease(a->h[i]);
         a->h[i] = 0;
       } else {
-        released[a->device] -= a->chunk;
+        if (!is_host(a, i)) released[a->device] -= a->chunk;
         if (a->zero) zero_unmap(a, at);  // the zero chunk
       }
     }
@@ -394,6 +405,30 @@ long long kv_vmm_restore(void* ptr, size_t off, size_t len) {
       n += a->chunk;
     }
     released[a->device] -= n;
+  }
+  pthread_mutex_unlock(&mu);
+  return n;
+}
+
+long long kv_vmm_ensure_host(void* ptr, size_t off, size_t len) {
+  pthread_mutex_lock(&mu);
+  alloc_t* a = find((uintptr_t)ptr);
+  long long n = 0;
+  int i0, i1;
+  if (a && range_touched(a, (uintptr_t)ptr, off, len, &i0, &i1)) {
+    for (int i = i0; i < i1; i++) {
+      if (!is_host(a, i) || a->h[i]) continue;
+      if (!map_chunk(a, i)) {
+        pthread_mutex_unlock(&mu);
+        return -1;
+      }
+      if (!ok(cuMemsetD8(a->va + (size_t)i * a->chunk, 0, a->chunk), "cuMemsetD8 (ensure host)")) {
+        unmap_chunk(a, i);
+        pthread_mutex_unlock(&mu);
+        return -1;
+      }
+      n += a->chunk;
+    }
   }
   pthread_mutex_unlock(&mu);
   return n;
@@ -584,7 +619,7 @@ long long kv_vmm_unplace(void* ptr, size_t device_bytes) {
       n += a->chunk;
     } else {
       if (a->zero) zero_unmap(a, at);
-      released[a->device] -= a->chunk;
+      if (!is_host(a, i)) released[a->device] -= a->chunk;
     }
     if (!map_handle(at, a->chunk, h, a->device)) {
       cuMemRelease(h);
@@ -663,7 +698,7 @@ static long long place_range_impl(void* ptr, size_t off, size_t len, int to_devi
       a->h[i] = 0;
     } else {
       if (a->zero) zero_unmap(a, at);
-      released[a->device] -= a->chunk;
+      if (!is_host(a, i)) released[a->device] -= a->chunk;
     }
     if (!map_handle(at, a->chunk, h, a->device)) {
       cuMemRelease(h);

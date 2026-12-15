@@ -82,7 +82,11 @@ def install(model) -> int:
         for p in mod.parameters():
             if not p.is_cuda or p.numel() == 0:
                 continue
-            host = torch.empty(p.shape, dtype=p.dtype, pin_memory=True)
+            try:
+                from sglang.srt.layers.moe import kt_pinned
+                host = kt_pinned.empty(p.shape, p.dtype)
+            except ImportError:
+                host = torch.empty(p.shape, dtype=p.dtype, pin_memory=True)
             host.copy_(p.data)
             store.append((p, host))
         if not store:

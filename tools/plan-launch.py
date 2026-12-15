@@ -141,12 +141,18 @@ def plan(host, model, a):
     # pools; the card's node then had 135 GiB of arenas and the rank's own to hold and the kernel killed the rank
     # at arena page faults (12-01). The ranks' own and the token table are on the ranks' nodes unless the pools reach
     # past them, where both go over the pools' nodes in turn (hooks/host_tensor_nodes.py).
-    # Automatic host reserve from physical checkpoint & host-KV footprint (no magic 42 GiB constant):
-    # dense/hc/lm_head host copy + host embed + eager host-KV pool (when context exceeds card_context)
-    # + 10 GiB per rank for Python, pinned streamer buffers, and prefill host window headroom.
+    # Automatic host reserve from physical checkpoint & pool footprint (zero model hardcoding):
+    # dense/hc/lm_head host copy + host embed + multimodal vision copy + kt-kv-hot pinned banks
+    # + lazy host-KV growth reserve (capped at 4 GiB/rank since kv_vmm_malloc_split maps host chunks
+    # lazily on demand). Pre-launch planning adds a modest process base; live post-init sizing in
+    # loader_seams.py measures actual Node MemFree after Python/SGLang/adapters are resident.
+    vision_bytes = float(b.get("vision", {}).get("bytes", 0))
+    hot_banks_bytes = float(2 * layer_slots * tp)
+    host_kv_total = kv * tp if (a.context > 0 and fit < a.context) else 0.0
+    host_kv_reserve = min(host_kv_total, float(4 * GiB * tp))
+    post_load_bytes = float(model["gpu_resident_bytes"] + model["embed_bytes"]) + vision_bytes + hot_banks_bytes + host_kv_reserve
     if a.host_reserve_gb is None:
-        host_kv_total = kv * tp if (a.context > 0 and fit < a.context) else 0.0
-        host_reserve_bytes = float(model["gpu_resident_bytes"] + model["embed_bytes"]) + host_kv_total + float(10 * GiB * tp)
+        host_reserve_bytes = post_load_bytes + float(10 * GiB * tp)
         host_reserve_gb = host_reserve_bytes / GiB
     else:
         host_reserve_gb = float(a.host_reserve_gb)
@@ -298,7 +304,7 @@ def plan(host, model, a):
             # without the package's pool (kv-vmm, host KV off): the tokens of KV the card itself holds, and SGLang's
             # static share of the card that leaves the graphs and the decode's free memory
             "card_context": max(4096, min(a.context, fit)), "card_fraction": round(budget / vram, 3), "kv_bytes_per_token": kv_tok, "kv_dtype": a.kv_dtype, "mamba_slots": a.mamba_slots, "chunk": chunk,
-            "cpu_pools": pools, "node_need": {str(n): int(v) for n, v in sorted(node_need(pools).items())}, "threads": threads, "expert_cache_bytes": cache, "expert_cache_iq1m_copy": repack, "ram_usable": ram_usable, "ram_held_now": held_now, "ram_need_experts_ple": ram_need, "ram_park_host": park_host, "table_in_file": bool(a.table_in_file), "stop": stop, "notes": notes}
+            "cpu_pools": pools, "node_need": {str(n): int(v) for n, v in sorted(node_need(pools).items())}, "threads": threads, "expert_cache_bytes": cache, "expert_cache_iq1m_copy": repack, "expert_cache_post_load_bytes": int(post_load_bytes), "ram_usable": ram_usable, "ram_held_now": held_now, "ram_need_experts_ple": ram_need, "ram_park_host": park_host, "table_in_file": bool(a.table_in_file), "stop": stop, "notes": notes}
 
 
 def table(p):

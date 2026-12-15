@@ -113,10 +113,53 @@ def _install(m):
 
         return _modules_with_quant_method
 
+    def _live_size_expert_cache():
+        """Size KT_MXFP4_EXPERT_CACHE_GIB from live Node MemFree after Python/SGLang/adapters are resident."""
+        if os.environ.get("KT_EXPERT_CACHE_LIVE_SIZE") != "1":
+            return
+        if float(os.environ.get("KT_MXFP4_EXPERT_CACHE_GIB", "0") or 0) <= 0:
+            return
+        post_load = int(os.environ.get("KT_EXPERT_CACHE_POST_LOAD_BYTES", "0") or 0)
+        if post_load <= 0:
+            return
+        try:
+            node = 0
+            nodes_env = os.environ.get("KT_NUMA_NODES", "").strip()
+            if nodes_env:
+                node = int(nodes_env.split(",")[0].split()[0])
+            mi = {}
+            with open(f"/sys/devices/system/node/node{node}/meminfo") as f:
+                for line in f:
+                    p = line.split()
+                    if len(p) >= 4:
+                        mi[p[2].rstrip(":")] = int(p[3]) << 10
+            avail = mi.get("MemFree", 0) + max(0, mi.get("FilePages", 0) - mi.get("Shmem", 0))
+            wmark, here = 0, False
+            with open("/proc/zoneinfo") as f:
+                for line in f:
+                    p = line.split()
+                    if p and p[0] == "Node":
+                        here = int(p[1].rstrip(",")) == node
+                    elif here and len(p) == 2 and p[0] == "high":
+                        wmark += int(p[1]) * 4096
+            if avail <= 0:
+                return
+            # 1.03 accounts for kernel memfd slab + cudaHostRegister IOMMU/page-table overhead (~3%).
+            live_gib = max(1, int((avail - wmark - post_load) / 1.03 // (1 << 30)))
+            os.environ["KT_MXFP4_EXPERT_CACHE_GIB"] = str(live_gib)
+            logger.info(
+                "[yuzuri] expert cache live-sized from node %d: %d GiB "
+                "(avail %.1f - wmark_high %.1f - post_load %.1f GiB / 1.03)",
+                node, live_gib, avail / (1 << 30), wmark / (1 << 30), post_load / (1 << 30),
+            )
+        except Exception as exc:
+            logger.warning("[yuzuri] expert cache live-size skipped: %s", exc)
+
     def postprocess(orig):
         def postprocess_weights(model, target_device):
             from sglang.srt.layers.moe import kt_lend
 
+            _live_size_expert_cache()
             got = orig(model, target_device)
             if os.environ.get("SGLANG_EMBED_ON_HOST", "0") == "1":
                 from sglang.srt.layers.host_embedding import move_embedding_to_host

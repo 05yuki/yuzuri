@@ -698,6 +698,7 @@ class KTStreamPrefill:
         # part, and one DMA graph per (layer, group).
         self._arenas = {}
         self._arena_parts = {}  # layer_idx -> the parts' arenas (see _map_expert_arenas)
+        self._registered = set()
         self._segs = [(0, 0, self.N, 0, self.N)]
         self._seg_whole = True
         # The SGLang runner wrapper around cutlass_fused_moe costs ~11 ms of
@@ -1110,7 +1111,7 @@ class KTStreamPrefill:
                  f"2b={n2} 4b={n4} 8b={n8}) in {(time.perf_counter() - t0) * 1e3:.1f} ms")
 
     def _register_arenas(self, layer_idx: int):
-        if layer_idx in self._registered:
+        if layer_idx in self._registered or layer_idx not in self._arenas:
             return
         t0 = time.time()
         total = 0

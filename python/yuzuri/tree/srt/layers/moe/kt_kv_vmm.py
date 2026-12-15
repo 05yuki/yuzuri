@@ -90,6 +90,9 @@ def _load():
         _lib.kv_vmm_malloc_split.argtypes = [ctypes.c_ssize_t, ctypes.c_int, ctypes.c_size_t, ctypes.c_int]
         _lib.kv_vmm_device_bytes.restype = ctypes.c_size_t
         _lib.kv_vmm_device_bytes.argtypes = [ctypes.c_void_p]
+    if hasattr(_lib, "kv_vmm_ensure_host"):
+        _lib.kv_vmm_ensure_host.restype = ctypes.c_longlong
+        _lib.kv_vmm_ensure_host.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t]
     if hasattr(_lib, "kv_vmm_park"):  # a library built before the park has neither
         _lib.kv_vmm_park.restype = ctypes.c_longlong
         _lib.kv_vmm_park.argtypes = [ctypes.c_int]
@@ -623,6 +626,16 @@ def maybe_place(forward_batch) -> None:
     decode after an extend, the rows in flight (host_in_flight)."""
     if HOST is None or (HOST.get("pending") is None and not HOST.get("go")):
         return
+    try:
+        if not torch.cuda.is_current_stream_capturing():
+            loc0 = getattr(forward_batch, "out_cache_loc", None)
+            if loc0 is not None and loc0.numel() > 0:
+                mode0 = getattr(forward_batch, "forward_mode", None)
+                is_ext0 = bool(mode0 is not None and mode0.is_extend())
+                if is_ext0 or HOST.get("pending") is not None:
+                    _ensure_host_for_loc(torch.cuda.current_device(), loc0)
+    except Exception:
+        pass
     if HOST.get("pending") is None:
         mode = getattr(forward_batch, "forward_mode", None)
         if mode is not None and mode.is_extend():
@@ -973,7 +986,16 @@ def _host_tensor(shape, dtype, index: int) -> torch.Tensor:
         outer *= int(n)
     rows = int(shape[d])
     HOST_INFO[t.data_ptr()] = {"outer": outer, "rows": rows, "block": t.nbytes // outer,
-                               "row": t.nbytes // (outer * rows), "dev": 0, "numa": nodes[0]}
+                               "row": t.nbytes // (outer * rows), "dev": 0, "numa": nodes[0], "host_hi": 0}
+    if hasattr(lib, "kv_vmm_ensure_host"):
+        ch = int(lib.kv_vmm_chunk_at(ctypes.c_void_p(t.data_ptr()))) or (8 << 20)
+        ptr = ctypes.c_void_p(t.data_ptr())
+        for o in range(outer):
+            base = o * (t.nbytes // outer)
+            blk = t.nbytes // outer
+            lib.kv_vmm_ensure_host(ptr, ctypes.c_size_t(base), ctypes.c_size_t(min(blk, ch)))
+            tail = max(0, blk - ch)
+            lib.kv_vmm_ensure_host(ptr, ctypes.c_size_t(base + tail), ctypes.c_size_t(blk - tail))
     HOST_MADE.append(t)
     if os.environ.get("KT_HOST_KV_DEBUG") == "1":  # the pool's host tensors as they are made, and their sum
         total = sum(x.nbytes for x in HOST_MADE if x.device.index == index)
@@ -984,6 +1006,40 @@ def _host_tensor(shape, dtype, index: int) -> torch.Tensor:
 
 def _info(t):
     return HOST_INFO[t.data_ptr()]
+
+
+def _ensure_host_for_loc(index: int, loc) -> None:
+    """Map lazy HOST_NUMA chunks up to max(loc)+1 before a forward writes host-region KV slots."""
+    lib = _load()
+    if not hasattr(lib, "kv_vmm_ensure_host"):
+        return
+    hi_tok = int(loc.max().item()) + 1
+    if hi_tok <= 0:
+        return
+    mapped = 0
+    for t in HOST_MADE:
+        if t.device.index != index:
+            continue
+        i = _info(t)
+        tr = _tokens_a_row(t)
+        want_rows = min(i["rows"], (hi_tok + tr - 1) // tr + 1)
+        if want_rows <= i["dev"] or want_rows <= i.get("host_hi", 0):
+            continue
+        lo_row = max(i["dev"], i.get("host_hi", 0))
+        ptr = ctypes.c_void_p(t.data_ptr())
+        ok = True
+        for o in range(i["outer"]):
+            base = o * i["block"]
+            n = int(lib.kv_vmm_ensure_host(ptr, ctypes.c_size_t(base + lo_row * i["row"]),
+                                           ctypes.c_size_t((want_rows - lo_row) * i["row"])))
+            if n < 0:
+                ok = False
+                break
+            mapped += n
+        if ok:
+            i["host_hi"] = want_rows
+    if mapped > 0:
+        torch.cuda.synchronize(index)
 
 
 def _set_rows(t, rows: int, live: bool = False) -> int:

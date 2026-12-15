@@ -824,7 +824,11 @@ def main():
         if method == "MXFP4":
             if tp != 1:
                 raise SystemExit("the MXFP4 expert cache serves one GPU: --tp 1 (CUDA_VISIBLE_DEVICES picks the card)")
+            explicit_mxc = "KT_MXFP4_EXPERT_CACHE_GIB" in env
             env.setdefault("KT_MXFP4_EXPERT_CACHE_GIB", str(cache_gib))
+            if not explicit_mxc and plan.get("expert_cache_post_load_bytes"):
+                env.setdefault("KT_EXPERT_CACHE_POST_LOAD_BYTES", str(int(plan["expert_cache_post_load_bytes"])))
+                env.setdefault("KT_EXPERT_CACHE_LIVE_SIZE", "1")
         elif method == "LLAMAFILE":
             env.setdefault("KT_GGUF_EXPERT_CACHE_GIB", str(cache_gib))
             env["KT_GGUF_STREAM_SOURCE"] = "nvme"

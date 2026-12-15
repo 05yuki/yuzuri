@@ -579,10 +579,11 @@ def _node_need(rows: int) -> int:
     pts = NODE_STATE.get("pts") or {}
     if not pts:
         return 0
-    # A larger zero-growth window demonstrates that the initial allocation
-    # need not recur. Drop only that first observation, never a repeated peak.
+    # A larger window taking far less than the first demonstrates that the initial allocation
+    # (e.g., lazy caches or one-time host buffers) need not recur. Drop only that first observation,
+    # never a repeated peak.
     first, initial = NODE_STATE.get("first", (None, 0))
-    if initial and pts.get(first) == initial and any(r > first and not v for r, v in pts.items()):
+    if initial and pts.get(first) == initial and any(r > first and v < initial // 2 for r, v in pts.items()):
         pts = dict(pts)
         pts[first] = NODE_STATE["repeat_peak"]
     sizes = sorted(pts)

@@ -6,7 +6,7 @@ The launcher sets what a run needs. A variable here is a switch for a measuremen
 
 Default is the value the code falls back to. A dash means the code only checks whether it is set, or takes the default from elsewhere.
 
-334 names.
+336 names.
 
 ## KT_
 
@@ -24,6 +24,8 @@ Default is the value the code falls back to. A dash means the code only checks w
 | `KT_DENSE_FP8` | `"0"` | hc_mix_m1.py |
 | `KT_DENSE_FP8_LM_HEAD` | `"0"` | hc_mix_m1.py |
 | `KT_DENSE_PREFILL_MXFP8` | `"1"` | hc_mix_m1.py |
+| `KT_EXPERT_CACHE_LIVE_SIZE` | - | loader_seams.py |
+| `KT_EXPERT_CACHE_POST_LOAD_BYTES` | `"0"` | loader_seams.py |
 | `KT_EXPERT_SHM_HUGEPAGE` | `"0"` | kt_stream_prefill_nvfp4.py |
 | `KT_FAST_PINNED` | - | kt_pinned.py |
 | `KT_FAST_PINNED_MIN` | `str(64 << 20)` | kt_pinned.py |
@@ -201,13 +203,13 @@ Default is the value the code falls back to. A dash means the code only checks w
 | `KT_MTP_MMQ_CHUNK` | `"2048"` | kt_gguf_draft.py |
 | `KT_MULTI_GRAPH_IDLE_STEPS` | `"128"` | multi_graph_offload.py |
 | `KT_MULTI_GRAPH_OFFLOAD` | `"1"` | multi_graph_offload.py |
-| `KT_MXFP4_EXPERT_CACHE_GIB` | `"0"` | kt_stream_prefill.py |
+| `KT_MXFP4_EXPERT_CACHE_GIB` | `"0"` | kt_stream_prefill.py, loader_seams.py |
 | `KT_MXFP4_STREAM_PIECE_KIB` | `"1024"` | kt_stream_prefill.py |
 | `KT_MXFP4_STREAM_READERS` | `"8"` | kt_stream_prefill.py |
 | `KT_MXFP4_STREAM_REPORT` | `"40"` | kt_stream_prefill.py |
 | `KT_NAN_TRACE` | - | model_runner_seams.py |
 | `KT_NAN_TRACE_LINES` | `"12"` | kt_nan_trace.py |
-| `KT_NUMA_NODES` | - | kt_ep_methods.py |
+| `KT_NUMA_NODES` | `""` | kt_ep_methods.py, loader_seams.py |
 | `KT_NVFP4_DECODE_CHECK` | `"0"` | kt_nvfp4_decode.py |
 | `KT_NVFP4_DECODE_G1` | `"16,128,8"` | kt_nvfp4_decode.py |
 | `KT_NVFP4_DECODE_G2` | `"16,4"` | kt_nvfp4_decode.py |
