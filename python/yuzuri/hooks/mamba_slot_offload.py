@@ -67,7 +67,7 @@ def _ensure_vram_for_promote(need_bytes: int) -> None:
     if not getattr(h, "LAYERS", None):
         return
     lent = int(h.STATE.get("lent_slots", 0) or 0)
-    margin = 512 << 20
+    margin = 768 << 20
     n = 0
     if need_bytes > 0 and lent > 0:
         try:
@@ -154,7 +154,7 @@ def _tail_ranges(tensor, keep_slots: int, gran: int):
 
 
 def _chunks_for_slots(spec: dict, slots: set[int]) -> set[int]:
-    """Return exact gran-aligned byte offsets within the tail region touched by slots."""
+    """Return exact tensor-absolute gran-aligned byte offsets within the tail region touched by slots."""
     if not slots:
         return set()
     gran = spec["gran"]
@@ -165,25 +165,25 @@ def _chunks_for_slots(spec: dict, slots: set[int]) -> set[int]:
     num_layers = spec["num_layers"]
     layer_stride = spec["layer_stride"]
 
-    per_layer_offs: set[int] = set()
-    for s in slots:
-        if s < 0 or s >= num_slots:
-            continue
-        b0 = s * slot_stride
-        b1 = (s + 1) * slot_stride
-        if b1 <= keep_bytes or b0 >= end_bytes:
-            continue
-        c0 = max(keep_bytes, (b0 // gran) * gran)
-        c1 = min(end_bytes, ((b1 + gran - 1) // gran) * gran)
-        for c in range(c0, c1, gran):
-            per_layer_offs.add(c)
-    if not per_layer_offs:
+    valid_slots = [s for s in slots if 0 <= s < num_slots]
+    if not valid_slots:
         return set()
     out: set[int] = set()
     for layer in range(num_layers):
         base = layer * layer_stride
-        for c in per_layer_offs:
-            out.add(base + c)
+        tail_lo = ((base + keep_bytes + gran - 1) // gran) * gran
+        tail_hi = ((base + end_bytes) // gran) * gran
+        if tail_hi <= tail_lo:
+            continue
+        for s in valid_slots:
+            ab0 = base + s * slot_stride
+            ab1 = base + (s + 1) * slot_stride
+            if ab1 <= tail_lo or ab0 >= tail_hi:
+                continue
+            c0 = max(tail_lo, (ab0 // gran) * gran)
+            c1 = min(tail_hi, ((ab1 + gran - 1) // gran) * gran)
+            for c in range(c0, c1, gran):
+                out.add(c)
     return out
 
 
@@ -459,20 +459,37 @@ def _install(m):
                 return
             tensor_ranges = []
             specs = []
+            import ctypes
+
+            lib = None
+            try:
+                lib = vmm._load()
+            except Exception:
+                lib = None
             for t in _iter_pool_tensors(self):
-                try:
-                    gran = int(vmm.chunk_of(t))
-                except Exception:
-                    gran = 2 << 20
+                gran = 0
+                if lib is not None and hasattr(lib, "kv_vmm_chunk_at"):
+                    try:
+                        gran = int(lib.kv_vmm_chunk_at(ctypes.c_void_p(int(t.data_ptr()))))
+                    except Exception:
+                        gran = 0
+                if gran <= 0:
+                    try:
+                        gran = int(vmm.chunk_of(t))
+                    except Exception:
+                        gran = 2 << 20
                 spec = _tensor_spec(t, keep, gran)
                 if spec is not None:
-                    span = spec["end_bytes"] - spec["keep_bytes"]
-                    rs = [
-                        (layer * spec["layer_stride"] + spec["keep_bytes"], span)
-                        for layer in range(spec["num_layers"])
-                    ]
-                    tensor_ranges.append((t, rs))
-                    specs.append(spec)
+                    rs = []
+                    for layer in range(spec["num_layers"]):
+                        base = layer * spec["layer_stride"]
+                        lo = ((base + spec["keep_bytes"] + gran - 1) // gran) * gran
+                        hi = ((base + spec["end_bytes"]) // gran) * gran
+                        if hi > lo:
+                            rs.append((lo, hi - lo))
+                    if rs:
+                        tensor_ranges.append((t, rs))
+                        specs.append(spec)
             if not tensor_ranges:
                 return
             try:
