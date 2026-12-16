@@ -886,10 +886,18 @@ _PLAN_MARGIN = os.environ.get("KT_PREFILL_PLAN_MARGIN_MB")
 
 def _margin() -> int:
     if _PLAN_MARGIN not in (None, ""):
-        return int(float(_PLAN_MARGIN) * (1 << 20))
-    from sglang.srt.layers.moe import kt_lend
+        base = int(float(_PLAN_MARGIN) * (1 << 20))
+    else:
+        from sglang.srt.layers.moe import kt_lend
 
-    return kt_lend.MARGIN
+        base = kt_lend.MARGIN
+    try:
+        from yuzuri.hooks import mamba_slot_offload
+
+        base += int(mamba_slot_offload.promote_headroom_bytes())
+    except Exception:
+        pass
+    return base
 
 
 def _ready() -> bool:

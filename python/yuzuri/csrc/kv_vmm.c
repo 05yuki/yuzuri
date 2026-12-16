@@ -232,7 +232,7 @@ static int host_lazy(void) {
   static int v = -1;
   if (v < 0) {
     const char* e = getenv("KV_VMM_HOST_LAZY");
-    v = (!e || !e[0] || e[0] != '0') ? 1 : 0;
+    v = (e && e[0] && e[0] != '0') ? 1 : 0;
   }
   return v;
 }
@@ -284,8 +284,12 @@ static void* alloc_range(ssize_t size, int device, int lazy, size_t device_bytes
     }
   }
   int lazy_h = split && host_lazy();
+  int probed_h = 0;
   for (int i = 0; i < a.nch && !lazy; i++) {
-    if (lazy_h && is_host(&a, i)) continue;
+    if (lazy_h && is_host(&a, i)) {
+      if (probed_h) continue;
+      probed_h = 1;  // probe-map one host chunk so an invalid/OOM NUMA node fails cleanly here
+    }
     if (!map_chunk(&a, i)) {
       for (int j = 0; j < i; j++) unmap_chunk(&a, j);
       if (a.zero)

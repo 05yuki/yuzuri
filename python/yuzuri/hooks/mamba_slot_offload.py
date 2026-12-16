@@ -401,6 +401,27 @@ def _live_pools():
     return out
 
 
+def promote_headroom_bytes() -> int:
+    """VRAM headroom reserved for imminent tail-slot promotes during prefill planning.
+
+    Returns 0 when no MambaPool is offloaded, so non-Mamba models are unaffected.
+    """
+    headroom = 0
+    for pool in _live_pools():
+        if not getattr(pool, "_kt_mamba_offloaded", False):
+            continue
+        specs = getattr(pool, "_kt_mamba_specs", None) or []
+        gpu_chunks = getattr(pool, "_kt_mamba_gpu_chunks", None) or {}
+        offloaded = int(getattr(pool, "_kt_mamba_offloaded_bytes", 0) or 0)
+        if not specs or offloaded <= 0:
+            continue
+        # Reserve 2 tail slots' chunk footprint during prefill planning so mid-prefill
+        # slot swaps and alloc_extend KV mapping cannot exceed free VRAM.
+        two_slots = sum(int(s["gran"]) * int(s["num_layers"]) * 2 for s in specs)
+        headroom += min(offloaded, two_slots)
+    return headroom
+
+
 def _sync_forward(model_runner, forward_batch) -> None:
     pools = _live_pools()
     if not pools:
