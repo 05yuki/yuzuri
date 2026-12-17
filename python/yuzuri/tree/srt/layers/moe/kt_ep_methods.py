@@ -370,6 +370,17 @@ def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
     ):
         with _gpu_local_experts(self, layer):
             self.gpu_method.process_weights_after_loading(layer)
+        # FlashInfer CUTLASS MoE checks swiglu_limit.size(0) == resident GPU expert count,
+        # while schemes such as CompressedTensorsW4A4NvFp4MoE materialize it for layer.num_local_experts.
+        sw = getattr(layer, "_cutlass_swiglu_params", None)
+        w13 = getattr(layer, "w13_weight", None)
+        if sw is not None and w13 is not None and w13.ndim >= 1:
+            e_res = int(w13.shape[0])
+            if any(t is not None and t.ndim >= 1 and int(t.shape[0]) > e_res for t in sw):
+                layer._cutlass_swiglu_params = tuple(
+                    t[:e_res].contiguous() if (t is not None and t.ndim >= 1 and int(t.shape[0]) > e_res) else t
+                    for t in sw
+                )
 
     # 2. Load CPU weights using KT wrapper
     if self.tp_rank == 0 and self.wrapper is not None:

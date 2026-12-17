@@ -63,15 +63,24 @@ def _load(mmv_y=None, rpw=None, per_route=False, table=False):
         _exts[key] = load_inline(
             f"kt_gguf_moe_multi_m{MAX_TOKENS}_y{mmv_y}_r{rpw}" + ("_routes" if per_route else "") + ("_ptr" if table else ""),
             cpp_sources="torch::Tensor kt_moe_a8_vec_multi(torch::Tensor X, torch::Tensor W, torch::Tensor topk_ids,"
-                        " int64_t top_k, int64_t type, int64_t row, int64_t tokens);",
+                        " int64_t top_k, int64_t type, int64_t row, int64_t tokens);\n"
+                        "int64_t kt_pcie_hybrid_fn_ptr(int64_t device_id, int64_t max_K, int64_t max_N,"
+                        " int64_t max_w13_bytes, int64_t max_w2_bytes, int64_t used_types_mask);",
             cuda_sources=(d / "kt_gguf_moe_multi.cu").read_text(),
-            functions=["kt_moe_a8_vec_multi"],
+            functions=["kt_moe_a8_vec_multi", "kt_pcie_hybrid_fn_ptr"],
             extra_cuda_cflags=["-O3", f"-I{d}", f"-DKT_MAXM={MAX_TOKENS}", f"-DKT_MMV_Y={mmv_y}", f"-DKT_RPW={rpw}",
                                f"-DKT_PER_ROUTE={int(per_route)}", f"-DKT_PTR_TABLE={int(table)}"],
             extra_include_paths=[str(d)],
             verbose=False,
         )
     return _exts[key]
+
+
+def pcie_hybrid_fn_ptr(device_id: int, max_K: int, max_N: int, max_w13_bytes: int, max_w2_bytes: int,
+                       used_types_mask: int = 0) -> int:
+    """Initialize staging buffers on device_id and return C function pointer for kt_pcie_hybrid_run."""
+    return int(_load(per_route=False, table=False).kt_pcie_hybrid_fn_ptr(
+        int(device_id), int(max_K), int(max_N), int(max_w13_bytes), int(max_w2_bytes), int(used_types_mask)))
 
 
 def enabled() -> bool:

@@ -336,10 +336,10 @@ def _input_quant(layer, which: str):
     `*_input_scale_quant` (ModelOpt), else compressed-tensors' `*_input_global_scale` (its min over experts, as
     SGLang's own compressed-tensors scheme takes it), else neutral."""
     q = getattr(layer, f"{which}_input_scale_quant", None)
-    if q is not None:
+    if q is not None and q.numel() > 0:
         return q.reshape(-1)[0]
     g = getattr(layer, f"{which}_input_global_scale", None)
-    if g is not None:
+    if g is not None and g.numel() > 0:
         return g.min()
     return torch.ones((), device=_layer_device(layer))
 

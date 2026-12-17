@@ -21,17 +21,39 @@ GGML_IQ3_XXS = 18
 GGML_IQ3_S = 21
 GGML_IQ4_XS = 23
 GGML_IQ4_NL = 20
+GGML_MXFP4 = 39
 GGML_Q2_0 = 42
 
-# type id -> (block elements, block bytes)
-BLOCK_INFO = {
+# Triton-implemented types (types sgl_kernel.ggml_dequantize does not cover or where Triton is preferred).
+TRITON_TYPES = {
+    GGML_IQ2_S,
+    GGML_IQ3_XXS,
+    GGML_IQ3_S,
+    GGML_IQ4_XS,
+    GGML_IQ4_NL,
+    GGML_MXFP4,
+    GGML_Q2_0,
+}
+
+# type id -> (block elements, block bytes): dynamically populated from gguf.GGML_QUANT_SIZES
+# so any standard GGML quant type (Q2_K..Q6_K, Q4_0..Q8_0, IQ*, BF16/F16/F32, etc.) is accepted
+# without a hardcoded allowlist; custom/newer types are overlaid below.
+BLOCK_INFO = {}
+try:
+    import gguf as _gguf
+    for _qt, (_blck, _tsize) in _gguf.GGML_QUANT_SIZES.items():
+        BLOCK_INFO[int(_qt)] = (int(_blck), int(_tsize))
+except Exception:
+    pass
+BLOCK_INFO.update({
     GGML_IQ2_S: (256, 82),
     GGML_IQ3_XXS: (256, 98),
     GGML_IQ3_S: (256, 110),
     GGML_IQ4_XS: (256, 136),
     GGML_IQ4_NL: (32, 18),
+    GGML_MXFP4: (32, 17),
     GGML_Q2_0: (64, 18),
-}
+})
 
 _tables = {}
 
@@ -46,6 +68,10 @@ def tables(device):
             "iq3s": torch.tensor(T.IQ3S_GRID_BYTES, dtype=u8, device=device),
             "ksigns": torch.tensor(T.KSIGNS_IQ2XS, dtype=u8, device=device),
             "kvalues": torch.tensor(T.KVALUES_IQ4NL, dtype=torch.int8, device=device),
+            "kvalues_mxfp4": torch.tensor(
+                (0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12),
+                dtype=torch.int8, device=device,
+            ),
         }
         _tables[device] = t
     return t
@@ -165,6 +191,24 @@ def _iq4_nl_kernel(raw_ptr, out_ptr, kvalues_ptr, raw_stride, out_stride, TYPE_S
 
 
 @triton.jit
+def _mxfp4_kernel(raw_ptr, out_ptr, kvalues_ptr, raw_stride, out_stride, TYPE_SIZE: tl.constexpr):
+    # eight 32-wide blocks per program; block_mxfp4 = 1-byte E8M0 scale + 16 bytes of nibbles
+    e = tl.program_id(1)
+    b = tl.program_id(0)
+    j = tl.arange(0, 256)
+    bl = b * 8 + j // 32
+    jl = j % 32
+    base = raw_ptr + e * raw_stride + bl * TYPE_SIZE
+    exp = tl.load(base).to(tl.uint32)
+    bits = tl.where(exp < 2, tl.full(exp.shape, 0x00200000, tl.uint32) << exp, (exp - 1) << 23)
+    d = bits.to(tl.float32, bitcast=True)
+    q = tl.load(base + 1 + (jl % 16)).to(tl.int32)
+    nib = tl.where(jl < 16, q & 0xF, q >> 4)
+    v = tl.load(kvalues_ptr + nib).to(tl.float32)
+    tl.store(out_ptr + e * out_stride + b * 256 + j, (d * v).to(tl.bfloat16))
+
+
+@triton.jit
 def _q2_0_kernel(raw_ptr, out_ptr, raw_stride, out_stride, TYPE_SIZE: tl.constexpr):
     # four 64-wide blocks per program
     e = tl.program_id(1)
@@ -203,7 +247,12 @@ def dequant_experts(raw: torch.Tensor, raw_stride: int, type_id: int, n: int, ro
         _iq4_xs_kernel[grid](raw, out, t["kvalues"], raw_stride, out.stride(0), TYPE_SIZE=tsize)
     elif type_id == GGML_IQ4_NL:
         _iq4_nl_kernel[grid](raw, out, t["kvalues"], raw_stride, out.stride(0), TYPE_SIZE=tsize)
+    elif type_id == GGML_MXFP4:
+        _mxfp4_kernel[grid](raw, out, t["kvalues_mxfp4"], raw_stride, out.stride(0), TYPE_SIZE=tsize)
     elif type_id == GGML_Q2_0:
         _q2_0_kernel[grid](raw, out, raw_stride, out.stride(0), TYPE_SIZE=tsize)
     else:
-        raise ValueError(f"no GPU dequantizer for ggml type {type_id}")
+        from sgl_kernel import ggml_dequantize
+        rowbytes = cols // blck * tsize
+        w = raw[:n * raw_stride].view(n, raw_stride)[:, :rows * rowbytes].reshape(n * rows, rowbytes)
+        out.copy_(ggml_dequantize(w, type_id, n * rows, cols, torch.bfloat16).view(n, rows, cols))

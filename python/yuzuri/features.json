@@ -249,6 +249,33 @@
     "p12_moe"
    ],
    "base": true
+  },
+  {
+   "name": "pcie-hybrid",
+   "for": "opt-in hybrid CPU+GPU PCIe MoE decode for GGUF experts (off by default; enable with --features all,pcie-hybrid or KT_PCIE_HYBRID=1)",
+   "requires": [],
+   "opt_in": true,
+   "on": {
+    "KT_PCIE_HYBRID": "1"
+   },
+   "off": {
+    "KT_PCIE_HYBRID": "0"
+   },
+   "recipe": "pcie-hybrid"
+  },
+  {
+   "name": "pcie-cache-pin",
+   "for": "opt-in Direct DMA host pinning for the 64 GiB GGUF expert cache arena (off by default; requires pcie-hybrid)",
+   "requires": [
+    "pcie-hybrid"
+   ],
+   "opt_in": true,
+   "on": {
+    "KT_PCIE_CACHE_PIN": "1"
+   },
+   "off": {
+    "KT_PCIE_CACHE_PIN": "0"
+   }
   }
  ],
  "always": [

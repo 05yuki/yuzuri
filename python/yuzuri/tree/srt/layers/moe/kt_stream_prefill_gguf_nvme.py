@@ -37,12 +37,6 @@ from sglang.srt.layers.moe import kt_gguf_dequant as DQ
 from sglang.srt.layers.moe import kt_stream_prefill_gguf as P
 from sglang.srt.layers.moe.kt_stream_prefill import add_routes
 
-# ggml types kt_gguf_dequant.py has no Triton kernel for: (block elements, block bytes); dequantized by sgl_kernel
-GGML_IQ2_XXS, GGML_IQ2_XS, GGML_IQ1_S, GGML_IQ1_M = 16, 17, 19, 29
-SGL_TYPES = {GGML_IQ2_XXS: (256, 66), GGML_IQ2_XS: (256, 74), GGML_IQ1_S: (256, 50), GGML_IQ1_M: (256, 56)}
-for _t, _info in SGL_TYPES.items():
-    DQ.BLOCK_INFO.setdefault(_t, _info)  # _Geometry accepts them; _group_body below routes them to sgl_kernel
-
 READERS = int(os.environ.get("KT_GGUF_STREAM_READERS", "8"))
 # KT_GGUF_STREAM_MMQ=1: the experts stay in their GGUF blocks on the GPU and llama.cpp's MMQ (kt_gguf_moe_mmq,
 # int8 tiles in shared memory) multiplies them; nothing is dequantized to bf16 (no 566 MB of group buffers)
@@ -154,18 +148,10 @@ def _read_into(tm: _TensorMap, f: str, off: int, nbytes: int, buf: torch.Tensor)
 
 
 class _SglDequant:
-    """sgl_kernel.ggml_dequantize for the types kt_gguf_dequant.py has no Triton kernel for."""
+    """Dequantizes raw GGUF expert blocks via kt_gguf_dequant (Triton or sgl_kernel.ggml_dequantize)."""
 
     def _dequant(self, raw: torch.Tensor, pb: int, qt: int, n: int, rows: int, cols: int, out: torch.Tensor):
-        if qt in SGL_TYPES:
-            from sgl_kernel import ggml_dequantize
-
-            blck, ts = SGL_TYPES[qt]
-            rowbytes = cols // blck * ts
-            w = raw[:n * pb].view(n * rows, rowbytes)
-            out.copy_(ggml_dequantize(w, qt, n * rows, cols, torch.bfloat16).view(n, rows, cols))
-        else:
-            DQ.dequant_experts(raw, pb, qt, n, rows, cols, out)
+        DQ.dequant_experts(raw, pb, qt, n, rows, cols, out)
 
     def _group_body(self, layer, layer_idx: int, gi: int, base: int, n: int, g):
         slot = self.slots[gi % 2]
@@ -305,7 +291,7 @@ class _MmqGroup:
         xc = x.index_select(0, t)
         if prof:
             ev[1].record()
-        blck = lambda qt: (DQ.BLOCK_INFO.get(qt) or SGL_TYPES[qt])
+        blck = lambda qt: DQ.BLOCK_INFO[qt]
         rb = [cols // blck(types[pi])[0] * blck(types[pi])[1] for pi, cols in ((0, K), (1, K), (2, N))]
         wg = slot.raw[0][:n * pb[0]].view(n, N, rb[0])
         wu = slot.raw[1][:n * pb[1]].view(n, N, rb[1])

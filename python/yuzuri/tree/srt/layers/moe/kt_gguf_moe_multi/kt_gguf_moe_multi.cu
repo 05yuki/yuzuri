@@ -575,6 +575,25 @@ static void moe_vec_iq4_nl_q8_1_cuda(
 }
 
 template <typename scalar_t>
+static void moe_vec_mxfp4_q8_1_cuda(
+    const void* vx,
+    const void* vy,
+    scalar_t* dst,
+    const int* topk_ids,
+    const int top_k,
+    const int tokens,
+    const int ncols,
+    const int nrows,
+    const int token_stride,
+    cudaStream_t stream) {
+  const int block_num_y = (nrows + GGML_CUDA_MMV_Y * KT_RPW - 1) / (GGML_CUDA_MMV_Y * KT_RPW);
+  const dim3 block_nums(block_num_y, 1, tokens * top_k);
+  const dim3 block_dims(WARP_SIZE, GGML_CUDA_MMV_Y, 1);
+  moe_vec_q<scalar_t, QK_MXFP4, QI_MXFP4, block_mxfp4, VDR_Q4_0_Q8_1_MMVQ, vec_dot_mxfp4_q8_1>
+      <<<block_nums, block_dims, 0, stream>>>(vx, vy, dst, topk_ids, top_k, ncols, nrows, token_stride);
+}
+
+template <typename scalar_t>
 static void moe_vec_iq4_xs_q8_1_cuda(
     const void* vx,
     const void* vy,
@@ -945,7 +964,546 @@ torch::Tensor kt_moe_a8_vec_multi(
             quant_X.stride(0),
             stream);
         break;
+      case 39:
+        moe_vec_mxfp4_q8_1_cuda<scalar_t>(
+            (void*)W.data_ptr(),
+            (void*)quant_X.data_ptr(),
+            (scalar_t*)Y.data_ptr(),
+            (int*)topk_ids.data_ptr(),
+            top_k,
+            tokens,
+            col,
+            row,
+            quant_X.stride(0),
+            stream);
+        break;
     }
   });
   return Y;
 }
+
+#if !KT_PTR_TABLE && !KT_PER_ROUTE
+#include <atomic>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
+
+// Tiny 4-thread persistent copy helper (3 background workers + caller) to copy unpinned
+// expert weights into pinned staging at ~130 GB/s (~23 us per 3 MB tensor) without ever
+// calling cudaHostRegister (which splits 2 MB HugePages and hurts CPU TLB performance).
+struct KtCopyPool {
+  static constexpr int kWorkers = 3;
+  static constexpr int kTotal = kWorkers + 1;
+  std::mutex mu;
+  std::condition_variable cv_go, cv_done;
+  uint64_t gen = 0;
+  int remaining = 0;
+  char* dst = nullptr;
+  const char* src = nullptr;
+  size_t total_bytes = 0;
+  std::thread ths[kWorkers];
+
+  KtCopyPool() {
+    for (int w = 0; w < kWorkers; ++w) {
+      ths[w] = std::thread([this, w]() {
+        uint64_t my_gen = 0;
+        for (;;) {
+          char* d;
+          const char* s;
+          size_t n;
+          {
+            std::unique_lock<std::mutex> lk(mu);
+            cv_go.wait(lk, [&] { return gen != my_gen; });
+            my_gen = gen;
+            d = dst;
+            s = src;
+            n = total_bytes;
+          }
+          size_t chunk = (n + kTotal - 1) / kTotal;
+          size_t off = (size_t)(w + 1) * chunk;
+          if (off < n) {
+            size_t len = (off + chunk > n) ? (n - off) : chunk;
+            memcpy(d + off, s + off, len);
+          }
+          {
+            std::lock_guard<std::mutex> lk(mu);
+            if (--remaining == 0) cv_done.notify_one();
+          }
+        }
+      });
+      ths[w].detach();
+    }
+  }
+
+  void copy(void* d, const void* s, size_t n) {
+    if (n < 262144) {
+      memcpy(d, s, n);
+      return;
+    }
+    {
+      std::lock_guard<std::mutex> lk(mu);
+      dst = (char*)d;
+      src = (const char*)s;
+      total_bytes = n;
+      remaining = kWorkers;
+      gen++;
+    }
+    cv_go.notify_all();
+    size_t chunk = (n + kTotal - 1) / kTotal;
+    memcpy(d, s, chunk < n ? chunk : n);
+    std::unique_lock<std::mutex> lk(mu);
+    cv_done.wait(lk, [&] { return remaining == 0; });
+  }
+};
+
+static KtCopyPool& _kt_copy_pool() {
+  static KtCopyPool* pool = new KtCopyPool();
+  return *pool;
+}
+
+__global__ void _kt_hybrid_silu_mul_f32(const float* __restrict__ gate, const float* __restrict__ up,
+                                        float* __restrict__ out, int N, float swiglu_limit) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < N) {
+    float g = gate[i];
+    float u = up[i];
+    if (swiglu_limit > 0.0f) {
+      g = g < swiglu_limit ? g : swiglu_limit;
+      u = u < -swiglu_limit ? -swiglu_limit : (u > swiglu_limit ? swiglu_limit : u);
+    }
+    out[i] = (g / (1.0f + expf(-g))) * u;
+  }
+}
+
+__global__ void _kt_hybrid_accum_f32(float* __restrict__ acc, const float* __restrict__ y, float w, int K) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < K) {
+    acc[i] += w * y[i];
+  }
+}
+
+static inline bool _kt_hybrid_dispatch_f32(
+    int type, const void* W, const void* qX, float* Y, const int* d_ids0,
+    int col, int row, int stride, cudaStream_t stream) {
+  switch (type) {
+    case 2:  moe_vec_q4_0_q8_1_cuda<float>(W, qX, Y, d_ids0, 1, 1, col, row, stride, stream); return true;
+    case 3:  moe_vec_q4_1_q8_1_cuda<float>(W, qX, Y, d_ids0, 1, 1, col, row, stride, stream); return true;
+    case 6:  moe_vec_q5_0_q8_1_cuda<float>(W, qX, Y, d_ids0, 1, 1, col, row, stride, stream); return true;
+    case 7:  moe_vec_q5_1_q8_1_cuda<float>(W, qX, Y, d_ids0, 1, 1, col, row, stride, stream); return true;
+    case 8:  moe_vec_q8_0_q8_1_cuda<float>(W, qX, Y, d_ids0, 1, 1, col, row, stride, stream); return true;
+    case 10: moe_vec_q2_K_q8_1_cuda<float>(W, qX, Y, d_ids0, 1, 1, col, row, stride, stream); return true;
+    case 11: moe_vec_q3_K_q8_1_cuda<float>(W, qX, Y, d_ids0, 1, 1, col, row, stride, stream); return true;
+    case 12: moe_vec_q4_K_q8_1_cuda<float>(W, qX, Y, d_ids0, 1, 1, col, row, stride, stream); return true;
+    case 13: moe_vec_q5_K_q8_1_cuda<float>(W, qX, Y, d_ids0, 1, 1, col, row, stride, stream); return true;
+    case 14: moe_vec_q6_K_q8_1_cuda<float>(W, qX, Y, d_ids0, 1, 1, col, row, stride, stream); return true;
+    case 16: moe_vec_iq2_xxs_q8_1_cuda<float>(W, qX, Y, d_ids0, 1, 1, col, row, stride, stream); return true;
+    case 17: moe_vec_iq2_xs_q8_1_cuda<float>(W, qX, Y, d_ids0, 1, 1, col, row, stride, stream); return true;
+    case 18: moe_vec_iq3_xxs_q8_1_cuda<float>(W, qX, Y, d_ids0, 1, 1, col, row, stride, stream); return true;
+    case 19: moe_vec_iq1_s_q8_1_cuda<float>(W, qX, Y, d_ids0, 1, 1, col, row, stride, stream); return true;
+    case 20: moe_vec_iq4_nl_q8_1_cuda<float>(W, qX, Y, d_ids0, 1, 1, col, row, stride, stream); return true;
+    case 21: moe_vec_iq3_s_q8_1_cuda<float>(W, qX, Y, d_ids0, 1, 1, col, row, stride, stream); return true;
+    case 22: moe_vec_iq2_s_q8_1_cuda<float>(W, qX, Y, d_ids0, 1, 1, col, row, stride, stream); return true;
+    case 23: moe_vec_iq4_xs_q8_1_cuda<float>(W, qX, Y, d_ids0, 1, 1, col, row, stride, stream); return true;
+    case 29: moe_vec_iq1_m_q8_1_cuda<float>(W, qX, Y, d_ids0, 1, 1, col, row, stride, stream); return true;
+    case 39: moe_vec_mxfp4_q8_1_cuda<float>(W, qX, Y, d_ids0, 1, 1, col, row, stride, stream); return true;
+    default: return false;
+  }
+}
+
+struct KtHybridState {
+  bool ready = false;
+  int dev = -1;
+  cudaStream_t stream = nullptr;
+  cudaStream_t copy_stream = nullptr;
+  cudaEvent_t done_ev = nullptr;
+  cudaEvent_t ev_w13 = nullptr;
+  cudaEvent_t ev_w2 = nullptr;
+  cudaEvent_t ev_comp_done = nullptr;
+  cudaEvent_t ev_stage_done[2] = {nullptr, nullptr};
+  // Optional CUDA event breakdown (enabled when KT_PCIE_BREAKDOWN=1)
+  bool breakdown_on = false;
+  cudaEvent_t ev_t0 = nullptr, ev_t1 = nullptr, ev_t2 = nullptr, ev_t3 = nullptr;
+  cudaEvent_t ev_copy_s = nullptr, ev_copy_e = nullptr;
+  uint64_t bd_calls = 0;
+  double bd_h2d_dma_us = 0.0, bd_wait_w13_us = 0.0, bd_comp_us = 0.0, bd_d2h_us = 0.0, bd_gpu_us = 0.0;
+
+  void dump_bd() {
+    if (bd_calls > 0) {
+      fprintf(stderr, "[kt-pcie-bd] calls=%llu gpu_tot=%.0fus (copy_dma=%.0fus t0_t1=%.0fus comp+w2=%.0fus d2h=%.0fus)\n",
+              (unsigned long long)bd_calls,
+              bd_gpu_us / bd_calls, bd_h2d_dma_us / bd_calls, bd_wait_w13_us / bd_calls,
+              bd_comp_us / bd_calls, bd_d2h_us / bd_calls);
+      fflush(stderr);
+    }
+  }
+  void* d_w13 = nullptr;
+  size_t w13_cap = 0;
+  void* d_w2 = nullptr;
+  size_t w2_cap = 0;
+  float* d_x = nullptr;
+  float* d_gate = nullptr;
+  float* d_up = nullptr;
+  float* d_act = nullptr;
+  float* d_tmp = nullptr;
+  float* d_acc = nullptr;
+  int* d_qx = nullptr;
+  int* d_qa = nullptr;
+  int* d_ids0 = nullptr;
+  float* h_x = nullptr;
+  float* h_out = nullptr;
+  void* h_w13[2] = {nullptr, nullptr};
+  void* h_w2[2] = {nullptr, nullptr};
+  int K_cap = 0;
+  int N_cap = 0;
+  bool in_flight = false;
+
+  // Must be called ONCE at startup (outside any CUDA graph capture or stream wait).
+  // Never allocates or calls synchronous CUDA APIs inside kt_pcie_hybrid_run().
+  bool init(int device_id, int K, int N, size_t w13_bytes, size_t w2_bytes) {
+    if (ready && dev == device_id && K <= K_cap && N <= N_cap && w13_bytes <= w13_cap && w2_bytes <= w2_cap) {
+      return true;
+    }
+    if (cudaSetDevice(device_id) != cudaSuccess) return false;
+    if (dev != device_id) {
+      dev = device_id;
+      int least_p = 0, greatest_p = 0;
+      cudaDeviceGetStreamPriorityRange(&least_p, &greatest_p);
+      if (!stream) {
+        if (cudaStreamCreateWithPriority(&stream, cudaStreamNonBlocking, least_p) != cudaSuccess) return false;
+      }
+      if (!copy_stream) {
+        const char* hi = getenv("KT_PCIE_COPY_HI");
+        int cp_prio = (hi && hi[0] == '1') ? greatest_p : least_p;
+        if (cudaStreamCreateWithPriority(&copy_stream, cudaStreamNonBlocking, cp_prio) != cudaSuccess) return false;
+      }
+      if (!done_ev && cudaEventCreateWithFlags(&done_ev, cudaEventDisableTiming) != cudaSuccess) return false;
+      if (!ev_w13 && cudaEventCreateWithFlags(&ev_w13, cudaEventDisableTiming) != cudaSuccess) return false;
+      if (!ev_w2 && cudaEventCreateWithFlags(&ev_w2, cudaEventDisableTiming) != cudaSuccess) return false;
+      if (!ev_comp_done && cudaEventCreateWithFlags(&ev_comp_done, cudaEventDisableTiming) != cudaSuccess) return false;
+      for (int b = 0; b < 2; ++b) {
+        if (!ev_stage_done[b] && cudaEventCreateWithFlags(&ev_stage_done[b], cudaEventDisableTiming) != cudaSuccess) return false;
+      }
+      const char* bd_env = getenv("KT_PCIE_BREAKDOWN");
+      breakdown_on = (bd_env != nullptr && bd_env[0] == '1');
+      if (breakdown_on && !ev_t0) {
+        cudaEventCreate(&ev_t0);
+        cudaEventCreate(&ev_t1);
+        cudaEventCreate(&ev_t2);
+        cudaEventCreate(&ev_t3);
+        cudaEventCreate(&ev_copy_s);
+        cudaEventCreate(&ev_copy_e);
+      }
+      if (!d_ids0) {
+        if (cudaMalloc(&d_ids0, sizeof(int)) != cudaSuccess) return false;
+        int z = 0;
+        cudaMemcpy(d_ids0, &z, sizeof(int), cudaMemcpyHostToDevice);
+      }
+    }
+    if (w13_bytes > w13_cap) {
+      if (d_w13) cudaFree(d_w13);
+      for (int b = 0; b < 2; ++b) {
+        if (h_w13[b]) cudaFreeHost(h_w13[b]);
+        h_w13[b] = nullptr;
+      }
+      if (cudaMalloc(&d_w13, w13_bytes) != cudaSuccess) { d_w13 = nullptr; w13_cap = 0; return false; }
+      for (int b = 0; b < 2; ++b) {
+        if (cudaHostAlloc(&h_w13[b], w13_bytes, cudaHostAllocDefault) != cudaSuccess) {
+          w13_cap = 0;
+          return false;
+        }
+      }
+      w13_cap = w13_bytes;
+    }
+    if (w2_bytes > w2_cap) {
+      if (d_w2) cudaFree(d_w2);
+      for (int b = 0; b < 2; ++b) {
+        if (h_w2[b]) cudaFreeHost(h_w2[b]);
+        h_w2[b] = nullptr;
+      }
+      if (cudaMalloc(&d_w2, w2_bytes) != cudaSuccess) { d_w2 = nullptr; w2_cap = 0; return false; }
+      for (int b = 0; b < 2; ++b) {
+        if (cudaHostAlloc(&h_w2[b], w2_bytes, cudaHostAllocDefault) != cudaSuccess) {
+          w2_cap = 0;
+          return false;
+        }
+      }
+      w2_cap = w2_bytes;
+    }
+    if (K > K_cap) {
+      if (d_x) cudaFree(d_x);
+      if (d_tmp) cudaFree(d_tmp);
+      if (d_acc) cudaFree(d_acc);
+      if (d_qx) cudaFree(d_qx);
+      if (h_x) cudaFreeHost(h_x);
+      if (h_out) cudaFreeHost(h_out);
+      int kp = ((K + 511) / 512) * 512;
+      if (cudaMalloc(&d_x, K * sizeof(float)) != cudaSuccess) return false;
+      if (cudaMalloc(&d_tmp, K * sizeof(float)) != cudaSuccess) return false;
+      if (cudaMalloc(&d_acc, K * sizeof(float)) != cudaSuccess) return false;
+      if (cudaMalloc(&d_qx, (kp / 32 * 9) * sizeof(int)) != cudaSuccess) return false;
+      if (cudaHostAlloc(&h_x, K * sizeof(float), cudaHostAllocDefault) != cudaSuccess) return false;
+      if (cudaHostAlloc(&h_out, K * sizeof(float), cudaHostAllocDefault) != cudaSuccess) return false;
+      K_cap = K;
+    }
+    if (N > N_cap) {
+      if (d_gate) cudaFree(d_gate);
+      if (d_up) cudaFree(d_up);
+      if (d_act) cudaFree(d_act);
+      if (d_qa) cudaFree(d_qa);
+      int np = ((N + 511) / 512) * 512;
+      if (cudaMalloc(&d_gate, 2 * N * sizeof(float)) != cudaSuccess) return false;
+      d_up = d_gate + N;
+      if (cudaMalloc(&d_act, N * sizeof(float)) != cudaSuccess) return false;
+      if (cudaMalloc(&d_qa, (np / 32 * 9) * sizeof(int)) != cudaSuccess) return false;
+      N_cap = N;
+    }
+    ready = true;
+    return true;
+  }
+};
+
+static KtHybridState& _kt_hybrid_state() {
+  static KtHybridState st;
+  return st;
+}
+
+extern "C" int kt_pcie_hybrid_run(
+    int device_id,
+    int n_experts,
+    const void* const* h_gate,
+    const void* const* h_up,
+    const void* const* h_down,
+    const float* weights,
+    size_t gate_bytes,
+    size_t up_bytes,
+    size_t down_bytes,
+    int gate_type,
+    int up_type,
+    int down_type,
+    int K,
+    int N,
+    float swiglu_limit,
+    const float* h_input_fp32,
+    float* h_output_fp32) {
+  // Bit 16 of device_id encodes is_pinned (0 = stage via pinned host buffer, 1 = direct zero-copy H2D).
+  const bool is_pinned = ((device_id >> 16) & 1) != 0;
+  device_id &= 0xFFFF;
+  KtHybridState& st = _kt_hybrid_state();
+  // Poll-only mode (n_experts == 0): check whether a prior timed-out job has completed on GPU.
+  // Returns 0 if idle/completed, -5 if still in flight, -6 on fatal CUDA event error (keeps in_flight=true).
+  if (n_experts == 0) {
+    if (!st.in_flight) return 0;
+    if (!st.ready || st.dev != device_id) return -6;
+    cudaSetDevice(device_id);
+    cudaError_t pe = cudaEventQuery(st.done_ev);
+    if (pe == cudaSuccess) {
+      st.in_flight = false;
+      return 0;
+    }
+    if (pe == cudaErrorNotReady) return -5;
+    return -6;  // fatal CUDA event error: NEVER clear in_flight!
+  }
+  if (n_experts < 0) return -1;
+  if (!st.ready || st.dev != device_id || K > st.K_cap || N > st.N_cap ||
+      gate_bytes + up_bytes > st.w13_cap || down_bytes > st.w2_cap) {
+    return -1;
+  }
+  cudaStreamCaptureMode prev_mode = cudaStreamCaptureModeRelaxed;
+  cudaThreadExchangeStreamCaptureMode(&prev_mode);
+  struct RestoreMode {
+    cudaStreamCaptureMode m;
+    KtHybridState* s;
+    ~RestoreMode() {
+      if (s->in_flight && s->stream && s->done_ev) {
+        if (s->copy_stream && s->ev_w2) {
+          cudaEventRecord(s->ev_w2, s->copy_stream);
+          cudaStreamWaitEvent(s->stream, s->ev_w2, 0);
+        }
+        cudaEventRecord(s->done_ev, s->stream);
+      }
+      cudaThreadExchangeStreamCaptureMode(&m);
+    }
+  } restore_mode{prev_mode, &st};
+  cudaSetDevice(device_id);
+  if (st.in_flight) {
+    cudaError_t pe = cudaEventQuery(st.done_ev);
+    if (pe == cudaErrorNotReady) return -5;
+    if (pe != cudaSuccess) return -6;  // fatal CUDA error: keep in_flight=true!
+    st.in_flight = false;
+  }
+
+  const int kp = ((K + 511) / 512) * 512;
+  const int np = ((N + 511) / 512) * 512;
+  const int qx_stride = kp / 32 * 9;
+  const int qa_stride = np / 32 * 9;
+
+  st.in_flight = true;
+  memcpy(st.h_x, h_input_fp32, K * sizeof(float));
+  if (st.breakdown_on) cudaEventRecord(st.ev_t0, st.stream);
+  cudaMemcpyAsync(st.d_x, st.h_x, K * sizeof(float), cudaMemcpyHostToDevice, st.stream);
+  cudaMemsetAsync(st.d_acc, 0, K * sizeof(float), st.stream);
+  quantize_row_q8_1_cuda<float>(st.d_x, st.d_qx, K, 1, st.stream);
+
+  const bool same13 = (gate_type == up_type);
+  for (int i = 0; i < n_experts; ++i) {
+    if (i > 0) {
+      // Ensure previous iteration finished reading d_w13 and d_w2 before overwriting them.
+      if (cudaStreamWaitEvent(st.copy_stream, st.ev_comp_done, 0) != cudaSuccess) return -6;
+    }
+    if (is_pinned) {
+      // Zero-copy direct DMA from cudaHostRegister-pinned expert weights (~25.9 GB/s).
+      if (st.breakdown_on && i == 0) cudaEventRecord(st.ev_copy_s, st.copy_stream);
+      if (cudaMemcpyAsync(st.d_w13, h_gate[i], gate_bytes, cudaMemcpyHostToDevice, st.copy_stream) != cudaSuccess) return -6;
+      if (cudaMemcpyAsync((char*)st.d_w13 + gate_bytes, h_up[i], up_bytes, cudaMemcpyHostToDevice, st.copy_stream) != cudaSuccess) return -6;
+      if (cudaEventRecord(st.ev_w13, st.copy_stream) != cudaSuccess) return -6;
+      // Overlap down H2D on copy_stream with gate+up MMVQ + silu_mul + quantize on compute stream!
+      if (cudaMemcpyAsync(st.d_w2, h_down[i], down_bytes, cudaMemcpyHostToDevice, st.copy_stream) != cudaSuccess) return -6;
+      if (cudaEventRecord(st.ev_w2, st.copy_stream) != cudaSuccess) return -6;
+      if (st.breakdown_on && i == n_experts - 1) cudaEventRecord(st.ev_copy_e, st.copy_stream);
+    } else {
+      const int b = i & 1;
+      if (i >= 2) {
+        // Wait for prior H2D from staging slot b to finish before CPU overwrites h_w13[b] / h_w2[b].
+        int st_spins = 0;
+        while (true) {
+          cudaError_t se = cudaEventQuery(st.ev_stage_done[b]);
+          if (se == cudaSuccess) break;
+          if (se != cudaErrorNotReady) return -6;
+          if (++st_spins == 5000000) return -4;
+        }
+      }
+      char* hw13 = (char*)st.h_w13[b];
+      void* hw2  = st.h_w2[b];
+      auto& cp = _kt_copy_pool();
+      cp.copy(hw13, h_gate[i], gate_bytes);
+      if (st.breakdown_on && i == 0) cudaEventRecord(st.ev_copy_s, st.copy_stream);
+      if (cudaMemcpyAsync(st.d_w13, hw13, gate_bytes, cudaMemcpyHostToDevice, st.copy_stream) != cudaSuccess) return -6;
+      cp.copy(hw13 + gate_bytes, h_up[i], up_bytes);
+      if (cudaMemcpyAsync((char*)st.d_w13 + gate_bytes, hw13 + gate_bytes, up_bytes, cudaMemcpyHostToDevice, st.copy_stream) != cudaSuccess) return -6;
+      if (cudaEventRecord(st.ev_w13, st.copy_stream) != cudaSuccess) return -6;
+      // Overlap down 4-way memcpy + H2D on copy_stream while compute stream launches gate+up!
+      if (cudaStreamWaitEvent(st.stream, st.ev_w13, 0) != cudaSuccess) return -6;
+      if (st.breakdown_on && i == 0) cudaEventRecord(st.ev_t1, st.stream);
+      if (same13) {
+        if (!_kt_hybrid_dispatch_f32(gate_type, st.d_w13, st.d_qx, st.d_gate, st.d_ids0, K, 2 * N, qx_stride, st.stream))
+          return -2;
+      } else {
+        if (!_kt_hybrid_dispatch_f32(gate_type, st.d_w13, st.d_qx, st.d_gate, st.d_ids0, K, N, qx_stride, st.stream))
+          return -2;
+        if (!_kt_hybrid_dispatch_f32(up_type, (const char*)st.d_w13 + gate_bytes, st.d_qx, st.d_up, st.d_ids0, K, N, qx_stride, st.stream))
+          return -2;
+      }
+      _kt_hybrid_silu_mul_f32<<<(N + 255) / 256, 256, 0, st.stream>>>(st.d_gate, st.d_up, st.d_act, N, swiglu_limit);
+      quantize_row_q8_1_cuda<float>(st.d_act, st.d_qa, N, 1, st.stream);
+      cp.copy(hw2, h_down[i], down_bytes);
+      if (cudaMemcpyAsync(st.d_w2, hw2, down_bytes, cudaMemcpyHostToDevice, st.copy_stream) != cudaSuccess) return -6;
+      if (cudaEventRecord(st.ev_w2, st.copy_stream) != cudaSuccess) return -6;
+      if (cudaEventRecord(st.ev_stage_done[b], st.copy_stream) != cudaSuccess) return -6;
+      if (st.breakdown_on && i == n_experts - 1) cudaEventRecord(st.ev_copy_e, st.copy_stream);
+      if (cudaStreamWaitEvent(st.stream, st.ev_w2, 0) != cudaSuccess) return -6;
+      if (!_kt_hybrid_dispatch_f32(down_type, st.d_w2, st.d_qa, st.d_tmp, st.d_ids0, N, K, qa_stride, st.stream))
+        return -2;
+      _kt_hybrid_accum_f32<<<(K + 255) / 256, 256, 0, st.stream>>>(st.d_acc, st.d_tmp, weights[i], K);
+      if (cudaEventRecord(st.ev_comp_done, st.stream) != cudaSuccess) return -6;
+      continue;
+    }
+
+    // Pinned path compute: wait for w13, run gate+up+silu+quant while w2 flies over PCIe, then wait for w2.
+    if (cudaStreamWaitEvent(st.stream, st.ev_w13, 0) != cudaSuccess) return -6;
+    if (st.breakdown_on && i == 0) cudaEventRecord(st.ev_t1, st.stream);
+    if (same13) {
+      if (!_kt_hybrid_dispatch_f32(gate_type, st.d_w13, st.d_qx, st.d_gate, st.d_ids0, K, 2 * N, qx_stride, st.stream))
+        return -2;
+    } else {
+      if (!_kt_hybrid_dispatch_f32(gate_type, st.d_w13, st.d_qx, st.d_gate, st.d_ids0, K, N, qx_stride, st.stream))
+        return -2;
+      if (!_kt_hybrid_dispatch_f32(up_type, (const char*)st.d_w13 + gate_bytes, st.d_qx, st.d_up, st.d_ids0, K, N, qx_stride, st.stream))
+        return -2;
+    }
+    _kt_hybrid_silu_mul_f32<<<(N + 255) / 256, 256, 0, st.stream>>>(st.d_gate, st.d_up, st.d_act, N, swiglu_limit);
+    quantize_row_q8_1_cuda<float>(st.d_act, st.d_qa, N, 1, st.stream);
+    if (cudaStreamWaitEvent(st.stream, st.ev_w2, 0) != cudaSuccess) return -6;
+    if (!_kt_hybrid_dispatch_f32(down_type, st.d_w2, st.d_qa, st.d_tmp, st.d_ids0, N, K, qa_stride, st.stream))
+      return -2;
+    _kt_hybrid_accum_f32<<<(K + 255) / 256, 256, 0, st.stream>>>(st.d_acc, st.d_tmp, weights[i], K);
+    if (cudaEventRecord(st.ev_comp_done, st.stream) != cudaSuccess) return -6;
+  }
+  if (st.breakdown_on) cudaEventRecord(st.ev_t2, st.stream);
+  if (cudaMemcpyAsync(st.h_out, st.d_acc, K * sizeof(float), cudaMemcpyDeviceToHost, st.stream) != cudaSuccess) return -6;
+  if (st.breakdown_on) cudaEventRecord(st.ev_t3, st.stream);
+  if (cudaEventRecord(st.done_ev, st.stream) != cudaSuccess) return -6;
+  int spins = 0;
+  while (true) {
+    cudaError_t err = cudaEventQuery(st.done_ev);
+    if (err == cudaSuccess) {
+      st.in_flight = false;
+      break;
+    }
+    if (err != cudaErrorNotReady) {
+      // Fatal CUDA event error: NEVER clear in_flight so caller keeps DMA pins held!
+      return -6;
+    }
+    if (++spins == 5000000) return -4;
+  }
+  if (st.breakdown_on) {
+    float ms_dma = 0.0f, ms_t01 = 0.0f, ms_comp = 0.0f, ms_d2h = 0.0f, ms_tot = 0.0f;
+    if (cudaEventElapsedTime(&ms_dma, st.ev_copy_s, st.ev_copy_e) == cudaSuccess &&
+        cudaEventElapsedTime(&ms_t01, st.ev_t0, st.ev_t1) == cudaSuccess &&
+        cudaEventElapsedTime(&ms_comp, st.ev_t1, st.ev_t2) == cudaSuccess &&
+        cudaEventElapsedTime(&ms_d2h, st.ev_t2, st.ev_t3) == cudaSuccess &&
+        cudaEventElapsedTime(&ms_tot, st.ev_t0, st.ev_t3) == cudaSuccess) {
+      st.bd_calls++;
+      st.bd_h2d_dma_us += ms_dma * 1000.0;
+      st.bd_wait_w13_us += ms_t01 * 1000.0;
+      st.bd_comp_us += ms_comp * 1000.0;
+      st.bd_d2h_us += ms_d2h * 1000.0;
+      st.bd_gpu_us += ms_tot * 1000.0;
+      if (st.bd_calls % 512 == 0) {
+        st.dump_bd();
+      }
+    }
+  }
+  memcpy(h_output_fp32, st.h_out, K * sizeof(float));
+  return 0;
+}
+
+int64_t kt_pcie_hybrid_fn_ptr(int64_t device_id, int64_t max_K, int64_t max_N,
+                              int64_t max_w13_bytes, int64_t max_w2_bytes, int64_t used_types_mask) {
+  size_t free0 = 0, tot0 = 0, free1 = 0, free2 = 0;
+  cudaSetDevice((int)device_id);
+  cudaMemGetInfo(&free0, &tot0);
+  KtHybridState& st = _kt_hybrid_state();
+  if (!st.init((int)device_id, (int)max_K, (int)max_N, (size_t)max_w13_bytes, (size_t)max_w2_bytes)) {
+    return 0;
+  }
+  cudaMemGetInfo(&free1, &tot0);
+  // Preload ONLY the quant types actually used by this model (bitmask in used_types_mask;
+  // if 0, fall back to all supported types).
+  const int wk = 256;
+  const int qstride = (512 / 32) * 9;
+  cudaMemsetAsync(st.d_w13, 0, std::min<size_t>(st.w13_cap, 256 * 256), st.stream);
+  cudaMemsetAsync(st.d_x, 0, wk * sizeof(float), st.stream);
+  cudaMemsetAsync(st.d_acc, 0, wk * sizeof(float), st.stream);
+  quantize_row_q8_1_cuda<float>(st.d_x, st.d_qx, wk, 1, st.stream);
+  const int all_types[] = {2, 3, 6, 7, 8, 10, 11, 12, 13, 14, 16, 17, 18, 19, 20, 21, 22, 23, 29, 39};
+  int warmed = 0;
+  for (int t : all_types) {
+    if (used_types_mask == 0 || ((used_types_mask >> t) & 1LL)) {
+      _kt_hybrid_dispatch_f32(t, st.d_w13, st.d_qx, st.d_gate, st.d_ids0, wk, 32, qstride, st.stream);
+      warmed++;
+    }
+  }
+  _kt_hybrid_silu_mul_f32<<<1, 256, 0, st.stream>>>(st.d_gate, st.d_up, st.d_act, 32, 10.0f);
+  _kt_hybrid_accum_f32<<<1, 256, 0, st.stream>>>(st.d_acc, st.d_tmp, 0.0f, 32);
+  cudaStreamSynchronize(st.stream);
+  cudaMemGetInfo(&free2, &tot0);
+  fprintf(stderr, "[kt-pcie-vram] before_init=%.1fMiB after_staging=%.1fMiB (delta=-%.1fMiB) after_warmup(%d_types)=%.1fMiB (delta=-%.1fMiB)\n",
+          free0 / 1048576.0, free1 / 1048576.0, (double)((int64_t)free0 - (int64_t)free1) / 1048576.0,
+          warmed, free2 / 1048576.0, (double)((int64_t)free1 - (int64_t)free2) / 1048576.0);
+  return reinterpret_cast<int64_t>(&kt_pcie_hybrid_run);
+}
+#else
+int64_t kt_pcie_hybrid_fn_ptr(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t) {
+  return 0;
+}
+#endif

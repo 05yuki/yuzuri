@@ -187,7 +187,10 @@ def _install(m):
                         fake_done = False
                         break
                     n += 1
-                    tail = tail + 4 * a if tail >= 8 * a else 2 * tail
+                    next_tail = tail + 4 * a if tail >= 8 * a else 2 * tail
+                    if next_tail > max_tail and tail < max_tail:
+                        next_tail = max_tail
+                    tail = next_tail
             if not fake_done:
                 # fallback ladder: prompts the plan chunks as it chunks any, up to the chunk ceiling
                 n, chunk = 0, 4 * a

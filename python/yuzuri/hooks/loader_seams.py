@@ -114,10 +114,15 @@ def _install(m):
         return _modules_with_quant_method
 
     def _live_size_expert_cache():
-        """Size KT_MXFP4_EXPERT_CACHE_GIB from live Node MemFree after Python/SGLang/adapters are resident."""
+        """Size KT_MXFP4_EXPERT_CACHE_GIB / KT_GGUF_EXPERT_CACHE_GIB from live Node MemFree after init."""
         if os.environ.get("KT_EXPERT_CACHE_LIVE_SIZE") != "1":
             return
-        if float(os.environ.get("KT_MXFP4_EXPERT_CACHE_GIB", "0") or 0) <= 0:
+        cache_var = None
+        for v in ("KT_MXFP4_EXPERT_CACHE_GIB", "KT_GGUF_EXPERT_CACHE_GIB"):
+            if float(os.environ.get(v, "0") or 0) > 0:
+                cache_var = v
+                break
+        if cache_var is None:
             return
         post_load = int(os.environ.get("KT_EXPERT_CACHE_POST_LOAD_BYTES", "0") or 0)
         if post_load <= 0:
@@ -144,13 +149,53 @@ def _install(m):
                         wmark += int(p[1]) * 4096
             if avail <= 0:
                 return
-            # 1.03 accounts for kernel memfd slab + cudaHostRegister IOMMU/page-table overhead (~3%).
+            # Respect cgroup v2 memory.max (e.g. systemd-run MemoryMax=64G or Docker --memory=64g)
+            cg_avail = None
+            try:
+                cg_rel = ""
+                with open("/proc/self/cgroup") as f:
+                    for line in f:
+                        parts = line.strip().split(":", 2)
+                        if len(parts) == 3 and parts[0] == "0":
+                            cg_rel = parts[2].lstrip("/")
+                            break
+                cur_path = os.path.join("/sys/fs/cgroup", cg_rel)
+                while True:
+                    mx_f = os.path.join(cur_path, "memory.max")
+                    cu_f = os.path.join(cur_path, "memory.current")
+                    if os.path.exists(mx_f) and os.path.exists(cu_f):
+                        raw = open(mx_f).read().strip()
+                        if raw.isdigit():
+                            mx = int(raw)
+                            cu = int(open(cu_f).read().strip())
+                            cg_file = 0
+                            st_f = os.path.join(cur_path, "memory.stat")
+                            if os.path.exists(st_f):
+                                for st_line in open(st_f):
+                                    sp = st_line.split()
+                                    if len(sp) == 2 and sp[0] == "file":
+                                        cg_file = int(sp[1])
+                                        break
+                            rem = max(0, mx - max(0, cu - cg_file))
+                            cg_avail = rem if cg_avail is None else min(cg_avail, rem)
+                    if cur_path in ("/sys/fs/cgroup", "/"):
+                        break
+                    cur_path = os.path.dirname(cur_path)
+            except Exception:
+                pass
+            if cg_avail is not None and cg_avail < avail:
+                # Inside a tighter cgroup limit, host-wide node watermark_high does not apply;
+                # keep a modest 2 GiB cgroup headroom for kernel slabs + page-cache churn.
+                wmark = min(wmark, 2 * (1 << 30))
+                avail = cg_avail
+            # 1.03 accounts for kernel memfd/slab + cudaHostRegister IOMMU/page-table overhead (~3%).
             live_gib = max(1, int((avail - wmark - post_load) / 1.03 // (1 << 30)))
-            os.environ["KT_MXFP4_EXPERT_CACHE_GIB"] = str(live_gib)
+            os.environ[cache_var] = str(live_gib)
             logger.info(
-                "[yuzuri] expert cache live-sized from node %d: %d GiB "
-                "(avail %.1f - wmark_high %.1f - post_load %.1f GiB / 1.03)",
-                node, live_gib, avail / (1 << 30), wmark / (1 << 30), post_load / (1 << 30),
+                "[yuzuri] %s live-sized from node %d%s: %d GiB "
+                "(avail %.1f - wmark %.1f - post_load %.1f GiB / 1.03)",
+                cache_var, node, " (cgroup)" if cg_avail is not None else "", live_gib,
+                avail / (1 << 30), wmark / (1 << 30), post_load / (1 << 30),
             )
         except Exception as exc:
             logger.warning("[yuzuri] expert cache live-size skipped: %s", exc)

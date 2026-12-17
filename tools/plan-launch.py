@@ -127,11 +127,18 @@ def plan(host, model, a):
         pools.append({"node": x["node"], "threads": max(4, x["physical_cores"] - 2),
                       "ram_free": x["mem_free"], "page_cache": x["file_pages"]})
     # GGUF experts are in RAM twice when they are all in RAM: kt-kernel's copy of them and the ranks' pinned banks
-    # the streamed prefill reads (measured 11-18: 123 GiB of experts, 131 GiB anonymous + 100 GiB pinned)
+    # the streamed prefill reads (measured 11-18: 123 GiB of experts, 131 GiB anonymous + 100 GiB pinned).
+    # When 2-copy RAM does not fit on the serving node(s), GGUF can stream prefill directly from NVMe
+    # (KT_GGUF_STREAM_SOURCE=nvme, KT_GGUF_ZEROCOPY=0) and hold only 1 copy in 2 MiB THP RAM arenas
+    # (plus IQ1_M 76/56 repack overhead when IQ1_M tensors are present).
+    iq1m_bytes = model["buckets"]["experts"]["types"].get("IQ1_M", 0) if (a.gguf and e) else 0
+    iq1m_extra = iq1m_bytes * (76 - 56) / 56 if iq1m_bytes else 0.0
     held_times = 2 if a.gguf else 1
+    gguf_nvme_prefill = False
     # a per-layer token table the launch reads from a file is page cache, which the kernel takes back: not RAM held
     table = 0 if a.table_in_file else model["ple_bytes"]
-    ram_need = held_times * e["bytes_total"] + table if e else table
+    expert_ram = (held_times * e["bytes_total"] + iq1m_extra) if e else 0.0
+    ram_need = expert_ram + table
     # the experts' arenas are bound to their pools' nodes: when the ranks' nodes hold less RAM than the experts take
     # (one card on a two-socket machine, 269 GiB of experts against a 251 GiB node: the kernel killed the rank at
     # 230 GiB, 11-17), the other usable nodes carry pools as well, in node order, until the experts fit
@@ -148,9 +155,14 @@ def plan(host, model, a):
     # loader_seams.py measures actual Node MemFree after Python/SGLang/adapters are resident.
     vision_bytes = float(b.get("vision", {}).get("bytes", 0))
     hot_banks_bytes = float(2 * layer_slots * tp)
+    gguf_staging_bytes = float(768 * (1 << 20) * tp) if a.gguf else 0.0
     host_kv_total = kv * tp if (a.context > 0 and fit < a.context) else 0.0
-    host_kv_reserve = min(host_kv_total, float(4 * GiB * tp))
-    post_load_bytes = float(model["gpu_resident_bytes"] + model["embed_bytes"]) + vision_bytes + hot_banks_bytes + host_kv_reserve
+    card_kv_share = (kv * (max(0, min(a.context, fit)) / a.context) * tp) if (a.context > 0 and fit < a.context) else 0.0
+    host_kv_reserve = max(0.0, host_kv_total - card_kv_share)
+    extra_bytes = float(a.host_extra_gb) * GiB
+    post_load_bytes = (float(model["gpu_resident_bytes"] + model["embed_bytes"])
+                       + vision_bytes + hot_banks_bytes + gguf_staging_bytes
+                       + host_kv_reserve + extra_bytes)
     if a.host_reserve_gb is None:
         host_reserve_bytes = post_load_bytes + float(10 * GiB * tp)
         host_reserve_gb = host_reserve_bytes / GiB
@@ -168,7 +180,7 @@ def plan(host, model, a):
         spread = bool(set(on) - set(rank_nodes))
         need = {}
         for n in set(on) | set(rank_nodes):
-            v = held_times * e["bytes_total"] / len(on) if e and n in on else 0.0
+            v = expert_ram / len(on) if e and n in on else 0.0
             # a rank whose pools reach past its card's node takes its own host memory from the pools' nodes in turn
             # (hooks/host_tensor_nodes.py); otherwise it is on the card's node
             v += own_rank * len(rank_nodes) / len(on) if spread and n in on else (0.0 if spread else own_rank * rank_nodes.count(n))
@@ -180,6 +192,18 @@ def plan(host, model, a):
     def short(ps):
         need = node_need(ps)
         return {n: v - node_room(by_node[n]) for n, v in need.items() if n in by_node and v > node_room(by_node[n])}
+
+    # If 2-copy GGUF RAM does not fit on the serving node(s), drop to 1-copy RAM + NVMe streamed prefill
+    # before spilling to other nodes or falling back to KtExpertCache (4 KiB slabs + cold SSD decode misses).
+    if a.gguf and e and short(pools):
+        held_times = 1
+        gguf_nvme_prefill = True
+        expert_ram = e["bytes_total"] + iq1m_extra
+        ram_need = expert_ram + table
+        if not short(pools):
+            notes.append(f"GGUF experts fit in 1-copy RAM ({expert_ram / GiB:.0f} GiB"
+                         + (f", incl. {iq1m_extra / GiB:.0f} GiB IQ1_M repack" if iq1m_extra else "")
+                         + ") with NVMe streamed prefill (KT_GGUF_STREAM_SOURCE=nvme, KT_GGUF_ZEROCOPY=0)")
 
     # kt-kernel takes a pool count that divides the experts' intermediate size
     inter = int(c.get("moe_intermediate_size") or 0)
@@ -253,18 +277,20 @@ def plan(host, model, a):
         # A cache sized to the last byte leaves the node at its low watermark with nothing reclaimable (shared and
         # pinned memory, no swap), and the next allocation there is an out-of-memory kill
         kept = sum(x.get("watermark_high", 0) for x in usable)
+        if al.get("memory_max") and al["memory_max"] < sum(x["mem_total"] for x in usable):
+            kept = min(kept, 2 * GiB)
         cache = int(ram_usable - kept - park_host - (host_reserve_gb + a.host_extra_gb) * GiB)
         what = ""
         if a.gguf:
-            # kt-kernel's GGUF cache can keep, beside an IQ1_M tensor's rows, a copy laid out for the CPU decode
-            # (76 bytes a block of 256 values against IQ1_M's 56; the same integer dot products, 2.1x the speed on
-            # Zen 2). On when the cache holds that copy of every IQ1_M expert and the other experts' rows; the cache
-            # is never larger than the rows, the copies and 4 GiB
+            # kt-kernel's GGUF cache stores IQ1_M tensors repacked for CPU decode (76 B/block vs 56 B raw,
+            # no duplicate raw copy: 1.35x bytes for 2.8x faster IQ1_M CPU decode on Zen 2).
+            # Enable eager repack-on-miss only when all experts fit in the cache; on partial caches,
+            # repacking every evicted/re-read miss stalls the IO reader threads.
             iq1m = model["buckets"]["experts"]["types"].get("IQ1_M", 0)
-            copy = iq1m * 76 / 56
-            repack = bool(copy) and cache >= copy + (e["bytes_total"] - iq1m) + 4 * GiB
-            cache = int(min(cache, e["bytes_total"] + (copy if repack else 0) + 4 * GiB))
-            what = ", with the IQ1_M decode copy" if repack else ""
+            extra = iq1m * (76 - 56) / 56
+            repack = bool(iq1m) and cache >= e["bytes_total"] + extra + 4 * GiB
+            cache = int(min(cache, e["bytes_total"] + (extra if repack else 0) + 4 * GiB))
+            what = ", with IQ1_M repack" if repack else ""
         first = max(pools, key=lambda q: q["threads"])
         pools = [dict(first, threads=sum(q["threads"] for q in pools))]
         share = min(1.0, cache / e["bytes_total"])
@@ -304,7 +330,7 @@ def plan(host, model, a):
             # without the package's pool (kv-vmm, host KV off): the tokens of KV the card itself holds, and SGLang's
             # static share of the card that leaves the graphs and the decode's free memory
             "card_context": max(4096, min(a.context, fit)), "card_fraction": round(budget / vram, 3), "kv_bytes_per_token": kv_tok, "kv_dtype": a.kv_dtype, "mamba_slots": a.mamba_slots, "chunk": chunk,
-            "cpu_pools": pools, "node_need": {str(n): int(v) for n, v in sorted(node_need(pools).items())}, "threads": threads, "expert_cache_bytes": cache, "expert_cache_iq1m_copy": repack, "expert_cache_post_load_bytes": int(post_load_bytes), "ram_usable": ram_usable, "ram_held_now": held_now, "ram_need_experts_ple": ram_need, "ram_park_host": park_host, "table_in_file": bool(a.table_in_file), "stop": stop, "notes": notes}
+            "cpu_pools": pools, "node_need": {str(n): int(v) for n, v in sorted(node_need(pools).items())}, "threads": threads, "expert_cache_bytes": cache, "expert_cache_iq1m_copy": repack, "expert_cache_post_load_bytes": int(post_load_bytes), "gguf_nvme_prefill": gguf_nvme_prefill, "gguf_iq1m_repack": bool(iq1m_extra and not cache), "ram_usable": ram_usable, "ram_held_now": held_now, "ram_need_experts_ple": ram_need, "ram_park_host": park_host, "table_in_file": bool(a.table_in_file), "stop": stop, "notes": notes}
 
 
 def table(p):

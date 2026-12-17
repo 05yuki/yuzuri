@@ -72,13 +72,21 @@ def _combine(out, w):
 from sglang.srt.layers.quantization.base_config import FusedMoEMethodBase
 
 GGML_Q8_0 = 8
+GGML_MXFP4 = 39
 GGML_Q2_0 = 42
-BLOCK_INFO = {  # ggml type -> (block elements, block bytes)
+BLOCK_INFO = {}  # ggml type -> (block elements, block bytes), dynamically populated from gguf
+try:
+    import gguf as _gguf
+    for _qt, (_blck, _tsize) in _gguf.GGML_QUANT_SIZES.items():
+        BLOCK_INFO[int(_qt)] = (int(_blck), int(_tsize))
+except Exception:
+    pass
+BLOCK_INFO.update({
     8: (32, 34), 10: (256, 84), 11: (256, 110), 12: (256, 144), 13: (256, 176), 14: (256, 210),
     16: (256, 66), 19: (256, 50), 20: (32, 18), 21: (256, 110), 22: (256, 82), 23: (256, 136),
-    18: (256, 98), 42: (64, 18), 17: (256, 74), 29: (256, 56),
-}
-MMVQ_TYPES = {2, 3, 6, 7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 18, 19, 20, 21, 22, 23, 29, 30}
+    18: (256, 98), 39: (32, 17), 42: (64, 18), 17: (256, 74), 29: (256, 56),
+})
+MMVQ_TYPES = {2, 3, 6, 7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 18, 19, 20, 21, 22, 23, 29, 30, 39}
 
 
 def _log(msg):
@@ -228,6 +236,86 @@ class KTGGUFHotExpertsMethod(FusedMoEMethodBase):
         meta = get_global_expert_location_metadata()
         p2l = meta.physical_to_logical_map_cpu[self.kt_config.layer_idx][:E].to(torch.int64) if meta is not None else torch.arange(E)
         self.fill_experts(layer, p2l)
+        if self.kt_config.layer_idx == 0 and self.world == 1 and os.environ.get("KT_PCIE_HYBRID", "0") == "1":
+            try:
+                from kt_kernel import kt_kernel_ext
+
+                if hasattr(kt_kernel_ext, "register_pcie_hybrid"):
+                    dev_id = int(torch.cuda.current_device())
+                    max_gate, max_up, max_down = 0, 0, 0
+                    used_mask = 0
+                    for name, info in self.reader.loader.tensor_info.items():
+                        dt = int(info["dtype"])
+                        if name.endswith(".ffn_gate_exps.weight"):
+                            max_gate = max(max_gate, self.N * _row_bytes(self.K, dt))
+                            if 0 <= dt < 63:
+                                used_mask |= (1 << dt)
+                        elif name.endswith(".ffn_up_exps.weight"):
+                            max_up = max(max_up, self.N * _row_bytes(self.K, dt))
+                            if 0 <= dt < 63:
+                                used_mask |= (1 << dt)
+                        elif name.endswith(".ffn_down_exps.weight"):
+                            max_down = max(max_down, self.K * _row_bytes(self.N, dt))
+                            if 0 <= dt < 63:
+                                used_mask |= (1 << dt)
+                    max_w13 = max(max_gate + max_up, 2 * self.N * _row_bytes(self.K, self.type13))
+                    max_w2 = max(max_down, self.K * _row_bytes(self.N, self.type2))
+                    fn_ptr = _multi.pcie_hybrid_fn_ptr(dev_id, self.K, self.N, max_w13, max_w2, used_mask)
+                    if fn_ptr:
+                        _active = [False]
+
+                        def _activate_pcie_hybrid(_fn=fn_ptr, _dev=dev_id):
+                            f_cap, _ = torch.cuda.mem_get_info(_dev)
+                            kt_kernel_ext.register_pcie_hybrid(_fn, _dev)
+                            _active[0] = True
+                            _log(f"PCIe hybrid CPU+GPU MoE activated on cuda:{_dev} "
+                                 f"(staging w13={max_w13 / 1e6:.1f} MB, w2={max_w2 / 1e6:.1f} MB, "
+                                 f"used_mask={used_mask:#x}, after_capture_free={f_cap / 1048576.0:.1f} MiB)")
+
+                        # Guard Triton lazy cuModuleLoadData(): cuModuleLoadData holds libcuda's global
+                        # rwlock write-lock while waiting for GPU idle, which would AB-BA deadlock against
+                        # KtPcieWorker calling CUDA APIs during an in-flight cuStreamWaitValue32.
+                        try:
+                            from triton.compiler.compiler import CompiledKernel
+                            if not getattr(CompiledKernel, "_kt_pcie_hybrid_guarded", False):
+                                _orig_init_handles = CompiledKernel._init_handles
+                                def _guarded_init_handles(kern, *a, **k):
+                                    if getattr(kern, "module", None) is not None:
+                                        return
+                                    if _active[0]:
+                                        if hasattr(kt_kernel_ext, "pause_pcie_hybrid"):
+                                            kt_kernel_ext.pause_pcie_hybrid()
+                                        else:
+                                            kt_kernel_ext.register_pcie_hybrid(0, dev_id)
+                                        try:
+                                            torch.cuda.synchronize()
+                                            return _orig_init_handles(kern, *a, **k)
+                                        finally:
+                                            kt_kernel_ext.register_pcie_hybrid(fn_ptr, dev_id)
+                                    return _orig_init_handles(kern, *a, **k)
+                                CompiledKernel._init_handles = _guarded_init_handles
+                                CompiledKernel._kt_pcie_hybrid_guarded = True
+                        except Exception:
+                            pass
+
+                        try:
+                            from sglang.srt.model_executor.runner.decode_cuda_graph_runner import DecodeCudaGraphRunner
+                            if not getattr(DecodeCudaGraphRunner, "_kt_pcie_hybrid_hooked", False):
+                                _orig_capture = DecodeCudaGraphRunner.capture
+                                def _capture_then_activate(runner, *a, **k):
+                                    try:
+                                        return _orig_capture(runner, *a, **k)
+                                    finally:
+                                        _activate_pcie_hybrid()
+                                DecodeCudaGraphRunner.capture = _capture_then_activate
+                                DecodeCudaGraphRunner._kt_pcie_hybrid_hooked = True
+                                _log(f"PCIe hybrid CPU+GPU MoE armed on cuda:{dev_id} (activates after CUDA graph capture)")
+                            else:
+                                _activate_pcie_hybrid()
+                        except Exception:
+                            _activate_pcie_hybrid()
+            except Exception as exc:
+                _log(f"PCIe hybrid registration skipped: {exc}")
 
     def fill_experts(self, layer, p2l) -> None:
         """The rows of the logical experts p2l (one a slot of layer.w13_qweight / w2_qweight) from the GGUF."""
@@ -286,7 +374,7 @@ class KTGGUFHotExpertsMethod(FusedMoEMethodBase):
             h = _multi.moe_a8_vec_routes(x, W13, ids, top_k, self.type13, 2 * self.N, T, tbl)
             h = silu_and_mul(h)
             out = _multi.moe_a8_vec_routes(h, W2, ids, 1, self.type2, self.K, T * top_k, tbl)
-        elif GGML_Q2_0 in (self.type13, self.type2):
+        elif any(t in (GGML_Q2_0, GGML_MXFP4) for t in (self.type13, self.type2)):
             # sgl-kernel has no Q2_0 kernel: the window kernel, 4 tokens at a time
             # (an expert holds at most 4 routes of a window because the router's
             # top-k ids are distinct within a token)

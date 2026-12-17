@@ -120,7 +120,8 @@ def list_features():
     for f in t["features"]:
         need = f", needs {', '.join(f['requires'])}" if f["requires"] else ""
         rec = f", recipe tier 1 {f['recipe']}" if f.get("recipe") else ""
-        print(f"{f['name']:<20} {f['for']}{need}{rec}{' (in base)' if f.get('base') else ''}")
+        tag = " (opt-in)" if f.get("opt_in") else (" (in base)" if f.get("base") else "")
+        print(f"{f['name']:<20} {f['for']}{need}{rec}{tag}")
     for f in t["always"]:
         rec = f", recipe {f['recipe']}" if f.get("recipe", "-") != "-" else ""
         print(f"{f['name']:<20} {f['for']} (always on: no switch{rec})")
@@ -143,14 +144,22 @@ def pick_features(on_arg, without_arg):
             raise SystemExit(f"unknown feature {', '.join(sorted(bad))} (serve.py --list-features)")
         return got
 
+    default_on = {f["name"] for f in t["features"] if not f.get("opt_in")}
     want = names(on_arg)
-    want = set(by) if not want or "all" in want else set() if want == {"none"} else want
-    want -= names(without_arg)
+    if not want:
+        want = set(default_on)
+    elif want == {"none"}:
+        want = set()
+    elif "all" in want:
+        want = (want - {"all"}) | default_on
+    drop = names(without_arg)
+    want -= drop
     for n in sorted(want):
         miss = [r for r in by[n]["requires"] if r not in want]
         if miss:
             raise SystemExit(f"feature {n} needs {', '.join(miss)}: add them, or --without {n}")
-    return [by[n] for n in by if n not in want], [n for n in by if n in want]
+    feat_off = [by[n] for n in by if n not in want and (not by[n].get("opt_in") or n in drop)]
+    return feat_off, [n for n in by if n in want]
 
 
 def sh(cmd, **kw):
@@ -441,6 +450,8 @@ def main():
     ap.add_argument("--background", action="store_true")
     ap.add_argument("--host-reserve-gb", type=float, help="RAM the server takes beside the experts, GiB (read when the experts do not fit in RAM; default 42)")
     ap.add_argument("--host-extra-gb", type=float, default=0.0, help="RAM this launch adds to that, GiB (HiCache, a model's own tables)")
+    ap.add_argument("--table-in-file", action="store_true",
+                    help="per-layer token/engram table is read from disk (do not count ple_bytes as anonymous RAM)")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--no-plan", action="store_true", help="the prefill lend alone: no KV loan, no chunk per request")
     ap.add_argument("--package", action="store_true",
@@ -532,8 +543,10 @@ def main():
     # --- host, defaults for this TP, model, plan
     probe = lambda: json.loads(sh([sys.executable, os.path.join(HERE, "hostprobe.py"), "--json", "--mounts", experts_dir]))
     host = wait_for_exiting(probe, wait_for_leaving(probe))
-    if host["gpu_in_use"]:
-        who = ", ".join(f"{u['name']}({u['pid']}, {u['used'] / (1 << 30):.1f} GiB)" for u in host["gpu_in_use"])
+    vis_uuids = {g["uuid"] for g in host["gpus"]}
+    in_use = [u for u in host["gpu_in_use"] if not vis_uuids or u.get("gpu_uuid") in vis_uuids]
+    if in_use:
+        who = ", ".join(f"{u['name']}({u['pid']}, {u['used'] / (1 << 30):.1f} GiB)" for u in in_use)
         if not a.beside:
             raise SystemExit("GPUs in use: " + who + " (--beside starts next to a parked server)")
         print(f"! beside {who}: the plan takes what the cards have free now")
@@ -589,8 +602,9 @@ def main():
             c += ["--constants", pf]
         # the launch's own command says where the per-layer token table is: read from a file it is not RAM
         words = [str(w) for w in prof.get("command", [])] + [w for x in a.server_arg for w in shlex.split(x)]
-        if any(w == "--ple-offload-backend=file" or (w == "--ple-offload-backend" and words[k + 1:k + 2] == ["file"])
-               for k, w in enumerate(words)):
+        if a.table_in_file or any(
+            w == "--ple-offload-backend=file" or (w == "--ple-offload-backend" and words[k + 1:k + 2] == ["file"])
+            for k, w in enumerate(words)):
             c += ["--table-in-file"]
         if a.beside:
             c += ["--beside"]
@@ -800,6 +814,11 @@ def main():
                       "NVFP4: this kt-kernel reads no e4m3 scale codes, so the CPU experts' block scales are folded "
                       "to bf16; the GPU stays FP4 (streamed groups on CUTLASS with the checkpoint's scale bytes, the "
                       "hot lend's cuTile slots with the bytes recovered from the folded scales)")
+    # opt-in features explicitly enabled via --features, before feat_off and --env overrides
+    feat_by_name = {f["name"]: f for f in feature_table()["features"]}
+    opt_in_on = [n for n in feat_on if feat_by_name[n].get("opt_in")]
+    for n in opt_in_on:
+        env.update(feat_by_name[n].get("on", {}))
     # a feature off: its switches at their off values, over the profile's and the plan's, under --env
     for f in feat_off:
         env.update(f["off"])
@@ -830,7 +849,11 @@ def main():
                 env.setdefault("KT_EXPERT_CACHE_POST_LOAD_BYTES", str(int(plan["expert_cache_post_load_bytes"])))
                 env.setdefault("KT_EXPERT_CACHE_LIVE_SIZE", "1")
         elif method == "LLAMAFILE":
+            explicit_ggc = "KT_GGUF_EXPERT_CACHE_GIB" in env
             env.setdefault("KT_GGUF_EXPERT_CACHE_GIB", str(cache_gib))
+            if not explicit_ggc and plan.get("expert_cache_post_load_bytes"):
+                env.setdefault("KT_EXPERT_CACHE_POST_LOAD_BYTES", str(int(plan["expert_cache_post_load_bytes"])))
+                env.setdefault("KT_EXPERT_CACHE_LIVE_SIZE", "1")
             env["KT_GGUF_STREAM_SOURCE"] = "nvme"
             if plan.get("expert_cache_iq1m_copy"):
                 env.setdefault("KT_GGUF_CACHE_IQ1M_T", "1")
@@ -838,6 +861,12 @@ def main():
             raise SystemExit(f"the experts do not fit in this server's RAM ({plan['ram_usable'] / 2**30:.0f} GiB) and "
                              f"kt-kernel has no expert cache for {method}: more RAM, more NUMA nodes, or an MXFP4 or GGUF checkpoint")
         pools = vals["pools"] = 1
+    else:
+        if plan.get("gguf_nvme_prefill"):
+            env["KT_GGUF_STREAM_SOURCE"] = "nvme"
+            env["KT_GGUF_ZEROCOPY"] = "0"
+        if plan.get("gguf_iq1m_repack"):
+            env.setdefault("KT_IQ_REPACK", "1")
     io_note = io_threads(env, experts_dir, a.cache_dir, [g["numa_node"] for g in ranks])
     cmd = [py]
     for arg in fill(prof["command"], vals):
@@ -923,6 +952,8 @@ def main():
           + (f"{mem_fraction} of the card" if mem_fraction is not None else "share of the card left to SGLang"))
     for n in plan["notes"] + ([plan_note] if plan_note else []):
         print("! " + n)
+    if opt_in_on:
+        print(f"features opt-in: {', '.join(opt_in_on)}")
     if feat_off:
         print(f"features off: {', '.join(f['name'] for f in feat_off)}")
     if codes_note:

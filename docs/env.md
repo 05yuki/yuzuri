@@ -6,7 +6,7 @@ The launcher sets what a run needs. A variable here is a switch for a measuremen
 
 Default is the value the code falls back to. A dash means the code only checks whether it is set, or takes the default from elsewhere.
 
-336 names.
+339 names.
 
 ## KT_
 
@@ -34,6 +34,7 @@ Default is the value the code falls back to. A dash means the code only checks w
 | `KT_GGUF_DENSE_MMV_Y` | `"4"` | kt_gguf_moe_multi.py |
 | `KT_GGUF_DENSE_MULTI` | `"1"` | kt_gguf_moe_multi.py |
 | `KT_GGUF_DENSE_RPW` | `"1"` | kt_gguf_moe_multi.py |
+| `KT_GGUF_FUSED_SHARD` | `"1"` | gguf_dense.py |
 | `KT_GGUF_HOT` | `"1"` | moe_layer_kt_methods.py |
 | `KT_GGUF_HOT_DEBUG` | - | kt_gguf_hot.py |
 | `KT_GGUF_HOT_EP` | `"1"` | kt_gguf_hot.py |
@@ -198,12 +199,13 @@ Default is the value the code falls back to. A dash means the code only checks w
 | `KT_MAMBA_BASE_SLOTS` | `"8"` | mamba_slot_offload.py |
 | `KT_MAMBA_REQUESTS` | `"0"` | kv_pool_seams.py |
 | `KT_MAMBA_SLOT_OFFLOAD` | `"1"` | mamba_slot_offload.py |
+| `KT_MHC_DECODE` | `"1"` | mhc_decode.py |
 | `KT_MMQ_ADD_ORDER` | `"1"` | kt_stream_prefill.py |
 | `KT_MTP_GGUF` | - | moe_layer_kt_methods.py |
 | `KT_MTP_MMQ_CHUNK` | `"2048"` | kt_gguf_draft.py |
 | `KT_MULTI_GRAPH_IDLE_STEPS` | `"128"` | multi_graph_offload.py |
 | `KT_MULTI_GRAPH_OFFLOAD` | `"1"` | multi_graph_offload.py |
-| `KT_MXFP4_EXPERT_CACHE_GIB` | `"0"` | kt_stream_prefill.py, loader_seams.py |
+| `KT_MXFP4_EXPERT_CACHE_GIB` | `"0"` | kt_stream_prefill.py |
 | `KT_MXFP4_STREAM_PIECE_KIB` | `"1024"` | kt_stream_prefill.py |
 | `KT_MXFP4_STREAM_READERS` | `"8"` | kt_stream_prefill.py |
 | `KT_MXFP4_STREAM_REPORT` | `"40"` | kt_stream_prefill.py |
@@ -216,6 +218,7 @@ Default is the value the code falls back to. A dash means the code only checks w
 | `KT_NVFP4_DECODE_ROWS` | `"4"` | kt_nvfp4_decode.py |
 | `KT_NVFP4_STREAM_W16` | `"0"` | kt_stream_prefill_nvfp4.py |
 | `KT_P12_LORA` | `"1"` | lora_kt.py |
+| `KT_PCIE_HYBRID` | `"0"` | kt_gguf_hot.py |
 | `KT_PLAN_NODE_NEED` | `""` | kt_lend.py, kt_prefill_plan.py |
 | `KT_PREFILL_KV_LEND` | `"0"` | kt_kv_prefill_lend.py |
 | `KT_PREFILL_KV_LEND_CHECK` | `"0"` | kt_kv_prefill_lend.py |

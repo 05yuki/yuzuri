@@ -185,6 +185,14 @@ typedef struct {
   uint8_t qs[QK4_NL / 2];
 } block_iq4_nl;
 
+#define QK_MXFP4 32
+#define QR_MXFP4 2
+#define QI_MXFP4 (QK_MXFP4 / (4 * QR_MXFP4))
+typedef struct {
+  uint8_t e;
+  uint8_t qs[QK_MXFP4 / 2];
+} block_mxfp4;
+
 #define QR4_XS 8
 #define QI4_XS (QK_K / (4 * QR4_XS))
 typedef struct {

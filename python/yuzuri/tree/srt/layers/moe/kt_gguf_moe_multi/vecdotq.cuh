@@ -2015,6 +2015,37 @@ vec_dot_iq4_nl_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__
 #endif
 }
 
+static const __device__ int8_t kvalues_mxfp4[16] = {
+    0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12,
+};
+
+static __device__ __forceinline__ float ggml_e8m0_to_fp32_half_dev(uint8_t x) {
+  uint32_t bits = (x < 2) ? (0x00200000u << x) : ((uint32_t)(x - 1) << 23);
+  return __uint_as_float(bits);
+}
+
+static __device__ __forceinline__ float
+vec_dot_mxfp4_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1, const int& iqs) {
+#if defined __CUDA_ARCH__ && __CUDA_ARCH__ >= 610 || defined USE_ROCM
+  const block_mxfp4* bq = (const block_mxfp4*)vbq;
+  const uint8_t* qs = bq->qs + 4 * iqs;
+  const int32_t* q8 = (const int32_t*)bq8_1->qs + iqs;
+  const uint8_t* values = (const uint8_t*)kvalues_mxfp4;
+
+  int v1, v2;
+  int sumi1 = 0, sumi2 = 0;
+  for (int l = 0; l < VDR_Q4_0_Q8_1_MMVQ; ++l) {
+    const uint32_t aux = (uint32_t)qs[4 * l + 0] | ((uint32_t)qs[4 * l + 1] << 8) |
+                         ((uint32_t)qs[4 * l + 2] << 16) | ((uint32_t)qs[4 * l + 3] << 24);
+    get_int_from_table_16(aux, values, v1, v2);
+    sumi1 = __dp4a(v1, q8[l + 0], sumi1);
+    sumi2 = __dp4a(v2, q8[l + 4], sumi2);
+  }
+  const float d = ggml_e8m0_to_fp32_half_dev(bq->e) * __low2float(bq8_1->ds);
+  return d * (sumi1 + sumi2);
+#endif
+}
+
 static __device__ __forceinline__ float
 vec_dot_iq4_xs_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1, const int& iqs) {
 #if defined __CUDA_ARCH__ && __CUDA_ARCH__ >= 610 || defined USE_ROCM

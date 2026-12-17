@@ -90,6 +90,26 @@ def _install(m):
             # whoever moves the weight's bytes (the prefill lend's spans and slots) keeps this many zero bytes after
             # them: inside such a span pad_for_mmq sees a storage that already holds the tail and makes no copy
             layer.qweight._kt_read_past = ops.mmq_tail_for(layer.qweight.data, types)
+            # Single-call fused shard fast path (KT_GGUF_FUSED_SHARD=1, default ON): when all shards share one
+            # quant type and tile [0, rows) x [0, cols) contiguously in logical order, skip per-shard slicing,
+            # .contiguous() copies, and torch.cat on every decode step.
+            layer._kt_fused_qweight_type = None
+            if os.environ.get("KT_GGUF_FUSED_SHARD", "1") != "0" and getattr(layer.qweight, "shard_id", None):
+                ordered = m._ordered_gguf_shard_ids(layer.qweight.shard_id)
+                om = layer.qweight.shard_offset_map
+                wt = layer.qweight_type.shard_weight_type
+                qtypes = [wt[i] for i in ordered]
+                rows, cols = layer.qweight.shape[0], layer.qweight.shape[1]
+                pos = 0
+                ok = len(set(qtypes)) == 1
+                for i in ordered:
+                    s, e, o = om[i]
+                    if s != pos or o != cols:
+                        ok = False
+                        break
+                    pos = e
+                if ok and pos == rows:
+                    layer._kt_fused_qweight_type = qtypes[0]
 
         return process_weights_after_loading
 
@@ -101,12 +121,21 @@ def _install(m):
     wrap(L, "process_weights_after_loading", ["self", "layer"], make_loaded, adds=("pad_for_mmq",),
          needs=("self._create_padded_weight_param(layer)",))
     rewrite(L, "apply", [(
+        "    if shard_id:\n",
+        "    fused_qt = getattr(layer, \"_kt_fused_qweight_type\", None)\n"
+        "    if fused_qt is not None:\n"
+        "        perm = getattr(layer, \"_kt_in_perm\", None)\n"
+        "        if perm is not None:\n"
+        "            x = x.index_select(-1, perm)\n"
+        "        out = fused_mul_mat_gguf(x, layer.qweight, fused_qt)\n"
+        "    elif shard_id:\n",
+    ), (
         "        out = fused_mul_mat_gguf(x, qweight, qweight_type)\n",
         "        perm = getattr(layer, \"_kt_in_perm\", None)\n"
         "        if perm is not None:\n"
         "            x = x.index_select(-1, perm)\n"
         "        out = fused_mul_mat_gguf(x, qweight, qweight_type)\n",
-    )], adds=("_kt_in_perm",))
+    )], adds=("_kt_in_perm", "_kt_fused_qweight_type"))
 
     E = m.GGUFEmbeddingMethod
     if "process_weights_after_loading" in vars(E):

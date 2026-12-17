@@ -26,6 +26,7 @@ from yuzuri.hooks import (  # noqa: F401
     load_skip_cpu_experts,
     mamba_slot_offload,
     marlin_fp32_glue,
+    mhc_decode,
     p12_linear,
     loader_seams,
     mm_encoder_on_demand,

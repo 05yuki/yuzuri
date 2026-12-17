@@ -673,6 +673,13 @@ def split(wrapper, layer) -> None:
             L.names.append((kind, name))
             L.slots[name], L.banks[name] = slot, bank
             L.sz[name] = t[0].nbytes
+    sw = getattr(shadow, "_cutlass_swiglu_params", None)
+    if sw is not None:
+        shadow._cutlass_swiglu_params = tuple(
+            (t[:L.x].contiguous() if int(t.shape[0]) >= L.x else t[:1].expand(L.x).contiguous())
+            if (t is not None and t.ndim >= 1 and int(t.shape[0]) != L.x) else t
+            for t in sw
+        )
     del found, t
     torch.cuda.synchronize(dev)
     torch.cuda.empty_cache()

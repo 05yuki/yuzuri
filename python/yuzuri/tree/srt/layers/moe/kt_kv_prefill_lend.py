@@ -445,6 +445,16 @@ def _settle_held(keep=(), why: str = "") -> int:
             got = kt_kv_vmm.restore(flat, off, ln)
             if got < 0:
                 dev = STATE["alloc"].free_pages.device
+                torch.cuda.synchronize(dev)
+                torch.cuda.empty_cache()
+                got = kt_kv_vmm.restore(flat, off, ln)
+            if got < 0 and getattr(kt_kv_vmm, "HOST_MADE", None):
+                dev = STATE["alloc"].free_pages.device
+                kt_kv_vmm.host_yield(dev.index, ln, why="hot handoff", held_too=True)
+                torch.cuda.empty_cache()
+                got = kt_kv_vmm.restore(flat, off, ln)
+            if got < 0:
+                dev = STATE["alloc"].free_pages.device
                 raise RuntimeError(
                     f"KT_KV_HOT_HANDOFF: {ln >> 20} MiB of KV tensor {ti} cannot be mapped back on {dev} "
                     f"({torch.cuda.mem_get_info(dev)[0] >> 20} MiB free)")
