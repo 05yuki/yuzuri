@@ -15,7 +15,10 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Iterable
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
+
+if TYPE_CHECKING:
+    import torch
 
 from yuzuri import _finder
 
