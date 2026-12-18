@@ -67,16 +67,16 @@ def main() -> int:
         print("            still runs automatically and cuts scale H2D 13.3x, but host RAM is ~68 GB higher on 1017-class models.")
         print("    build:  kt-kernel with patches/kt-kernel-mxfp4-e8m0-arena.patch, then run setup.sh --package again.")
 
-    # 4. Opt-in Hybrid CPU+GPU PCIe MoE decode (KT_PCIE_HYBRID=1)
+    # 4. Hybrid CPU+GPU PCIe MoE decode (KT_PCIE_HYBRID=1 by default; off via --without pcie-hybrid or KT_PCIE_HYBRID=0)
     ext_mod = next((m for k, m in sys.modules.items() if k.endswith("kt_kernel_ext")), None)
     has_hybrid = ext_mod is not None and hasattr(ext_mod, "register_pcie_hybrid")
     has_stats = ext_mod is not None and hasattr(ext_mod, "pcie_hybrid_stats")
     if has_hybrid:
         stats_note = " + pcie_hybrid_stats" if has_stats else ""
-        print(f"  PCIe Hybrid MoE decode: yes (register_pcie_hybrid{stats_note}; default OFF, opt-in via --features all,pcie-hybrid or KT_PCIE_HYBRID=1)")
+        print(f"  PCIe Hybrid MoE decode: yes (register_pcie_hybrid{stats_note}; default ON, off via --without pcie-hybrid or KT_PCIE_HYBRID=0)")
     else:
         print("  PCIe Hybrid MoE decode: no")
-        print("    effect: GGUF CPU experts run on CPU only; --features all,pcie-hybrid / KT_PCIE_HYBRID=1 is ignored safely.")
+        print("    effect: GGUF CPU experts run on CPU only; pcie-hybrid is skipped safely.")
         print("    build:  kt-kernel with patches/kt-pcie-hybrid.patch, then run setup.sh --package again.")
     return 0
 

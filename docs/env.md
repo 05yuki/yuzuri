@@ -218,7 +218,7 @@ Default is the value the code falls back to. A dash means the code only checks w
 | `KT_NVFP4_DECODE_ROWS` | `"4"` | kt_nvfp4_decode.py |
 | `KT_NVFP4_STREAM_W16` | `"0"` | kt_stream_prefill_nvfp4.py |
 | `KT_P12_LORA` | `"1"` | lora_kt.py |
-| `KT_PCIE_HYBRID` | `"0"` | kt_gguf_hot.py |
+| `KT_PCIE_HYBRID` | `"1"` | kt_gguf_hot.py |
 | `KT_PLAN_NODE_NEED` | `""` | kt_lend.py, kt_prefill_plan.py |
 | `KT_PREFILL_KV_LEND` | `"0"` | kt_kv_prefill_lend.py |
 | `KT_PREFILL_KV_LEND_CHECK` | `"0"` | kt_kv_prefill_lend.py |

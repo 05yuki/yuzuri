@@ -236,7 +236,7 @@ class KTGGUFHotExpertsMethod(FusedMoEMethodBase):
         meta = get_global_expert_location_metadata()
         p2l = meta.physical_to_logical_map_cpu[self.kt_config.layer_idx][:E].to(torch.int64) if meta is not None else torch.arange(E)
         self.fill_experts(layer, p2l)
-        if self.kt_config.layer_idx == 0 and self.world == 1 and os.environ.get("KT_PCIE_HYBRID", "0") == "1":
+        if self.kt_config.layer_idx == 0 and self.world == 1 and os.environ.get("KT_PCIE_HYBRID", "1") != "0":
             try:
                 from kt_kernel import kt_kernel_ext
 

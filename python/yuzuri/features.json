@@ -252,12 +252,8 @@
   },
   {
    "name": "pcie-hybrid",
-   "for": "opt-in hybrid CPU+GPU PCIe MoE decode for GGUF experts (off by default; enable with --features all,pcie-hybrid or KT_PCIE_HYBRID=1)",
+   "for": "hybrid CPU+GPU PCIe MoE decode for GGUF experts (on by default; KT_PCIE_HYBRID=0 or --without pcie-hybrid turns it off)",
    "requires": [],
-   "opt_in": true,
-   "on": {
-    "KT_PCIE_HYBRID": "1"
-   },
    "off": {
     "KT_PCIE_HYBRID": "0"
    },
