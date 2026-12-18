@@ -21,13 +21,13 @@ We measured Qwen4 on a separate build (SGLang PR #55182, `b69214f35e`).
 | Model | Expert format | Pool | Decode | 35K prefill | 131K prefill | Long decode |
 |---|---|---:|---:|---:|---:|---:|
 | Qwen4-35B-A3B | bf16 (p12+P12B) | 1,048,576 | 115.5 | 7,093 | 7,675 | 80.8 |
-| Qwen3.8-Flash-Next | NVFP4 (ModelOpt, W4A4) | 262,144 | 68.9 | 4,665 | 4,329 | 59.4 |
-| Qwen3.8-Flash-Next | GGUF IQ3_S | 262,144 | 80.0 | 4,822 | 4,532 | 62.0 |
-| Qwen3.8-Flash-Next | bf16 (p12+P12B) | 262,144 | 48.2 | 3,002 | 3,014 | 36.8 |
-| Qwen3.5-35B-A3B | bf16 (p12+P12B) | 262,144 | 128.9 | 9,789 | 6,644 | 82.1 |
-| Gemma 4 26B-A4B | bf16 (p12+P12B) | 262,144 | 112.1 | 5,448 | 2,508 | 42.9 |
-| MiMo-V2.6-Flash | MXFP4 | 1,048,576 | 55.6 | 1,955 | 1,219 | 41.8 |
-| GLM-5.3-Flash | NVFP4, FP8 dense | 1,048,576 | 25.2 | 2,090 | 2,259 | 25.3 |
+| Qwen3.8-Flash-Next | NVFP4 (ModelOpt, W4A4) | 262,144 | 71.1 | 4,563 | 3,983 | 53.8 |
+| Qwen3.8-Flash-Next | GGUF IQ3_S | 262,144 | 80.2 | 4,362 | 3,894 | 58.9 |
+| Qwen3.8-Flash-Next | bf16 (p12+P12B) | 262,144 | 50.1 | 2,285 | 2,754 | 37.7 |
+| Qwen3.5-35B-A3B | bf16 (p12+P12B) | 262,144 | 126.7 | 9,699 | 6,512 | 82.9 |
+| Gemma 4 26B-A4B | bf16 (p12+P12B) | 262,144 | 109.3 | 5,442 | 2,435 | 42.7 |
+| MiMo-V2.6-Flash | MXFP4 | 1,048,576 | 54.2 | 1,987 | 1,231 | 41.5 |
+| GLM-5.3-Flash | NVFP4, FP8 dense | 1,048,576 | 24.6 | 2,106 | 1,612 | 24.8 |
 | DeepSeek-V4.1-Flash (1017 / 1214) | MXFP4, bf16 dense (p12) | 1,048,576 | 56.6 | 3,530 | 3,911 | 44.1 |
 
 ### TP=1
@@ -35,11 +35,12 @@ We measured Qwen4 on a separate build (SGLang PR #55182, `b69214f35e`).
 | Model | Expert format | Pool | Decode | 35K prefill | 131K prefill | Long decode |
 |---|---|---:|---:|---:|---:|---:|
 | Qwen4-35B-A3B | bf16 (p12+P12B) | 1,048,576 | 74.9 | 5,805 | 5,531 | 51.5 |
-| Qwen3.8-Flash-Next | NVFP4 (ModelOpt, W4A4) | 262,144 | 40.4 | 4,019 | 3,784 | 32.0 |
-| Qwen3.8-Flash-Next | GGUF IQ3_S | 262,144 | 44.6 | 3,067 | 3,240 | 35.7 |
-| Qwen3.8-Flash-Next | bf16 (p12+P12B) | 262,144 | 35.4 | 1,448 | 1,679 | 29.5 |
-| Qwen3.5-35B-A3B | bf16 (p12+P12B) | 262,144 | 79.3 | 7,462 | 4,314 | 47.6 |
-| Gemma 4 26B-A4B | bf16 (p12+P12B) | 262,144 | 75.7 | 3,270 | 1,487 | 31.9 |
+| Qwen3.8-Flash-Next | NVFP4 (ModelOpt, W4A4) | 262,144 | 41.7 | 3,202 | 3,545 | 33.2 |
+| Qwen3.8-Flash-Next | GGUF IQ3_S (PCIe Hybrid) | 262,144 | 58.4 | 2,920 | 2,798 | 38.8 |
+| Qwen3.8-Flash-Next | bf16 (p12+P12B) | 262,144 | 33.2 | 1,415 | 1,649 | 30.3 |
+| Qwen3.5-35B-A3B | bf16 (p12+P12B) | 262,144 | 77.6 | 7,281 | 4,206 | 46.9 |
+| Gemma 4 26B-A4B | bf16 (p12+P12B) | 262,144 | 74.4 | 3,270 | 1,476 | 31.4 |
+| DeepSeek-V4.1-Flash (1214) | GGUF IQ2_XXS-Engram-Q3_K (PCIe Hybrid) | 1,048,576 | 50.2 | 1,573 | 1,827 | 32.9 |
 
 ## Install and serve
 
@@ -131,6 +132,7 @@ yuzuri/tools/serve.py ... --features stream-prefill,prefill-lend
 | `rope-tables` | Maps RoPE tables as context grows | `kv-vmm` |
 | `embed-on-host` | Reads token embeddings from pinned host memory | |
 | `mm-on-demand` | Moves the multimodal encoder to the GPU only when needed | |
+| `pcie-hybrid` | Offloads a dynamic subset of CPU-routed GGUF experts over PCIe to the GPU in parallel with CPU decode (single-GPU) | |
 
 ### Optional features
 
