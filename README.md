@@ -92,16 +92,52 @@ See [docs/details.md](docs/details.md#several-models-on-the-same-cards) for park
 
 ## What it does
 
-- **Prefill.** Yuzuri sizes each prompt chunk using the memory available when the request arrives.
-  It borrows free KV pages and temporarily reuses dense weight memory for scratch buffers.
-  It streams the dense weights back one layer at a time.
-- **Decode.** Yuzuri uses spare VRAM and free KV pages to cache frequently selected experts.
-  New prompts reclaim the pages they need.
-- **Host KV.** Yuzuri sizes the KV pool for the model's full context.
-  Entries that exceed GPU capacity stay in pinned host RAM until needed.
-- **[Lossless BF16 packing](docs/details.md#lossless-12-bit-bf16-p12).** Packed weights typically occupy about 75% of their original space.
-  Unpacking restores every bit.
-  With P12B support in kt-kernel, CPU decode and GPU prefill share the same packed expert weights.
+Serving 100B–600B MoE models on consumer-sized GPUs (e.g. 16 GB cards) hits five distinct hardware bottlenecks. Each Yuzuri mechanism directly targets one of them:
+
+| Bottleneck | What breaks without Yuzuri | Yuzuri mechanism |
+|---|---|---|
+| **Trapped VRAM & long-context OOM** | Static pools trap gigabytes between prefill scratch, KV, and dense weights—capping chunks at ~4K and OOMing long before 1M context. | **Dynamic VRAM Lending** (`kv-vmm`, `prefill-lend`, `stream-prefill`, `host-kv`) |
+| **Domain shift misses / pruning loss** | Static hot-expert lists drop in hit rate when topics shift (prose → code), while expert pruning permanently discards model knowledge. | **Dynamic Hot Expert Slots** (`hot-lend`, lossless live swapping) |
+| **Idle GPU waiting on CPU experts** | During CPU-bound GGUF decode, the GPU finishes hot experts early and stalls while the CPU runs the remaining routed experts serially. | **PCIe Hybrid Parallel Decode** (`pcie-hybrid`, online bandit) |
+| **BF16 memory-bandwidth ceiling** | BF16 weights waste 4 exponent bits on 99.98% of values and force separate CPU/GPU weight layouts. | **Lossless 12-bit BF16** (`p12` / `P12B`, 75% size, bit-exact) |
+| **Fragile manual tuning per machine** | Hand-tuned chunk/hot/cache settings break or OOM across 64 GB / 256 GB / 512 GB RAM and 1–2 GPU hosts. | **Zero-Config Auto-Planning** (`--profile auto` & `front.py`) |
+
+---
+
+### 1. Dynamic VRAM Lending (Prefill & Host KV)
+
+**Bottleneck:** Static VRAM partitioning locks GBs in dense weights and pre-allocated KV pools, leaving only ~1.2 GB of activation scratch—which physically caps prefill chunks at ~4K tokens (larger chunks OOM). Because every chunk must re-stream all offloaded MoE weights over PCIe, a 36K prompt repeats the full weight transfer 9× and still risks OOM well below 1M context.  
+**Solution:** Yuzuri sizes each prompt chunk to live VRAM, borrowing free KV pages and temporarily parking idle dense weights to host RAM during prefill so a 36K prompt runs in 1× weight pass instead of 9×, then yields VRAM back to KV (and spills overflow to pinned host RAM up to 1,048,576 tokens) with zero OOM.
+
+![Dynamic VRAM Lending](docs/media/vram-lending.webp)
+
+### 2. Dynamic Hot Expert Slots (No Pruning)
+
+**Bottleneck:** MoE routing shifts abruptly when a conversation moves from prose to code or math. Any routed expert missing from GPU VRAM falls back to slower CPU execution (`kt-kernel`) in host RAM, so static hot-expert profiles lose speed on the new domain, while pruning experts permanently degrades model capability.  
+**Solution:** All experts remain 100% lossless in host RAM while spare GPU VRAM caches the hottest experts and overwrites cold GPU slots one-way from host RAM (`up to 2 promotions/layer/forward`, no GPU→RAM copy needed).
+
+![Dynamic Hot Expert Slots](docs/media/dynamic-hot.webp)
+
+### 3. PCIe Hybrid CPU+GPU Parallel Decode (`pcie-hybrid`)
+
+**Bottleneck:** During single-GPU GGUF decode (`IQ2_XXS` / `IQ3_S`), the GPU finishes its hot experts quickly and sits idle waiting on `cuStreamWaitValue32` while the CPU computes the remaining 6–8 routed experts serially.  
+**Solution:** Yuzuri offloads a dynamic subset (`g`) of CPU-routed experts over PCIe to the idle GPU in parallel via 16 MiB double-buffered staging, guided by an online bandit that automatically retreats to `g=0` whenever CPU execution is already faster.
+
+![PCIe Hybrid CPU+GPU Parallel Decode](docs/media/pcie-hybrid.webp)
+
+### 4. [Lossless 12-bit BF16 packing](docs/details.md#lossless-12-bit-bf16-p12) (`p12` / `P12B`)
+
+**Bottleneck:** BF16 decode and streamed prefill are strictly memory-bandwidth bound, yet 99.98% of trained BF16 weights use only 15 of 256 possible exponents—wasting 25% of RAM, VRAM, and bandwidth.  
+**Solution:** `p12` folds the 8-bit exponent into a 4-bit Top-15 LUT index with inline escapes (~0.02%) for 100% bit-exact restoration, and `P12B` shares one packed arena directly across CPU AVX2 decode, GPU streamed prefill, and fused `p12` GEMV.
+
+![Lossless 12-bit BF16 Packing](docs/media/p12-bf16.webp)
+
+### 5. Zero-Config Hardware Auto-Planning (`--profile auto` & `front.py`)
+
+**Bottleneck:** Real hosts vary widely in per-GPU VRAM (12–80 GB/card), GPU count (1–2+ GPUs), and host RAM (64 GB cgroup + NVMe, 256 GB 1-socket, 512 GB dual-socket TP=2), so hardcoded model profiles or manual chunk/hot/cache flags break or OOM as soon as the hardware or checkpoint changes.  
+**Solution:** One `--profile auto` command probes each GPU's live free VRAM, GPU count, RAM/cgroup limits, NUMA topology, and checkpoint headers to derive prefill chunks, hot-expert slots, cache size, and TP plan automatically—and `front.py` parks idle models in host RAM with warm prefix caches for ~2 s live switching.
+
+![Zero-Config Hardware Auto-Planning](docs/media/auto-hardware.webp)
 
 ## Features
 
@@ -115,24 +151,24 @@ yuzuri/tools/serve.py ... --without hot-lend,host-kv
 yuzuri/tools/serve.py ... --features stream-prefill,prefill-lend
 ```
 
-| feature | what it does | needs |
-|---|---|---|
-| `kv-vmm` | Maps KV pages as needed | |
-| `stream-prefill` | Streams experts from kt-kernel to the GPU during prefill | |
-| `prefill-lend` | Reuses GPU weight memory for prefill scratch buffers | `stream-prefill` |
-| `kv-lend-plan` | Plans each chunk and borrows free KV pages for prefill | `kv-vmm`, `prefill-lend` |
-| `swa-lend` | Sizes the sliding-window pool and lends unused space outside prefill | `kv-lend-plan` |
-| `hot-lend` | Caches frequently selected experts in spare GPU memory | `kv-vmm`, `prefill-lend`, `stream-prefill`, `kv-lend-plan` |
-| `host-kv` | Stores KV entries beyond GPU capacity in host RAM | `kv-vmm`, `kv-lend-plan` |
-| `p12-bf16` | Packs BF16 linear weights, `lm_head` and GPU experts when `libyuzuri_p12.so` is available | |
-| `cutile-nvfp4` | Runs NVFP4 experts with FlashInfer cuTile | |
-| `cpu-gpu-overlap` | Starts CPU work before running the shared expert | |
-| `host-allreduce` | Uses host memory for all-reduce on GPUs without peer access | |
-| `live-topk` | Selects the top k entries as the sparse attention indexer computes scores | |
-| `rope-tables` | Maps RoPE tables as context grows | `kv-vmm` |
-| `embed-on-host` | Reads token embeddings from pinned host memory | |
-| `mm-on-demand` | Moves the multimodal encoder to the GPU only when needed | |
-| `pcie-hybrid` | Offloads a dynamic subset of CPU-routed GGUF experts over PCIe to the GPU in parallel with CPU decode (single-GPU) | |
+| feature | bottleneck it removes | what it does | needs |
+|---|---|---|---|
+| `kv-vmm` | Pre-allocating a 1M-token KV pool locks GBs of VRAM at startup even on short prompts | Maps KV pages on demand | |
+| `stream-prefill` | Prefilling MoE layers on CPU is 10–30× slower than GPU compute | Streams experts from kt-kernel to the GPU during prefill | |
+| `prefill-lend` | Dense weights occupy GBs of VRAM during prefill, starving scratch workspace and capping chunk size | Temporarily parks dense weights to reuse their VRAM for prefill scratch | `stream-prefill` |
+| `kv-lend-plan` | Fixed prefill chunks either OOM on large context or waste VRAM when KV is mostly empty | Plans each chunk to live VRAM and borrows free KV pages for prefill | `kv-vmm`, `prefill-lend` |
+| `swa-lend` | Sliding-window attention needs a large pool during prefill chunks that sits idle during decode | Sizes the sliding-window pool for peak chunks and lends unused space outside prefill | `kv-lend-plan` |
+| `hot-lend` | Routing every MoE expert to CPU stalls decode; static hot lists miss when topics shift | Caches frequently selected experts in spare GPU memory and swaps dynamically | `kv-vmm`, `prefill-lend`, `stream-prefill`, `kv-lend-plan` |
+| `host-kv` | 1M-token KV exceeds 16 GB VRAM and causes OOM on long prompts | Stores KV entries beyond GPU capacity in pinned host RAM | `kv-vmm`, `kv-lend-plan` |
+| `p12-bf16` | BF16 weights waste 4 exponent bits on 99.98% of values, capping bandwidth and VRAM capacity | Packs BF16 linear weights, `lm_head`, and GPU experts into bit-exact 12-bit `p12`/`P12B` | |
+| `cutile-nvfp4` | Dequantizing NVFP4 weights to BF16 wastes VRAM and bandwidth on SM120 | Runs NVFP4 experts directly from native bytes with FlashInfer cuTile | |
+| `cpu-gpu-overlap` | Running shared GPU experts and routed CPU experts serially leaves one side idle | Starts CPU routed experts before running the GPU shared expert | |
+| `host-allreduce` | PCIe-only multi-GPU cards without NVLink/P2P stall on NCCL all-reduce | Uses pinned host memory for low-latency all-reduce without peer access | |
+| `live-topk` | Materializing full sparse-attention score tensors consumes VRAM and bandwidth on long context | Selects the top-k entries on the fly as the sparse indexer computes scores | |
+| `rope-tables` | Pre-allocating 1M-token RoPE tables wastes GPU VRAM on short contexts | Maps RoPE tables incrementally as context grows | `kv-vmm` |
+| `embed-on-host` | Large vocab embedding tables occupy ~1–2 GB of scarce GPU VRAM for one lookup per token | Reads token embeddings from pinned host memory | |
+| `mm-on-demand` | Multimodal encoders sit permanently in VRAM even during text-only requests | Moves the multimodal encoder to the GPU only when media is present | |
+| `pcie-hybrid` | On single-GPU GGUF decode, the GPU sits idle waiting for CPU-bound dequant/GEMM | Offloads a dynamic subset of CPU-routed GGUF experts over PCIe to the GPU in parallel | |
 
 ### Optional features
 
