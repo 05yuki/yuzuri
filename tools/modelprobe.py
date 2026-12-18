@@ -118,7 +118,7 @@ def classify_hf(name, num_layers, mtp_layers=0):
         return "vision", None, m
     if ".ple" in m or ".per_layer" in m:
         return "ple", None, m  # the per-layer token table (Flash-Next), host memory in the serve
-    if m.startswith("mtp.") or ".mtp." in m:
+    if m.startswith(("mtp.", "mtp_layers.")) or ".mtp." in m:
         return "draft", None, m
     lm = re.match(r"(?:.*\.)?layers\.(\d+)\.", m)  # "model.layers.N." or a bare "layers.N." (DeepSeek V4)
     if lm:
@@ -241,9 +241,21 @@ def config_summary(cfg):
 
 
 def probe(model_dir, gguf=None):
-    cfg = json.load(open(os.path.join(model_dir, "config.json")))
+    cfg_path = os.path.join(model_dir, "config.json")
+    sublayer_count = None
+    if os.path.isfile(cfg_path):
+        cfg = json.load(open(cfg_path))
+    elif os.path.isfile(os.path.join(model_dir, "params.json")):
+        from sglang.srt.hf_transformers.mistral_utils import adapt_config_dict
+        raw = json.load(open(os.path.join(model_dir, "params.json")))
+        if isinstance(raw.get("hybrid_layer_pattern"), str):
+            sublayer_count = len(raw["hybrid_layer_pattern"])
+        _, cfg_obj = adapt_config_dict(raw, model=os.path.basename(model_dir))
+        cfg = cfg_obj.to_dict()
+    else:
+        raise FileNotFoundError(f"Neither config.json nor params.json found in {model_dir}")
     summ = config_summary(cfg)
-    L = summ["num_hidden_layers"] or 0
+    L = sublayer_count or summ["num_hidden_layers"] or 0
     files = []
     if gguf:
         files = sorted(glob.glob(os.path.join(gguf, "*.gguf"))) if os.path.isdir(gguf) else [gguf]

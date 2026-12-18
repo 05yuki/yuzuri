@@ -114,7 +114,9 @@ class HotCache:
             self.log2cpu_base_cpu = self.log2cpu_cpu.clone()
             self.log2slot_base = self.log2slot.clone()
             self.log2cpu_base = self.log2cpu.clone()
-        self.layers: Dict[int, tuple] = {}  # layer_idx -> (hot method, FusedMoE layer)
+        self.layers: Dict[int, tuple] = {}
+        self.kt_methods: Dict[int, object] = {}
+        self.is_mxfp4_ng: bool = False  # layer_idx -> (hot method, FusedMoE layer)
         self._mirrors: Dict[tuple, Optional[torch.Tensor]] = {}
         self._counts_host = torch.zeros((num_layers, num_experts), dtype=torch.float32).pin_memory()
         self._counts_event: Optional[torch.cuda.Event] = None
@@ -320,6 +322,26 @@ class HotCache:
 
     def fill(self, layer_idx: int, slot: int, logical: int) -> None:
         method, layer = self.layers[layer_idx]
+        if self.is_mxfp4_ng:
+            from sglang.srt.layers.moe import kt_stream_prefill_mxfp4_ng as _ng
+            inst = _ng.get_or_init(self.kt_methods[layer_idx], layer)
+            bank = inst.host_banks[layer_idx]
+            w1, w1s, w2, w2s = bank.w1[logical], bank.w1s[logical], bank.w2[logical], bank.w2s[logical]
+            layer.w13_weight.data[slot].copy_(w1, non_blocking=True)
+            layer.w13_weight_scale_inv.data[slot].copy_(w1s, non_blocking=True)
+            layer.w2_weight.data[slot].copy_(w2, non_blocking=True)
+            layer.w2_weight_scale_inv.data[slot].copy_(w2s, non_blocking=True)
+            for p, src in (
+                (layer.w13_weight, w1),
+                (layer.w13_weight_scale_inv, w1s),
+                (layer.w2_weight, w2),
+                (layer.w2_weight_scale_inv, w2s),
+            ):
+                m = self._mirror(layer_idx, p)
+                if m is not None:
+                    m[slot].copy_(src)
+            self.bytes += w1.numel() + w1s.numel() + w2.numel() + w2s.numel()
+            return
         N = method.N
         w13, w2 = layer.w13_qweight.data, layer.w2_qweight.data
         if SOURCE == "file":
@@ -457,6 +479,8 @@ class HotCache:
     def before_forward(self, forward_batch) -> None:
         # decode steps, and under MTP the target's verify steps (the decode of a
         # speculative serve; is_decode() alone never ran the policy there)
+        if not self.ready and len(self.layers) > 0:
+            self.seed(SEED)
         mode = forward_batch.forward_mode
         if not self.ready or not (mode.is_decode() or mode.is_target_verify()):
             return
@@ -556,6 +580,8 @@ class HotCache:
     # -- asynchronous swaps -----------------------------------------------------
 
     def _async(self) -> bool:
+        if self.is_mxfp4_ng:
+            return False
         return ASYNC and SOURCE == "file"
 
     def _start_worker(self) -> None:
@@ -703,12 +729,31 @@ def register(method, layer) -> Optional[HotCache]:
     if _cache is None:
         if kt.num_gpu_experts <= 0:
             raise RuntimeError("KT_HOT_DYNAMIC=1 needs --kt-num-gpu-experts > 0")
+        _dev = layer.w13_weight.device if hasattr(layer, "w13_weight") else layer.w13_qweight.device
         _cache = HotCache(kt.num_layers, method.global_num_experts, kt.num_gpu_experts,
-                          layer.w13_qweight.device, method.tp_rank)
+                          _dev, method.tp_rank)
+        _cache.is_mxfp4_ng = (
+            kt.method == "MXFP4"
+            and type(getattr(method, "gpu_method", None)).__name__ == "Mxfp4NonGatedMoEMethod"
+        )
     c = _cache
     if kt.layer_idx not in c.layers:
         c.layers[kt.layer_idx] = (method.gpu_method, layer)
-        if len(c.layers) == kt.num_layers:
+        c.kt_methods[kt.layer_idx] = method
+        if not hasattr(c, "_expected_layers"):
+            exp = kt.num_layers
+            if c.is_mxfp4_ng:
+                params_path = os.path.join(kt.weight_path, "params.json")
+                if os.path.exists(params_path):
+                    hp = json.load(open(params_path)).get("hybrid_layer_pattern", "")
+                    from sglang.srt.configs.nemotron_shortcut import (
+                        MOE_LAYER_TYPES,
+                        parse_hybrid_layer_pattern_to_shortcut,
+                    )
+                    ltypes, _ = parse_hybrid_layer_pattern_to_shortcut(hp)
+                    exp = sum(1 for lt in ltypes if lt in MOE_LAYER_TYPES)
+            c._expected_layers = exp
+        if len(c.layers) == c._expected_layers:
             c.seed(SEED)
     return c if c.ready else None
 

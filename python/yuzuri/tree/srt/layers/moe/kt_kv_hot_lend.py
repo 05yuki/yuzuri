@@ -100,6 +100,7 @@ _SLOT_REL = float(os.environ.get("KT_KV_HOT_CHECK_SLOT_REL", "0.05") or 0.05)
 _DUMP_REL = float(os.environ.get("KT_KV_HOT_CHECK_DUMP_REL", "0.2") or 0.2)  # a call dumped past this
 _CHECK_REPEAT = os.environ.get("KT_KV_HOT_CHECK_REPEAT", "0") == "1"
 DYNAMIC = os.environ.get("KT_KV_HOT_DYNAMIC_SLOTS", "0") == "1"
+BANK_DYN = DYNAMIC and os.environ.get("KT_KV_HOT_BANK_DYN", "0") == "1"
 # The period of the rounds and the bar a swap must clear are derived from what the rounds measure (_DRV below).
 # Until those measures stand, and where they never do, a round every 32 forwards and new > victim x 2.0.
 # KT_KV_HOT_DYN_EVERY / KT_KV_HOT_DYN_HYST set by hand fix the period / the bar as that multiple.
@@ -202,7 +203,7 @@ def _banks() -> int:
     dynamic slots two (the self test's reference; the slots load from kt-kernel's arenas),
     else one a slot."""
     x = EXTRA if EXTRA > 0 else 16
-    return min(2, x) if DYNAMIC else x
+    return x if BANK_DYN else (min(2, x) if DYNAMIC else x)
 
 
 def _cap(wrapper) -> int:
@@ -244,7 +245,7 @@ def make_shadow(wrapper, layer, hidden_size: int, intermediate_size_per_partitio
     experts: a shadow of the layer, outside the model (so no span of the prefill
     lend holds it), with the method's weights for X experts on the CPU; the
     weight loader fills them (shadow_param), split processes them."""
-    if not _on() or int(wrapper.num_gpu_experts) <= 0:
+    if not _on() or int(wrapper.num_gpu_experts) < 0:
         return
     if os.environ.get("KT_HOT_DYNAMIC", "0") == "1":
         # the GGUF stack's dynamic cache routes the CPU and the GPU itself, and
@@ -1873,6 +1874,10 @@ def _arena_load(L: _Layer, e: int, dst, order: int) -> None:
     (gate, up, down packed e2m1; their fp32 group scales) into dst, the slot
     layout: w13 [2N, K/2] with gate rows first (order 0) or up rows first (1), w2
     [K, N/2], e8m0 scale bytes. On the current stream."""
+    if DYN.get("bank_dyn"):
+        for key, nm in DYN["roles"][L.idx].items():
+            dst[key].copy_(L.banks[nm][e - L.n], non_blocking=True)
+        return
     if _is_gguf(L):
         return _gguf_load(L, e, dst)
     from sglang.srt.layers.moe import kt_stream_prefill
@@ -2244,10 +2249,17 @@ def _dyn_setup(dev) -> None:
     L = LAYERS[0]
     roles = _roles(L)
     st = getattr(kt_stream_prefill, "_instance", None)
-    if st is None and getattr(kt_stream_prefill, "STREAM_THRESHOLD", 0) > 0 and getattr(L, "layer", None) is not None:
+    if not BANK_DYN and st is None and getattr(kt_stream_prefill, "STREAM_THRESHOLD", 0) > 0 and getattr(L, "layer", None) is not None:
         # no streamed prefill yet: the streamer maps the arenas now (outside any graph)
         st = kt_stream_prefill.stream_prefill_for(L.wrapper, L.layer, kt_stream_prefill.kt_stream_threshold.get())
-    if _is_gguf(L):
+    if BANK_DYN:
+        if roles is None:
+            why = f"slot tensors {[(nm, str(L.slots[nm].dtype)) for _, nm in L.names]} unsupported for bank_dyn"
+        else:
+            DYN["bank_dyn"] = True
+            DYN["roles"] = {M.idx: _roles(M) for M in LAYERS}
+            order = 0
+    elif _is_gguf(L):
         if roles is None:
             why = f"slot tensors {[(nm, str(L.slots[nm].dtype)) for _, nm in L.names]} are not the GGUF hot layout"
         else:
@@ -2313,9 +2325,10 @@ def _dyn_setup(dev) -> None:
         DYN["scores"] = np.zeros(tuple(STATE["cnt"].shape))
         freed_bank_b = 0
         for M in LAYERS:
-            for t_bk in M.banks.values():
-                freed_bank_b += t_bk.numel() * t_bk.element_size()
-            M.banks.clear()
+            if not BANK_DYN:
+                for t_bk in M.banks.values():
+                    freed_bank_b += t_bk.numel() * t_bk.element_size()
+                M.banks.clear()
             p12_bk = getattr(M, "p12_bank_bf16", None)
             if p12_bk is not None:
                 freed_bank_b += sum(t_bk.numel() * t_bk.element_size() for t_bk in p12_bk)

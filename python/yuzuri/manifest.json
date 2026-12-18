@@ -1,192 +1,224 @@
 {
- "sglang_checked": [
-  {"commit": "58484246d26523eaf1a7f16ab524deee288d2120", "tree": "the DeepSeek-V4.1 recipe's patched tree", "date": "2026-11-04"},
-  {"commit": "d193c34ae4b138aae4b8c0479ff395b0138a0156", "tree": "upstream main, no patches", "date": "2026-11-13"},
-  {"commit": "8c7ec05287904d88854d9fb5bcbe1a5181282b5e", "tree": "upstream main with the recipe's tier 0 patches", "date": "2026-11-15"},
-  {"commit": "401d0c792902115eac9a2ae62e6e11ead80677f0", "tree": "upstream main with the six model patches of the DeepSeek-V4.1 recipe", "date": "2026-11-20"},
-  {"commit": "a9a27e9255863d44e15a2965b9cf550ffcd19e9b", "tree": "upstream main with the six model patches of the DeepSeek-V4.1 recipe", "date": "2026-11-27"},
-  {"commit": "b69214f35e86050e9e7663fefb0836c2b630b323", "tree": "upstream PR #55182 (Qwen4 day-0 support)", "date": "2026-12-05"},
-  {"commit": "ab8a0456293370df15f28b1c916d36c84e315117", "tree": "upstream main with the six model patches of the DeepSeek-V4.1 recipe", "date": "2026-12-06"}
- ],
- "fetched": [
-  "srt/layers/moe/kt_gguf_moe_mmq/llama_mmq/ggml/"
- ],
- "modules": [
-  {
-   "module": "sglang.srt.layers.moe.kt_cutile_nvfp4",
-   "path": "srt/layers/moe/kt_cutile_nvfp4.py"
-  },
-  {
-   "module": "sglang.srt.layers.moe.kt_nvfp4_decode",
-   "path": "srt/layers/moe/kt_nvfp4_decode.py"
-  },
-  {
-   "module": "sglang.srt.layers.moe.kt_ep_methods",
-   "path": "srt/layers/moe/kt_ep_methods.py"
-  },
-  {
-   "module": "sglang.srt.layers.moe.kt_cutlass_workspace",
-   "path": "srt/layers/moe/kt_cutlass_workspace.py"
-  },
-  {
-   "module": "sglang.srt.layers.quantization.kt_gguf_dense_ops",
-   "path": "srt/layers/quantization/kt_gguf_dense_ops.py"
-  },
-  {
-   "module": "sglang.kernels.ops.attention.dsv4.live_topk",
-   "path": "kernels/ops/attention/dsv4/live_topk.py"
-  },
-  {
-   "module": "sglang.kernels.ops.attention.sm89_dual_scope",
-   "path": "kernels/ops/attention/sm89_dual_scope.py"
-  },
-  {
-   "module": "sglang.kernels.ops.quantization.fp8_block_gemv",
-   "path": "kernels/ops/quantization/fp8_block_gemv.py"
-  },
-  {
-   "module": "sglang.srt.distributed.device_communicators.host_staged_allreduce",
-   "path": "srt/distributed/device_communicators/host_staged_allreduce.py"
-  },
-  {
-   "module": "sglang.srt.distributed.device_communicators.ll_allreduce",
-   "path": "srt/distributed/device_communicators/ll_allreduce.py"
-  },
-  {
-   "module": "sglang.srt.layers.host_embedding",
-   "path": "srt/layers/host_embedding.py"
-  },
-  {
-   "module": "sglang.srt.layers.kt_sm75_ops",
-   "path": "srt/layers/kt_sm75_ops.py"
-  },
-  {
-   "module": "sglang.srt.layers.kt_nan_trace",
-   "path": "srt/layers/kt_nan_trace.py"
-  },
-  {
-   "module": "sglang.srt.layers.lazy_rope_table",
-   "path": "srt/layers/lazy_rope_table.py"
-  },
-  {
-   "module": "sglang.srt.layers.mm_on_demand",
-   "path": "srt/layers/mm_on_demand.py"
-  },
-  {
-   "module": "sglang.srt.layers.moe.kt_gguf_dense",
-   "path": "srt/layers/moe/kt_gguf_dense.py"
-  },
-  {
-   "module": "sglang.srt.layers.moe.kt_gguf_dense_qwen4exp",
-   "path": "srt/layers/moe/kt_gguf_dense_qwen4exp.py"
-  },
-  {
-   "module": "sglang.srt.layers.moe.kt_gguf_dense_v41",
-   "path": "srt/layers/moe/kt_gguf_dense_v41.py"
-  },
-  {
-   "module": "sglang.srt.layers.moe.kt_gguf_dequant",
-   "path": "srt/layers/moe/kt_gguf_dequant.py"
-  },
-  {
-   "module": "sglang.srt.layers.moe.kt_gguf_draft",
-   "path": "srt/layers/moe/kt_gguf_draft.py"
-  },
-  {
-   "module": "sglang.srt.layers.moe.kt_gguf_hot",
-   "path": "srt/layers/moe/kt_gguf_hot.py"
-  },
-  {
-   "module": "sglang.srt.layers.moe.kt_gguf_moe_mmq",
-   "path": "srt/layers/moe/kt_gguf_moe_mmq.py"
-  },
-  {
-   "module": "sglang.srt.layers.moe.kt_gguf_moe_multi",
-   "path": "srt/layers/moe/kt_gguf_moe_multi.py"
-  },
-  {
-   "module": "sglang.srt.layers.moe.kt_gguf_tables",
-   "path": "srt/layers/moe/kt_gguf_tables.py"
-  },
-  {
-   "module": "sglang.srt.layers.moe.kt_handoff_pack",
-   "path": "srt/layers/moe/kt_handoff_pack.py"
-  },
-  {
-   "module": "sglang.srt.layers.moe.kt_hot_cache",
-   "path": "srt/layers/moe/kt_hot_cache.py"
-  },
-  {
-   "module": "sglang.srt.layers.moe.kt_kv_hot_lend",
-   "path": "srt/layers/moe/kt_kv_hot_lend.py"
-  },
-  {
-   "module": "sglang.srt.layers.moe.kt_kv_prefill_lend",
-   "path": "srt/layers/moe/kt_kv_prefill_lend.py"
-  },
-  {
-   "module": "sglang.srt.layers.moe.kt_kv_vmm",
-   "path": "srt/layers/moe/kt_kv_vmm.py"
-  },
-  {
-   "module": "sglang.srt.layers.moe.kt_launch_timing",
-   "path": "srt/layers/moe/kt_launch_timing.py"
-  },
-  {
-   "module": "sglang.srt.layers.moe.kt_cpus",
-   "path": "srt/layers/moe/kt_cpus.py"
-  },
-  {
-   "module": "sglang.srt.layers.moe.kt_ledger",
-   "path": "srt/layers/moe/kt_ledger.py"
-  },
-  {
-   "module": "sglang.srt.layers.moe.kt_lend",
-   "path": "srt/layers/moe/kt_lend.py"
-  },
-  {
-   "module": "sglang.srt.layers.moe.kt_park",
-   "path": "srt/layers/moe/kt_park.py"
-  },
-  {
-   "module": "sglang.srt.layers.moe.kt_lend_probe",
-   "path": "srt/layers/moe/kt_lend_probe.py"
-  },
-  {
-   "module": "sglang.srt.layers.moe.kt_pinned",
-   "path": "srt/layers/moe/kt_pinned.py"
-  },
-  {
-   "module": "sglang.srt.layers.moe.kt_prefill_plan",
-   "path": "srt/layers/moe/kt_prefill_plan.py"
-  },
-  {
-   "module": "sglang.srt.layers.moe.kt_stream_threshold",
-   "path": "srt/layers/moe/kt_stream_threshold.py"
-  },
-  {
-   "module": "sglang.srt.layers.moe.kt_stream_prefill",
-   "path": "srt/layers/moe/kt_stream_prefill.py"
-  },
-  {
-   "module": "sglang.srt.layers.moe.kt_stream_prefill_bf16",
-   "path": "srt/layers/moe/kt_stream_prefill_bf16.py"
-  },
-  {
-   "module": "sglang.srt.layers.moe.kt_stream_prefill_gguf",
-   "path": "srt/layers/moe/kt_stream_prefill_gguf.py"
-  },
-  {
-   "module": "sglang.srt.layers.moe.kt_stream_prefill_gguf_nvme",
-   "path": "srt/layers/moe/kt_stream_prefill_gguf_nvme.py"
-  },
-  {
-   "module": "sglang.srt.layers.moe.kt_stream_prefill_nvfp4",
-   "path": "srt/layers/moe/kt_stream_prefill_nvfp4.py"
-  },
-  {
-   "module": "sglang.srt.layers.moe.mxfp4_fp32_moe",
-   "path": "srt/layers/moe/mxfp4_fp32_moe.py"
-  }
- ]
+  "sglang_checked": [
+    {
+      "commit": "58484246d26523eaf1a7f16ab524deee288d2120",
+      "tree": "the DeepSeek-V4.1 recipe's patched tree",
+      "date": "2026-11-04"
+    },
+    {
+      "commit": "d193c34ae4b138aae4b8c0479ff395b0138a0156",
+      "tree": "upstream main, no patches",
+      "date": "2026-11-13"
+    },
+    {
+      "commit": "8c7ec05287904d88854d9fb5bcbe1a5181282b5e",
+      "tree": "upstream main with the recipe's tier 0 patches",
+      "date": "2026-11-15"
+    },
+    {
+      "commit": "401d0c792902115eac9a2ae62e6e11ead80677f0",
+      "tree": "upstream main with the six model patches of the DeepSeek-V4.1 recipe",
+      "date": "2026-11-20"
+    },
+    {
+      "commit": "a9a27e9255863d44e15a2965b9cf550ffcd19e9b",
+      "tree": "upstream main with the six model patches of the DeepSeek-V4.1 recipe",
+      "date": "2026-11-27"
+    },
+    {
+      "commit": "b69214f35e86050e9e7663fefb0836c2b630b323",
+      "tree": "upstream PR #55182 (Qwen4 day-0 support)",
+      "date": "2026-12-05"
+    },
+    {
+      "commit": "ab8a0456293370df15f28b1c916d36c84e315117",
+      "tree": "upstream main with the six model patches of the DeepSeek-V4.1 recipe",
+      "date": "2026-12-06"
+    }
+  ],
+  "fetched": [
+    "srt/layers/moe/kt_gguf_moe_mmq/llama_mmq/ggml/"
+  ],
+  "modules": [
+    {
+      "module": "sglang.srt.layers.moe.kt_cutile_nvfp4",
+      "path": "srt/layers/moe/kt_cutile_nvfp4.py"
+    },
+    {
+      "module": "sglang.srt.layers.moe.kt_nvfp4_decode",
+      "path": "srt/layers/moe/kt_nvfp4_decode.py"
+    },
+    {
+      "module": "sglang.srt.layers.moe.kt_ep_methods",
+      "path": "srt/layers/moe/kt_ep_methods.py"
+    },
+    {
+      "module": "sglang.srt.layers.moe.kt_cutlass_workspace",
+      "path": "srt/layers/moe/kt_cutlass_workspace.py"
+    },
+    {
+      "module": "sglang.srt.layers.quantization.kt_gguf_dense_ops",
+      "path": "srt/layers/quantization/kt_gguf_dense_ops.py"
+    },
+    {
+      "module": "sglang.kernels.ops.attention.dsv4.live_topk",
+      "path": "kernels/ops/attention/dsv4/live_topk.py"
+    },
+    {
+      "module": "sglang.kernels.ops.attention.sm89_dual_scope",
+      "path": "kernels/ops/attention/sm89_dual_scope.py"
+    },
+    {
+      "module": "sglang.kernels.ops.quantization.fp8_block_gemv",
+      "path": "kernels/ops/quantization/fp8_block_gemv.py"
+    },
+    {
+      "module": "sglang.srt.distributed.device_communicators.host_staged_allreduce",
+      "path": "srt/distributed/device_communicators/host_staged_allreduce.py"
+    },
+    {
+      "module": "sglang.srt.distributed.device_communicators.ll_allreduce",
+      "path": "srt/distributed/device_communicators/ll_allreduce.py"
+    },
+    {
+      "module": "sglang.srt.layers.host_embedding",
+      "path": "srt/layers/host_embedding.py"
+    },
+    {
+      "module": "sglang.srt.layers.kt_sm75_ops",
+      "path": "srt/layers/kt_sm75_ops.py"
+    },
+    {
+      "module": "sglang.srt.layers.kt_nan_trace",
+      "path": "srt/layers/kt_nan_trace.py"
+    },
+    {
+      "module": "sglang.srt.layers.lazy_rope_table",
+      "path": "srt/layers/lazy_rope_table.py"
+    },
+    {
+      "module": "sglang.srt.layers.mm_on_demand",
+      "path": "srt/layers/mm_on_demand.py"
+    },
+    {
+      "module": "sglang.srt.layers.moe.kt_gguf_dense",
+      "path": "srt/layers/moe/kt_gguf_dense.py"
+    },
+    {
+      "module": "sglang.srt.layers.moe.kt_gguf_dense_qwen4exp",
+      "path": "srt/layers/moe/kt_gguf_dense_qwen4exp.py"
+    },
+    {
+      "module": "sglang.srt.layers.moe.kt_gguf_dense_v41",
+      "path": "srt/layers/moe/kt_gguf_dense_v41.py"
+    },
+    {
+      "module": "sglang.srt.layers.moe.kt_gguf_dequant",
+      "path": "srt/layers/moe/kt_gguf_dequant.py"
+    },
+    {
+      "module": "sglang.srt.layers.moe.kt_gguf_draft",
+      "path": "srt/layers/moe/kt_gguf_draft.py"
+    },
+    {
+      "module": "sglang.srt.layers.moe.kt_gguf_hot",
+      "path": "srt/layers/moe/kt_gguf_hot.py"
+    },
+    {
+      "module": "sglang.srt.layers.moe.kt_gguf_moe_mmq",
+      "path": "srt/layers/moe/kt_gguf_moe_mmq.py"
+    },
+    {
+      "module": "sglang.srt.layers.moe.kt_gguf_moe_multi",
+      "path": "srt/layers/moe/kt_gguf_moe_multi.py"
+    },
+    {
+      "module": "sglang.srt.layers.moe.kt_gguf_tables",
+      "path": "srt/layers/moe/kt_gguf_tables.py"
+    },
+    {
+      "module": "sglang.srt.layers.moe.kt_handoff_pack",
+      "path": "srt/layers/moe/kt_handoff_pack.py"
+    },
+    {
+      "module": "sglang.srt.layers.moe.kt_hot_cache",
+      "path": "srt/layers/moe/kt_hot_cache.py"
+    },
+    {
+      "module": "sglang.srt.layers.moe.kt_kv_hot_lend",
+      "path": "srt/layers/moe/kt_kv_hot_lend.py"
+    },
+    {
+      "module": "sglang.srt.layers.moe.kt_kv_prefill_lend",
+      "path": "srt/layers/moe/kt_kv_prefill_lend.py"
+    },
+    {
+      "module": "sglang.srt.layers.moe.kt_kv_vmm",
+      "path": "srt/layers/moe/kt_kv_vmm.py"
+    },
+    {
+      "module": "sglang.srt.layers.moe.kt_launch_timing",
+      "path": "srt/layers/moe/kt_launch_timing.py"
+    },
+    {
+      "module": "sglang.srt.layers.moe.kt_cpus",
+      "path": "srt/layers/moe/kt_cpus.py"
+    },
+    {
+      "module": "sglang.srt.layers.moe.kt_ledger",
+      "path": "srt/layers/moe/kt_ledger.py"
+    },
+    {
+      "module": "sglang.srt.layers.moe.kt_lend",
+      "path": "srt/layers/moe/kt_lend.py"
+    },
+    {
+      "module": "sglang.srt.layers.moe.kt_park",
+      "path": "srt/layers/moe/kt_park.py"
+    },
+    {
+      "module": "sglang.srt.layers.moe.kt_lend_probe",
+      "path": "srt/layers/moe/kt_lend_probe.py"
+    },
+    {
+      "module": "sglang.srt.layers.moe.kt_pinned",
+      "path": "srt/layers/moe/kt_pinned.py"
+    },
+    {
+      "module": "sglang.srt.layers.moe.kt_prefill_plan",
+      "path": "srt/layers/moe/kt_prefill_plan.py"
+    },
+    {
+      "module": "sglang.srt.layers.moe.kt_stream_threshold",
+      "path": "srt/layers/moe/kt_stream_threshold.py"
+    },
+    {
+      "module": "sglang.srt.layers.moe.kt_stream_prefill",
+      "path": "srt/layers/moe/kt_stream_prefill.py"
+    },
+    {
+      "module": "sglang.srt.layers.moe.kt_stream_prefill_bf16",
+      "path": "srt/layers/moe/kt_stream_prefill_bf16.py"
+    },
+    {
+      "module": "sglang.srt.layers.moe.kt_stream_prefill_gguf",
+      "path": "srt/layers/moe/kt_stream_prefill_gguf.py"
+    },
+    {
+      "module": "sglang.srt.layers.moe.kt_stream_prefill_gguf_nvme",
+      "path": "srt/layers/moe/kt_stream_prefill_gguf_nvme.py"
+    },
+    {
+      "module": "sglang.srt.layers.moe.kt_stream_prefill_nvfp4",
+      "path": "srt/layers/moe/kt_stream_prefill_nvfp4.py"
+    },
+    {
+      "module": "sglang.srt.layers.moe.mxfp4_fp32_moe",
+      "path": "srt/layers/moe/mxfp4_fp32_moe.py"
+    },
+    {
+      "module": "sglang.srt.layers.moe.kt_stream_prefill_mxfp4_ng",
+      "path": "srt/layers/moe/kt_stream_prefill_mxfp4_ng.py"
+    }
+  ]
 }

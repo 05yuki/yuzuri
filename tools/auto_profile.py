@@ -238,7 +238,10 @@ def build(config_dir, experts_dir=None, gguf=None, tp=2):
            "--enable-metrics", "--cuda-graph-backend-prefill", "disabled",
            "--reasoning-parser", "auto", "--tool-call-parser", "auto"]
     if method != "NVFP4" or _declares_modelopt(config_dir):
-        cmd += FORMAT_ARGS.get(method, [])
+        if c.get("architecture") == "MistralLarge5ForConditionalGeneration":
+            cmd += ["--moe-runner-backend", "triton"]
+        else:
+            cmd += FORMAT_ARGS.get(method, [])
     linear = bool(c.get("linear_state_bytes_per_seq_bf16"))
     if linear:
         cmd += ["--max-mamba-cache-size", "{mamba_slots}"]
@@ -250,6 +253,18 @@ def build(config_dir, experts_dir=None, gguf=None, tp=2):
         env["KT_MXFP4_SCALE_ARENA_E8M0"] = "1"
     note = ""
     env["KT_GPU_STREAM_GROUP"] = str(group)
+    if c.get("architecture") == "MistralLarge5ForConditionalGeneration":
+        env["KT_KV_HOT_LEND"] = "0"
+        env["KT_GPU_MASK_ZERO"] = "0"
+        env["YUZURI_SM120_DECODE"] = "1"
+        env["KT_CPUINFER_DOORBELL"] = "1"
+        env["KT_DOORBELL_FUSED"] = "1"
+        env["YUZURI_P12"] = "1"
+        env["KT_GPU_STREAM_GROUP"] = "32"
+        env["KT_HOT_DYNAMIC"] = "1"
+        env["KT_HOT_INTERVAL"] = "32"
+        env["KT_HOT_SWAPS"] = "4"
+        env["KT_HOT_MARGIN"] = "1.2"
     if no_hot:
         env["KT_KV_HOT_LEND"] = "0"
         note = "; no hot expert, fixed or lent: no expert tensor in the config directory's own weights"
@@ -277,7 +292,8 @@ def build(config_dir, experts_dir=None, gguf=None, tp=2):
         "command_with_draft": ["--speculative-algorithm", "NEXTN", "--speculative-num-steps", "1", "--speculative-eagle-topk", "1",
                                "--speculative-num-draft-tokens", "2", "--speculative-draft-model-path", "{draft_dir}"],
         "env_with_draft": {"KT_MTP_GGUF": "{draft_gguf}"},
-        "defaults": {str(tp): {"kv_dtype": c.get("kv_store") or "bf16", "mamba_slots": 8 if linear else 1, "pools": tp, "chunk": None,
+        "defaults": {str(tp): {"kv_dtype": c.get("kv_store") or "bf16", "mamba_slots": 8 if linear else 1, "pools": tp,
+                               "chunk": 28672 if c.get("architecture") == "MistralLarge5ForConditionalGeneration" else None,
                                "threads": None, "free_min_gb": 1.0}},
         "min_hot": 0 if no_hot else 1, "no_hot": no_hot,
     }

@@ -499,7 +499,10 @@ def main():
     a.tree = (os.path.abspath(os.path.expanduser(a.sglang)) if a.sglang
               else os.path.join(a.recipe, "third_party", "sglang") if a.recipe and not a.package else None)
     py = os.path.join(a.venv, "bin", "python")
-    must = [(py, "venv python"), (os.path.join(a.config_dir, "config.json"), "config dir")]
+    cfg_file = os.path.join(a.config_dir, "config.json")
+    if not os.path.exists(cfg_file) and os.path.exists(os.path.join(a.config_dir, "params.json")):
+        cfg_file = os.path.join(a.config_dir, "params.json")
+    must = [(py, "venv python"), (cfg_file, "config dir")]
     if a.tree:
         must.append((os.path.join(a.tree, "python", "sglang"), "sglang tree"))
     for p, what in must:
@@ -591,8 +594,11 @@ def main():
             c += ["--gguf", a.gguf]
         elif a.experts and w.get("experts_from"):
             c += ["--experts-from", a.experts]
-        if w.get("draft") == "none" or not a.draft_dir:
+        _has_builtin_spec = any("--speculative-algorithm" in x for x in a.server_arg)
+        if w.get("draft") == "none" or (not a.draft_dir and not _has_builtin_spec):
             c += ["--draft-bytes", "0"]
+        elif _has_builtin_spec and not a.draft_dir:
+            c += ["--draft-bytes", str(int(1.9 * 2**30 / tp))]
         elif w.get("draft_bytes_assumed"):
             c += ["--draft-bytes", str(int(w["draft_bytes_assumed"] * 2**30 / tp))]  # the draft dir's share per rank
         # the profile's measured constants when they are for this TP:
@@ -666,12 +672,37 @@ def main():
         hot = a.hot
     else:
         hot = plan["hot_fixed_with_kv_lend"] if kv_lend else plan["hot_experts_per_layer"]
-        hot = max(hot, prof.get("min_hot", 1))
+        if (prof.get("env") or {}).get("KT_KV_HOT_BANK_DYN") == "1" and kv_hot:
+            hot = 0
+        else:
+            hot = max(hot, prof.get("min_hot", 1))
         per_layer = plan.get("expert_slot_per_rank", 0) * plan.get("moe_layers", 0)
         if "kv-vmm" in names_off and per_layer:
             # no lend: the fixed count is what the card holds beside the pool at this context, as a user sizes it
             room = plan["left_for_hot"] + (plan["context"] - context) * plan["kv_bytes_per_token"]
             hot = max(hot, int(room // per_layer))
+        elif not kv_hot and not kv_lend and per_layer:
+            # KT_KV_HOT_LEND is off (e.g. non-gated MXFP4): fill card VRAM that host-KV does not hold
+            kv_total = float(plan.get("terms", {}).get("kv_pool") or 0.0)
+            if plan.get("card_context", context) < context and kv_total > 0:
+                p12_so = os.path.join(HERE, "..", "python/yuzuri/tree/srt/layers/quantization/libyuzuri_p12.so")
+                p12_on = os.path.exists(p12_so) and os.environ.get("YUZURI_P12", "1") != "0"
+                # Post-P12 runtime room (KV pool reserve after host-KV offloading)
+                kv_reserve = min(kv_total, (0.5 if p12_on else 2.5) * (1 << 30))
+                post_room = plan["left_for_hot"] + kv_total - kv_reserve
+                # Pre-P12 create_weights() peak ceiling: dense weights are allocated in full BF16
+                # before P12 folds them, plus NCCL/TMS creation headroom (~1.4 GiB beyond budget).
+                terms = plan.get("terms") or {}
+                fixed_pre = sum(
+                    float(terms.get(k) or 0.0)
+                    for k in ("dense+hc", "lm_head", "token_table", "draft", "cuda_context", "weights_fixed", "overhead")
+                )
+                pre_room = float(plan.get("budget") or 0.0) - fixed_pre - 1.65 * (1 << 30)
+                room = min(post_room, pre_room) if p12_on else post_room
+            else:
+                room = plan["left_for_hot"]
+            if room > 0:
+                hot = max(hot, int(room // per_layer))
     # the first window's chunk: small enough to fit any model, measured by the plan for the windows after it
     chunk = a.chunk or d.get("chunk") or 4096
     threads = a.threads or d.get("threads") or plan["threads"]

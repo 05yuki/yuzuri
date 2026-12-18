@@ -6,7 +6,7 @@ The launcher sets what a run needs. A variable here is a switch for a measuremen
 
 Default is the value the code falls back to. A dash means the code only checks whether it is set, or takes the default from elsewhere.
 
-339 names.
+343 names.
 
 ## KT_
 
@@ -19,6 +19,7 @@ Default is the value the code falls back to. A dash means the code only checks w
 | `KT_BF16_HYBRID_ROW_W` | `"0.034"` | kt_ep_methods.py |
 | `KT_BF16_HYBRID_TAU` | `"0"` | kt_ep_methods.py |
 | `KT_CPU_A4` | `"1"` | kt_cutile_nvfp4.py |
+| `KT_CUDA_DOORBELL_SO` | `_SO_PATH` | sm120_decode.py |
 | `KT_CUTILE_NVFP4` | `"1"` | kt_cutile_nvfp4.py |
 | `KT_DENSE_BF16_GEMV` | `"1"` | hc_mix_m1.py |
 | `KT_DENSE_FP8` | `"0"` | hc_mix_m1.py |
@@ -76,7 +77,7 @@ Default is the value the code falls back to. A dash means the code only checks w
 | `KT_GPU_STREAM_FIRST` | `"16"` | kt_stream_threshold.py |
 | `KT_GPU_STREAM_FIXED_ROWS` | `"0"` | kt_stream_prefill_nvfp4.py |
 | `KT_GPU_STREAM_GRAPH` | `"1"` | kt_stream_prefill.py, kt_stream_prefill_bf16.py |
-| `KT_GPU_STREAM_GROUP` | `"0" / "32" / "8"` | kt_stream_prefill.py, kt_stream_prefill_bf16.py, kt_stream_prefill_gguf.py, kt_stream_prefill_nvfp4.py, mxfp4_runner_resident.py |
+| `KT_GPU_STREAM_GROUP` | `"0" / "16" / "32" / "8"` | kt_stream_prefill.py, kt_stream_prefill_bf16.py, kt_stream_prefill_gguf.py, kt_stream_prefill_mxfp4_ng.py, kt_stream_prefill_nvfp4.py, mxfp4_runner_resident.py |
 | `KT_GPU_STREAM_HOST_BUFS` | `"3"` | kt_stream_prefill.py |
 | `KT_GPU_STREAM_INTER_PREFETCH` | `"0"` | kt_stream_prefill.py, kt_stream_prefill_nvfp4.py |
 | `KT_GPU_STREAM_IN_WINDOW` | `"0"` | kt_stream_prefill.py |
@@ -98,7 +99,7 @@ Default is the value the code falls back to. A dash means the code only checks w
 | `KT_GPU_STREAM_SELFTEST` | - | kt_stream_prefill.py, kt_stream_prefill_bf16.py, kt_stream_prefill_gguf.py, kt_stream_prefill_nvfp4.py |
 | `KT_GPU_STREAM_SLOTS` | `"2"` | kt_stream_prefill.py, kt_stream_prefill_nvfp4.py |
 | `KT_GPU_STREAM_SYNC_DMA` | - | kt_stream_prefill.py |
-| `KT_GPU_STREAM_TIMING` | - | kt_ep_methods.py, kt_stream_prefill.py, kt_stream_prefill_bf16.py, kt_stream_prefill_gguf.py, kt_stream_prefill_nvfp4.py |
+| `KT_GPU_STREAM_TIMING` | - | kt_ep_methods.py, kt_stream_prefill.py, kt_stream_prefill_bf16.py, kt_stream_prefill_gguf.py, kt_stream_prefill_mxfp4_ng.py, kt_stream_prefill_nvfp4.py |
 | `KT_GPU_STREAM_TUNE_TOKENS` | `"2048"` | kt_stream_prefill_bf16.py |
 | `KT_GPU_STREAM_W16` | `"0"` | kt_stream_prefill.py, mxfp4_runner_resident.py |
 | `KT_GPU_STREAM_ZEROCOPY` | - | kt_stream_prefill.py |
@@ -138,6 +139,7 @@ Default is the value the code falls back to. A dash means the code only checks w
 | `KT_IDX_TOPK_ORDER` | `"1"` | indexer_topk_order.py |
 | `KT_INDEXER_LOGITS_MB` | `"0"` | indexer_small_cards.py |
 | `KT_IO_CPUS` | `""` | kt_stream_prefill_gguf_nvme.py |
+| `KT_KV_HOT_BANK_DYN` | `"0"` | kt_kv_hot_lend.py |
 | `KT_KV_HOT_CHECK` | `"0"` | kt_kv_hot_lend.py |
 | `KT_KV_HOT_CHECK_DUMP` | `""` | kt_kv_hot_lend.py |
 | `KT_KV_HOT_CHECK_DUMP_FIRST` | `"2"` | kt_kv_hot_lend.py |
@@ -347,12 +349,14 @@ Default is the value the code falls back to. A dash means the code only checks w
 | `YUZURI_HOOKS_OFF` | `""` | _finder.py |
 | `YUZURI_MEMORY_STORE_ROOT` | `"/srv/memt_store"` | store.py |
 | `YUZURI_MEMT` | - | memt.py |
-| `YUZURI_P12` | - | p12_runtime.py |
+| `YUZURI_P12` | `"1"` | p12_runtime.py, serve.py |
 | `YUZURI_P12_LIB` | - | p12_runtime.py |
 | `YUZURI_PACKAGE` | `"0"` | _boot.py, check-hooks.py |
 | `YUZURI_PARK` | - | kt_park.py, lora_kt.py, park.py, serve.py |
 | `YUZURI_PARK_LIST` | - | kt_park.py |
+| `YUZURI_PREFILL_PROBE` | `"0"` | sm120_decode.py |
 | `YUZURI_RUN_DIR` | - | _features.py |
+| `YUZURI_STAGE_PROBE` | `"0"` | sm120_decode.py |
 
 ## CUDA_
 

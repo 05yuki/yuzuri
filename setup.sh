@@ -28,7 +28,7 @@ if [[ "${1:-}" == "--package" ]]; then
   fi
   rm -f /tmp/yuzuri-setup-check.$$
   site="$(ls -d "$venv"/lib/python3.*/site-packages | head -1)"
-  loader="$site/kt_kernel/utils/loader.py"
+  loader="$(LD_LIBRARY_PATH="${LD_LIBRARY_PATH:-}" "$py" -c 'import importlib.util; s=importlib.util.find_spec("kt_kernel.utils.loader"); print(s.origin if s and s.origin else "")' 2>/dev/null || true)"
   [[ -f "$loader" ]] || { echo "kt-kernel not installed in $venv" >&2; exit 2; }
   nvcc_ver="$("$py" -c 'import importlib.metadata as m; print(m.version("nvidia-cuda-nvcc"))' 2>/dev/null || true)"
   have="$("$py" -c 'import importlib.metadata as m; print(m.version("nvidia-cuda-tileiras"))' 2>/dev/null || true)"
@@ -104,6 +104,22 @@ for name in sorted(_patched.MODULES):
       echo "built $p12_lib (${gencode:-default arch}; LLM-Fold12 @ ${LLM_FOLD12_COMMIT:0:7})"
     else
       echo "nvcc not found: skipping $p12_lib (LLM-Fold12 YUZURI_P12=1 requires nvcc)" >&2
+    fi
+  fi
+  # libyuzuri_sm120_decode.so: CUDA GDP decode/prefill/verify, MXFP8 GEMV, non-gated MXFP4 MoE, fused doorbell
+  sm120_src="$here/csrc/sm120_decode.cu"
+  sm120_lib="$here/python/yuzuri/hooks/libyuzuri_sm120_decode.so"
+  if [[ -f "$sm120_src" ]] && [[ ! -f "$sm120_lib" || "$sm120_src" -nt "$sm120_lib" ]]; then
+    nvcc_bin=""
+    for c in ${CUDA_HOME:+"$CUDA_HOME/bin/nvcc"} /usr/local/cuda/bin/nvcc "$site"/nvidia/*/bin/nvcc "$(command -v nvcc 2>/dev/null || true)"; do
+      [[ -n "$c" && -x "$c" ]] && { nvcc_bin="$c"; break; }
+    done
+    if [[ -n "$nvcc_bin" ]]; then
+      sm_arch="$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -1 | tr -d ".[:space:]" || true)"
+      gencode="${sm_arch:+-arch=sm_${sm_arch}}"
+      "$nvcc_bin" -O3 --use_fast_math --shared -Xcompiler -fPIC ${gencode:-} "$sm120_src" -o "$sm120_lib.new"
+      mv "$sm120_lib.new" "$sm120_lib"
+      echo "built $sm120_lib (${gencode:-default arch})"
     fi
   fi
   "$py" "$here/tools/install-pth.py" "$venv" "${@:3}"

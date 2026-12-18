@@ -211,13 +211,21 @@ def _routing_count(device, layer_idx, topk_ids, rank):
 
 def _kt_activation(layer: torch.nn.Module) -> dict:
     """The routed experts' activation for kt-kernel: {} for SiLU (any kt-kernel build),
-    gelu_pytorch_tanh for SGLang's gelu (Gemma 4); an activation kt-kernel does not compute stops the launch."""
-    act = str(getattr(getattr(layer, "moe_runner_config", None), "activation", None) or "silu").lower()
+    gelu_pytorch_tanh for SGLang's gelu (Gemma 4), relu2 / is_gated=False for MistralLarge5."""
+    cfg = getattr(layer, "moe_runner_config", None)
+    act = str(getattr(cfg, "activation", None) or "silu").lower()
+    out = {}
+    if cfg is not None and not bool(getattr(cfg, "is_gated", True)):
+        out["is_gated"] = False
     if act == "silu":
-        return {}
+        return out
     if act.startswith("gelu"):
-        return {"activation": "gelu_pytorch_tanh"}
-    raise ValueError(f"kt-kernel's CPU experts compute silu and gelu_pytorch_tanh; this layer's activation is {act!r}")
+        out["activation"] = "gelu_pytorch_tanh"
+        return out
+    if act in ("relu2", "relu_squared"):
+        out["activation"] = "relu2"
+        return out
+    raise ValueError(f"kt-kernel's CPU experts compute silu, gelu_pytorch_tanh, and relu2; this layer's activation is {act!r}")
 
 
 def _kt_swiglu_kwargs(layer: torch.nn.Module) -> dict:
@@ -437,6 +445,12 @@ def submit(
     topk_output = dispatch_output.topk_output
     # attributes, not unpacking: the packed variant carries a fourth field
     topk_weights, topk_ids = topk_output.topk_weights, topk_output.topk_ids
+    if not getattr(layer, "should_fuse_routed_scaling_factor_in_topk", True):
+        routed_scale = getattr(
+            getattr(self, "moe_runner_config", None), "routed_scaling_factor", None
+        )
+        if routed_scale is not None and float(routed_scale) != 1.0:
+            topk_weights = topk_weights * float(routed_scale)
 
     # KT_ROUTING_DUMP=<prefix>: accumulate a [layers, experts] histogram of
     # the routed expert ids on the GPU (a captured index_add_, so it keeps
@@ -580,6 +594,10 @@ def apply(
         output = self.gpu_method.apply(
             layer, dispatch_output._replace(topk_output=topk_output._replace(topk_ids=slot_ids))
         ).hidden_states
+        _ov = getattr(self, "_overlap_shared", None)
+        if _ov is not None:
+            self._overlap_shared = None
+            self._overlap_shared_out = _ov[0](_ov[1])
         if self.tp_rank == 0:
             output = output + self.sync(x)
         return StandardCombineInput(hidden_states=output)
@@ -594,6 +612,8 @@ def apply(
     if hot is not None and hot[3] is not None:
         # kt_kv_hot_lend's dynamic resident rows: the row each route's expert is in
         masked_topk_ids = hot[3]
+    elif streamer is not None and kt_hot_cache.ENABLED and kt_hot_cache._cache is not None and kt_hot_cache._cache.ready:
+        masked_topk_ids = kt_hot_cache._cache.log2slot[self.kt_config.layer_idx][topk_ids.to(torch.int64)]
     else:
         masked_topk_ids = mask_cpu_expert_ids(topk_ids, self.num_gpu_experts)
 
@@ -644,10 +664,18 @@ def apply(
 
             hot_reference_check(self, layer, x, physical_ids, topk_output.topk_weights, output, streamer)
     else:
-        output = torch.zeros_like(x)
+        output = None
     if hot is not None and hot[1] is not None:
-        output = output + kt_kv_hot_lend.apply(self, hot[1])
+        lent_out = kt_kv_hot_lend.apply(self, hot[1])
+        output = lent_out if output is None else (output + lent_out)
+    elif output is None:
+        output = torch.zeros_like(x)
 
+    # Overlap shared_experts on GPU while CPU KT is still running
+    _ov = getattr(self, "_overlap_shared", None)
+    if _ov is not None:
+        self._overlap_shared = None
+        self._overlap_shared_out = _ov[0](_ov[1])
     # Step 4: Synchronize CPU results and merge with GPU results
     if streamer is not None:
         if getattr(streamer, "accumulates_into", False) and output.is_contiguous() and \

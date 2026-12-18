@@ -49,13 +49,11 @@ n += add_nvfp4("utils/amx.py", "        if self.swiglu_limit != 0.0 and self.met
                '            raise ValueError(\n                f"NativeMoEWrapper.load_weights: swiglu_limit=')
 
 for rel, mark, old, new in (  # mark: what an applied edit leaves, whatever a comment beside it says
-    ("utils/amx.py", 'moe_config.swiglu_alpha = getattr(self, "_swiglu_alpha", 0.0)\n        moe_config.activation_type',
-     '''        moe_config.swiglu_limit = self.swiglu_limit
-        moe_config.activation_type = (''', '''        moe_config.swiglu_limit = self.swiglu_limit
+    ("utils/amx.py", 'moe_config.swiglu_alpha = getattr(self, "_swiglu_alpha", 0.0)',
+     '''        moe_config.swiglu_limit = self.swiglu_limit''', '''        moe_config.swiglu_limit = self.swiglu_limit
         # swigluoai (gate * sigmoid(alpha * gate) * (up + 1)) on every FP4/FP8 kernel; 0.0 is SiLU. It
         # was set in the MXFP8 branch only, so NVFP4 experts ran plain SiLU.
-        moe_config.swiglu_alpha = getattr(self, "_swiglu_alpha", 0.0)
-        moe_config.activation_type = ('''),
+        moe_config.swiglu_alpha = getattr(self, "_swiglu_alpha", 0.0)'''),
 ):
     p = K / rel
     s = p.read_text()

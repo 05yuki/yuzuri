@@ -57,7 +57,7 @@ def _point_at_new(m):
     import sys
 
     scoring = sys.modules.get(_SCORING)
-    if scoring is not None and getattr(m, "topk_ragged", None) is not scoring.topk_ragged:
+    if scoring is not None and hasattr(scoring, "topk_ragged") and getattr(m, "topk_ragged", None) is not scoring.topk_ragged:
         m.topk_ragged = scoring.topk_ragged
 
 

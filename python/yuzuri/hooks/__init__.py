@@ -9,6 +9,8 @@ from yuzuri.hooks import (  # noqa: F401
     hc_mix_m1,
     hicache_staging_cap,
     host_allreduce,
+    sm120_decode,
+    mistral5_mtp,
     host_tensor_nodes,
     indexer_live_topk,
     indexer_no_deepgemm_sm12x,

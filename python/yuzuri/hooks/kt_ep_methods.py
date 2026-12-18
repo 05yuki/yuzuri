@@ -87,7 +87,7 @@ def _install(m):
          adds=("_BUILDING_DRAFT", "text_config"), needs=("num_hidden_layers", "KTConfig("))
     wrap(K, "create_weights",
          ["self", "layer", "num_experts", "hidden_size", "intermediate_size_per_partition", "params_dtype",
-          "extra_weight_attrs"], make_create, adds=("gpu_experts_mask", "kt_kv_hot_lend", "kt_cutile_nvfp4"),
+          "extra_weight_attrs"], make_create, adds=("kt_kv_hot_lend", "kt_cutile_nvfp4"),
          needs=("self.gpu_method.create_weights(", "self.wrapper = KTMoEWrapper(",
                 "max_deferred_experts_per_token=layer_max_deferred"))
     wrap(K, "process_weights_after_loading", ["self", "layer"], make_loaded,
@@ -106,3 +106,38 @@ def _install(m):
 
 
 after_import("sglang.srt.layers.moe.kt_ep_wrapper", _install)
+
+
+def _install_nemotron_shared_overlap(m):
+    cls = getattr(m, "NemotronShortcutMoE", None)
+    if cls is None or getattr(cls, "_yuzuri_shared_overlap", False):
+        return
+    orig_fwd = cls._forward
+
+    def _forward_overlap(self, routed_input, shared_input):
+        qm = getattr(self.experts, "quant_method", None)
+        if qm is not None and hasattr(qm, "submit") and hasattr(qm, "sync"):
+            router_logits = m.torch.mm(
+                routed_input, self.gate.weight.t(), out_dtype=m.torch.float32
+            )
+            topk_output = self.topk(routed_input, router_logits)
+            latent, _ = self.fc1_latent_proj(routed_input)
+            qm._overlap_shared = (self.shared_experts, shared_input)
+            qm._overlap_shared_out = None
+            routed = self.experts(latent, topk_output)
+            shared_out = getattr(qm, "_overlap_shared_out", None)
+            qm._overlap_shared = None
+            qm._overlap_shared_out = None
+            if self.reduce_routed:
+                routed = m.tensor_model_parallel_all_reduce(routed)
+            out, _ = self.fc2_latent_proj(self.fc2_norm(routed))
+            if shared_out is None:
+                shared_out = self.shared_experts(shared_input)
+            return out + shared_out
+        return orig_fwd(self, routed_input, shared_input)
+
+    cls._forward = _forward_overlap
+    cls._yuzuri_shared_overlap = True
+
+
+after_import("sglang.srt.models.nemotron_shortcut", _install_nemotron_shared_overlap)

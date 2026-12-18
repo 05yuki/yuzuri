@@ -2611,6 +2611,17 @@ def stream_prefill_for(method, layer, num_tokens: int):
         return st
     if STREAM_THRESHOLD <= 0 or _failed:
         return None
+    _act = getattr(layer, "activation", None) or getattr(getattr(layer, "moe_runner_config", None), "activation", None)
+    _is_ng_mxfp4 = (method.kt_config.method == "MXFP4") and (_act == "relu2" or type(getattr(method, "gpu_method", None)).__name__ == "Mxfp4NonGatedMoEMethod")
+    if _is_ng_mxfp4:
+        from sglang.srt.layers.moe import kt_stream_prefill_mxfp4_ng
+        st = kt_stream_prefill_mxfp4_ng.stream_prefill_for(method, layer, num_tokens)
+        if st is not None:
+            _instance = st
+        return st
+    if not hasattr(getattr(getattr(method, "wrapper", None), "moe", None), "expert_arena_infos"):
+        _failed = True
+        return None
     if num_tokens < kt_stream_threshold.get() and not (IN_WINDOW and _in_lend_window()):
         if TIMING and _instance is not None and num_tokens > 1:
             _log(f"rank{get_parallel().tp_rank} layer{method.kt_config.layer_idx} tokens={num_tokens} below threshold, CPU path")
