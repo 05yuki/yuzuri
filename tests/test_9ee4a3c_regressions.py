@@ -63,7 +63,10 @@ class Test9ee4a3cRegressions(unittest.TestCase):
 
     def test_mask_zero_disabled_for_mxfp4_non_gated_method(self):
         """route() must pass -1 (not slot 0 weight 0) for Mxfp4NonGatedMoEMethod even when _MASK_ZERO=True."""
-        from tests.test_fixed_hot_zero import _import_kt_kv_hot_lend
+        try:
+            from test_fixed_hot_zero import _import_kt_kv_hot_lend
+        except ImportError:
+            from tests.test_fixed_hot_zero import _import_kt_kv_hot_lend
         mod = _import_kt_kv_hot_lend()
 
         class Mxfp4NonGatedMoEMethod:
