@@ -21,6 +21,7 @@ usage: serve.py --package --venv SERVER_VENV [--profile auto|FILE.json] --config
   --draft-dir    the MTP draft directory when the profile serves one (tools/make-draft-dir.py)
   --context      default: the model's context (the profile's max_context, else max_position_embeddings); the KV
                  pool is the context, never cut to fit: the KV the card cannot hold goes to host memory
+  --env KEY=VALUE   override profile defaults. A conflicting final setting stops the launch.
   --hot / --chunk / --threads   override the plan (tools/plan-launch.py prints the arithmetic). There is no memory
                  fraction to set (--mem-fraction-static 1.0: the pool's pages are mapped as they are used)
   --plan         the prefill chunk planned per request over the KV pool's free pages (kv-vmm/; README, "The chunk
@@ -337,6 +338,20 @@ def redact_env(env: dict[str, str]) -> dict[str, str]:
     return out
 
 
+def check_launch_env(inherited, overrides, effective):
+    """Catch mislabeled runs after all profile, feature and memory-plan adjustments."""
+    conflicts = sorted(k for k, v in overrides.items() if effective.get(k, "") != v)
+    if conflicts:
+        raise SystemExit("launch settings conflict with --env for " + ", ".join(conflicts))
+    # Report names only. The inherited environment can include credentials.
+    shadowed = sorted(k for k, v in inherited.items()
+                      if k.startswith(("KT_", "SGLANG_")) and k not in overrides
+                      and effective.get(k) != v)
+    if shadowed:
+        print("warning: launch settings override inherited " + ", ".join(shadowed)
+              + ". Use --env KEY=VALUE for an explicit override.", file=sys.stderr)
+
+
 def auto_max_running_requests(plan: dict, cap: int = 4,
                               graph_step: int = 256 << 20,
                               headroom_min: int = 2 << 30,
@@ -465,6 +480,10 @@ def main():
         list_features()
         return 0
     a = ap.parse_args()
+    for assignment in a.env:
+        if "=" not in assignment or assignment.startswith("="):
+            ap.error("--env requires KEY=VALUE")
+    extra_env = dict(kv.split("=", 1) for kv in a.env)
     feat_off, feat_on = pick_features(a.features, a.without)
 
     if a.profile == "auto":
@@ -614,13 +633,12 @@ def main():
             c += ["--table-in-file"]
         if a.beside:
             c += ["--beside"]
-        if os.environ.get("YUZURI_PARK") == "1" or "YUZURI_PARK=1" in a.env:
+        if extra_env.get("YUZURI_PARK", os.environ.get("YUZURI_PARK")) == "1":
             c += ["--park"]
         return c
 
     names_off = {f["name"] for f in feat_off}
     host_kv_on = not (names_off & {"kv-vmm", "host-kv"})
-    extra_env = dict(kv.split("=", 1) for kv in a.env if "=" in kv)
 
     def _flag_on(key: str, default: str = "1") -> bool:
         val = extra_env.get(key, os.environ.get(key, str(prof.get("env", {}).get(key, default))))
@@ -866,9 +884,7 @@ def main():
     hooks_off = [h for f in feat_off for h in f.get("hooks_off", [])]
     if hooks_off:
         env["YUZURI_HOOKS_OFF"] = ",".join(hooks_off)
-    for kv in a.env:
-        k, _, v = kv.partition("=")
-        env[k] = v
+    env.update(extra_env)
     env = {k: v for k, v in env.items() if v != ""}
     # the experts do not fit in the RAM this server may use (plan-launch.py): kt-kernel keeps a cache of them and
     # reads the rest from the checkpoint as they are routed. What can do that is the experts' format's
@@ -971,6 +987,7 @@ def main():
     # prints what the node holds after the load beside it
     if plan.get("node_need"):
         env["KT_PLAN_NODE_NEED"] = ",".join(f"{n}:{v}" for n, v in plan["node_need"].items())
+    check_launch_env(os.environ, extra_env, env)
     manifest = {"profile": prof["name"], "command": redact_cmd(cmd), "features": feat_on,
                 "env": redact_env(env),
                 "plan": plan, "host": {k: host[k] for k in ("hostname", "kernel", "driver", "cuda_toolkit")}, "packages": {}}

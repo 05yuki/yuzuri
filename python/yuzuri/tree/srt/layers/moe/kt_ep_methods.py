@@ -424,7 +424,9 @@ def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
 
         stream_prefill_init_early(self, layer)
     kt_hot_cache.register(self, layer)
-    if (self.tp_rank == 0 and getattr(self, "tp_size", 1) == 1
+    # The wrapper carries a rank, but the layer owns the expert partition size.
+    # A missing size cannot establish that this rank has complete weights.
+    if (self.tp_rank == 0 and getattr(layer, "moe_tp_size", None) == 1
             and self.kt_config.layer_idx == 0
             and os.environ.get("KT_PCIE_HYBRID", "1") != "0"):
         if hasattr(self.gpu_method, "register_pcie_hybrid"):

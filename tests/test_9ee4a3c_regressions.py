@@ -139,5 +139,12 @@ class Test9ee4a3cRegressions(unittest.TestCase):
         self.assertIn("self.gpu_method.register_pcie_hybrid()", src_ep)
 
 
+    def test_stream_prefill_rank1_without_wrapper_does_not_fail(self):
+        p = os.path.join(os.path.dirname(__file__), "..", "python", "yuzuri", "tree", "srt", "layers", "moe", "kt_stream_prefill.py")
+        with open(p) as f:
+            src = f.read()
+        self.assertIn("getattr(method, \"tp_rank\", 0) == 0", src)
+        self.assertIn("_instance is None and getattr(method, \"tp_rank\", 0) == 0", src)
+
 if __name__ == "__main__":
     unittest.main()

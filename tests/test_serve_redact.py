@@ -53,5 +53,29 @@ class ServeRedactTests(unittest.TestCase):
         self.assertNotIn("HF_TOKEN", redacted)
 
 
+class LaunchEnvTests(unittest.TestCase):
+    def test_inherited_switches_do_not_silently_change(self):
+        from unittest.mock import patch
+        keys = ("KT_GPU_STREAM_PREFILL", "KT_GPU_STREAM_SCALE_PACK",
+                "SGLANG_HOST_STAGED_ALLREDUCE", "SGLANG_LL_ALLREDUCE")
+        inherited = dict.fromkeys(keys, "0")
+        inherited["SGLANG_API_KEY"] = "hidden-value"
+        with patch("sys.stderr") as err:
+            serve.check_launch_env(inherited, {}, dict.fromkeys(keys, "1"))
+        for key in keys:
+            self.assertIn(key, str(err.write.call_args_list))
+        self.assertNotIn("hidden-value", str(err.write.call_args_list))
+
+    def test_explicit_override_wins_or_launch_stops(self):
+        from unittest.mock import patch
+        key = "KT_GPU_STREAM_PREFILL"
+        with patch("sys.stderr") as err:
+            serve.check_launch_env({key: "auto"}, {key: "0"}, {key: "0"})
+            serve.check_launch_env({key: "auto"}, {key: ""}, {})
+            err.write.assert_not_called()
+        with self.assertRaisesRegex(SystemExit, key):
+            serve.check_launch_env({}, {key: "0"}, {key: "auto"})
+
+
 if __name__ == "__main__":
     unittest.main()

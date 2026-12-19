@@ -460,6 +460,27 @@ def _rank_segments(rank: int, world: int, parts: int, inter: int):
     return out
 
 
+def _uses_e8m0_arenas(parts_by_layer, segments, hidden_size, mmq):
+    """The stride spans a CPU part, even when a rank consumes only some of its rows."""
+    layout = None
+    for layer, parts in parts_by_layer.items():
+        if len(parts) != len(segments):
+            raise RuntimeError(f"layer {layer}: inconsistent MXFP4 arena part count")
+        for part, segment in zip(parts, segments):
+            blocks = segment[4] * (hidden_size // 32)
+            strides = [entry[1] for entry in part[3:6]]
+            if len(strides) != 3 or len(set(strides)) != 1 or strides[0] < blocks:
+                raise RuntimeError(f"layer {layer}: invalid MXFP4 scale strides {strides}")
+            e8m0 = strides[0] < 4 * blocks
+            if layout is not None and layout != e8m0:
+                raise RuntimeError(f"layer {layer}: mixed MXFP4 scale formats")
+            layout = e8m0
+    if layout and not mmq:
+        raise RuntimeError("MXFP4 non-MMQ streaming reads FP32 scales. "
+                           "Use --env KT_MXFP4_SCALE_ARENA_E8M0=0 or enable MMQ.")
+    return bool(layout)
+
+
 def _open_shm(name: str, timeout_s: float = 600.0) -> shared_memory.SharedMemory:
     t0 = time.time()
     while True:
@@ -740,12 +761,9 @@ class KTStreamPrefill:
             self._map_expert_arenas(method)
         else:
             self._make_host_buffers()
-        self._arena_e8m0 = False
-        if ZEROCOPY and self._arenas:
-            sample = next(iter(self._arenas.values()))
-            n_blk0 = self.N * (self.K // 32)
-            # Detect 1-byte E8M0 scale arenas from kt-kernel (KT_MXFP4_SCALE_ARENA_E8M0=1) vs 4-byte fp32 arenas.
-            self._arena_e8m0 = bool(sample[3][1] < 4 * n_blk0)
+        self._arena_e8m0 = _uses_e8m0_arenas(
+            self._arena_parts, self._segs, self.K, self._mmq_mode
+        )
         self._use_scale_pack = bool(
             SCALE_PACK and ZEROCOPY and self._mmq_mode and self._seg_whole and self._mxc is None
         )
@@ -771,8 +789,8 @@ class KTStreamPrefill:
                 avail_bytes = need_bytes
             if avail_bytes < need_bytes:
                 self._use_scale_pack = False
-                if not self._arena_e8m0:
-                    self._use_scale_bytes = False
+                # A native byte arena needs no extra host allocation. Never reinterpret it as FP32.
+                self._use_scale_bytes = self._arena_e8m0
                 _log(f"rank {self.rank}: skipping packed E8M0 scales (need {need_bytes / 2**30:.1f} GiB "
                      f"incl. 16 GiB headroom, MemAvailable {avail_bytes / 2**30:.1f} GiB)")
         if ZEROCOPY and self._arenas:
@@ -782,6 +800,12 @@ class KTStreamPrefill:
             self.slots = self.slots[:2]
             self.num_slots = 2
             self._free_slots = deque(range(2))
+        self._use_ring = (self._mmq_mode and self._mxc is None and self._seg_whole
+                          and (self.num_slots > 2 or INTER_PREFETCH))
+        if self._arenas:
+            _log(f"rank {self.rank}: MXFP4 scale arena={'E8M0' if self._arena_e8m0 else 'FP32'}, "
+                 f"stride={next(iter(self._arenas.values()))[3][1]}, whole_part={self._seg_whole}, "
+                 f"MMQ={self._mmq_mode}, ring={self._use_ring}, pack={self._use_scale_pack}, bytes={self._use_scale_bytes}")
         self.calls = 0
         _log(
             f"rank {self.rank}: streamed prefill on above {STREAM_THRESHOLD} tokens, G={self.G}, "
@@ -790,7 +814,7 @@ class KTStreamPrefill:
             + (f"{self.num_slots} packed DMA slots x {self.G * (3 * self.N * self.K // 2) / 1e6:.0f} MB"
                + (", 2/4-bit packed E8M0 scales" if self._use_scale_pack else
                   ", 1-byte E8M0 scales" if self._use_scale_bytes else "")
-               + (", inter-layer prefetch" if INTER_PREFETCH and self._mmq_mode else "")
+               + (", inter-layer prefetch" if INTER_PREFETCH and self._use_ring else "")
                + (", MMQ (no bf16 buffer)" if self._mmq_mode else ", bf16 group buffer")
                if W16 else
                f"2 device slots x {(self.slots[0].w13_weight.numel() + self.slots[0].w2_weight.numel())/1e6:.0f} MB of weights")
@@ -1691,8 +1715,7 @@ class KTStreamPrefill:
         b32 = bounds.to(torch.int32)
         bl = bounds.tolist()
         lim = self.swiglu_limit_value if SWIGLU_CLAMP else None
-        use_ring = (self._mxc is None and ZEROCOPY and self._seg_whole and (self.num_slots > 2 or INTER_PREFETCH))
-        if not use_ring:
+        if not self._use_ring:
             self._stage_zc(layer_idx, 0, groups[0], stats)
             for gi, experts in enumerate(groups):
                 base, n = experts[0], len(experts)
@@ -2619,7 +2642,8 @@ def stream_prefill_for(method, layer, num_tokens: int):
         if st is not None:
             _instance = st
         return st
-    if not hasattr(getattr(getattr(method, "wrapper", None), "moe", None), "expert_arena_infos"):
+    if (_instance is None and getattr(method, "tp_rank", 0) == 0
+            and not hasattr(getattr(getattr(method, "wrapper", None), "moe", None), "expert_arena_infos")):
         _failed = True
         return None
     if num_tokens < kt_stream_threshold.get() and not (IN_WINDOW and _in_lend_window()):
