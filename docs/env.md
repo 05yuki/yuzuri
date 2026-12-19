@@ -6,7 +6,7 @@ The launcher sets what a run needs. A variable here is a switch for a measuremen
 
 Default is the value the code falls back to. A dash means the code only checks whether it is set, or takes the default from elsewhere.
 
-343 names.
+345 names.
 
 ## KT_
 
@@ -220,7 +220,7 @@ Default is the value the code falls back to. A dash means the code only checks w
 | `KT_NVFP4_DECODE_ROWS` | `"4"` | kt_nvfp4_decode.py |
 | `KT_NVFP4_STREAM_W16` | `"0"` | kt_stream_prefill_nvfp4.py |
 | `KT_P12_LORA` | `"1"` | lora_kt.py |
-| `KT_PCIE_HYBRID` | `"1"` | kt_gguf_hot.py |
+| `KT_PCIE_HYBRID` | `"1"` | kt_ep_methods.py, kt_gguf_hot.py |
 | `KT_PLAN_NODE_NEED` | `""` | kt_lend.py, kt_prefill_plan.py |
 | `KT_PREFILL_KV_LEND` | `"0"` | kt_kv_prefill_lend.py |
 | `KT_PREFILL_KV_LEND_CHECK` | `"0"` | kt_kv_prefill_lend.py |
@@ -356,6 +356,8 @@ Default is the value the code falls back to. A dash means the code only checks w
 | `YUZURI_PARK_LIST` | - | kt_park.py |
 | `YUZURI_PREFILL_PROBE` | `"0"` | sm120_decode.py |
 | `YUZURI_RUN_DIR` | - | _features.py |
+| `YUZURI_SM120_DECODE` | `"1"` | auto_profile.py, check-kt-kernel.py, sm120_decode.py |
+| `YUZURI_SM120_FORCE` | `"0"` | sm120_decode.py |
 | `YUZURI_STAGE_PROBE` | `"0"` | sm120_decode.py |
 
 ## CUDA_

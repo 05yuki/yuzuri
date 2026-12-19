@@ -147,7 +147,8 @@ class MXFP4NonGatedStreamPrefill:
         self.num_gpu_experts = int(method.num_gpu_experts)
         self.global_num_experts = int(method.global_num_experts)
         self.dynamic_hot = bool(kt_hot_cache.ENABLED) or (os.environ.get("KT_KV_HOT_LEND", "0") == "1")
-        self.bank_size = self.global_num_experts if self.dynamic_hot else (self.global_num_experts - self.num_gpu_experts)
+        self.full_banks = self.dynamic_hot
+        self.bank_size = self.global_num_experts if self.full_banks else (self.global_num_experts - self.num_gpu_experts)
         self.G = min(GROUP_SIZE, max(1, self.bank_size))
 
         self.N = int(layer.w13_weight.shape[1])          # 2048
@@ -178,7 +179,11 @@ class MXFP4NonGatedStreamPrefill:
             )
         layer_to_sub = {lid: sublayers[i] for i, lid in enumerate(sorted_kt_layers)}
 
-        meta = None if self.dynamic_hot else get_global_expert_location_metadata()
+        meta = get_global_expert_location_metadata()
+        self.p2l_gpu: Dict[int, torch.Tensor] = {}
+        if meta is not None and getattr(meta, "physical_to_logical_map_cpu", None) is not None:
+            for lid_k in sorted_kt_layers:
+                self.p2l_gpu[lid_k] = meta.physical_to_logical_map_cpu[lid_k].to(device=self.device, dtype=torch.int64)
         self.host_banks: Dict[int, _HostLayerBank] = {}
 
         w1_row_start = self.rank * self.N
@@ -327,7 +332,13 @@ class MXFP4NonGatedStreamPrefill:
             cold_pos = cold_mask.nonzero(as_tuple=False).squeeze(-1)
             if cold_pos.numel() == 0:
                 return torch.zeros_like(x)
-            cold_eids = (flat_ids[cold_pos] - self.num_gpu_experts).to(torch.int64)
+            cold_phys = flat_ids[cold_pos].to(torch.int64)
+            if self.full_banks:
+                # host_banks holds all logical experts 0..E-1 (even when num_gpu_experts > 0)
+                p2l = self.p2l_gpu.get(lid)
+                cold_eids = p2l[cold_phys] if p2l is not None else cold_phys
+            else:
+                cold_eids = cold_phys - self.num_gpu_experts
 
         order = torch.argsort(cold_eids)
         sorted_eids = cold_eids[order]
@@ -343,8 +354,9 @@ class MXFP4NonGatedStreamPrefill:
 
         G = self.G
         n_groups = (n_eff + G - 1) // G
-        end_indices = [min((g + 1) * G, n_eff) - 1 for g in range(n_groups)]
-        group_ends = cum[end_indices].tolist()
+        cum_host = cum.tolist()
+        bounds = [0] + cum_host
+        group_ends = [cum_host[min((g + 1) * G, n_eff) - 1] for g in range(n_groups)]
 
         active_groups = []
         for g in range(n_groups):
@@ -373,13 +385,15 @@ class MXFP4NonGatedStreamPrefill:
                 with torch.cuda.stream(self.dma_stream):
                     if slot_obj.compute_used:
                         self.dma_stream.wait_event(slot_obj.compute_done)
-                    _get_dequant_lib().launch_mxfp4_ng_gather_dma(
+                    rc_dma = _get_dequant_lib().launch_mxfp4_ng_gather_dma(
                         slot_obj.w1.data_ptr(), bank.w1.data_ptr(), self.w1_bytes,
                         slot_obj.w1s.data_ptr(), bank.w1s.data_ptr(), self.w1s_bytes,
                         slot_obj.w2.data_ptr(), bank.w2.data_ptr(), self.w2_bytes,
                         slot_obj.w2s.data_ptr(), bank.w2s.data_ptr(), self.w2s_bytes,
                         ctypes.addressof(eids_arr), c0, self.dma_stream.cuda_stream,
                     )
+                    if rc_dma != 0:
+                        raise RuntimeError(f"launch_mxfp4_ng_gather_dma failed with rc={rc_dma}")
                     slot_obj.dma_done.record(self.dma_stream)
 
         _enq_group(slots[0], active_groups[0][0])
@@ -403,13 +417,16 @@ class MXFP4NonGatedStreamPrefill:
             gx = sorted_x[tok_start:tok_end]
 
             h = torch._grouped_mm(gx, w1_bf16.transpose(1, 2), offs=grp_offs)
-            _get_dequant_lib().launch_relu2_softcap_inplace_bf16(
+            rc_act = _get_dequant_lib().launch_relu2_softcap_inplace_bf16(
                 h.data_ptr(), h.numel(), float(clamp_val) if clamp_val is not None else 0.0, cur_stream.cuda_stream
             )
+            if rc_act != 0:
+                raise RuntimeError(f"launch_relu2_softcap_inplace_bf16 failed with rc={rc_act}")
 
             y = torch._grouped_mm(h, w2_bf16.transpose(1, 2), offs=grp_offs).float()
             y.mul_(sorted_w[tok_start:tok_end].unsqueeze(-1))
-            out_fp32.index_add_(0, sorted_tok[tok_start:tok_end], y)
+            from sglang.srt.layers.moe.kt_stream_prefill import add_routes
+            add_routes(out_fp32, sorted_tok[tok_start:tok_end], y, bounds, start, cnt, tok_start, tok_end)
 
             slot.compute_done.record(cur_stream)
             slot.compute_used = True

@@ -456,7 +456,7 @@ class KTStreamPrefill:
                  f"gate[0,:4] arena={a_gate[0, :4].tolist()} ckpt={ck_gate[0, :4].tolist()}")
         # And the GPU-resident slots: does slot s hold logical p2l[s]?
         layer = self._selftest_layer
-        for sl in (0, 1, m.num_gpu_experts - 1):
+        for sl in ((0, 1, m.num_gpu_experts - 1) if m.num_gpu_experts > 0 else ()):
             le = int(p2l[sl]) if p2l is not None else sl
             g_gate = layer.w13_weight[sl, :N].cpu()
             g_up = layer.w13_weight[sl, N:].cpu()

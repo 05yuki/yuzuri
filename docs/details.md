@@ -106,7 +106,11 @@ The copies come straight from kt-kernel's expert memory, on a side stream.
 Every slot is given back when a prefill starts or the pool needs its pages.
 A lent expert runs in the GPU kernel instead of kt-kernel's, so decode differs from the CPU's by rounding.
 The slot formats: bf16 (`p12` by default when `libyuzuri_p12.so` is built), NVFP4 on cuTile (ModelOpt and
-compressed-tensors names), MXFP4 on Marlin, GGUF rows.
+compressed-tensors names), MXFP4 on Marlin, non-gated MXFP4 (`ReLU²` / softcap), and GGUF rows.
+When `KT_KV_HOT_LEND=1` and the checkpoint uses a capable backend (`BF16`, `FP8`, `MXFP4`, `NVFP4`, `LLAMAFILE`),
+`tools/serve.py` defaults to `--kt-num-gpu-experts 0` (zero fixed resident experts) so every GPU expert slot is managed
+dynamically from free KV pages and VRAM without permanently pinning resident weights. Profiles marked `no_hot` always
+keep `hot = 0`, and an explicit `--hot N` flag overrides the default.
 
 **Host KV** (`kt_kv_vmm.py`).
 The pool is made at the model's context in host memory, mapped into the GPU's address space.
@@ -124,8 +128,11 @@ The loans and the hot lend take card pages only.
 
 **Streamed prefill** (`kt_stream_prefill*.py`).
 A prompt above 512 tokens runs every expert on the GPU, in groups copied from kt-kernel's pinned arenas.
-The groups are the checkpoint's bytes: bf16, NVFP4 with its e4m3 block scales, MXFP4, GGUF rows.
+The groups are the checkpoint's bytes: bf16, NVFP4 with its e4m3 block scales, MXFP4 (gated and non-gated), GGUF rows.
 NVFP4 groups run on FlashInfer's cuTile MoE at the checkpoint's precision.
+For non-gated MXFP4 checkpoints (`kt_stream_prefill_mxfp4_ng.py`), `host_banks` indexes logical expert IDs directly
+under `KT_KV_HOT_LEND=1` (matching both `--hot 0` and `--hot N`) and accumulates routed outputs deterministically via
+`add_routes`.
 
 ## Lossless 12-bit BF16 (`p12`)
 
@@ -191,6 +198,32 @@ On the latter, 131K prefill throughput increased by 34.0%.
 - **Per-path overrides**: `SGLANG_P12_LINEAR=0|1`, `SGLANG_P12_MOE=0|1`, `KT_KV_HOT_P12=0|1`, `KT_BF16_P12_ARENA=0|1`, `KT_P12_LORA=0|1`.
 - Tuning: `SGLANG_P12_GEMV_MAX_M` (`16`), `SGLANG_P12_MIN_ELEMS` (`131072`), `SGLANG_P12_SKIP_LM_HEAD` (`0`),
   `KT_KV_HOT_P12_RING_CAP` (`524288`).
+
+## Single-GPU PCIe Hybrid decode (`pcie-hybrid`)
+
+On single-GPU (`TP=1`) launches, `KT_PCIE_HYBRID=1` (on by default; `--without pcie-hybrid` or `KT_PCIE_HYBRID=0`
+disables it) overlaps CPU expert decode with asynchronous H2D PCIe transfers and GPU execution so the GPU helps finish
+routed CPU experts instead of waiting idle:
+
+- **GGUF (`LLAMAFILE`)** (`kt_gguf_hot.py`, `kt_gguf_moe_multi.cu`): registers `kt_kernel_ext.register_pcie_hybrid` on
+  layer 0 even when `--kt-num-gpu-experts 0`, activating after CUDA graph capture with an online bandit selecting the
+  GPU expert count per decode step.
+- **MXFP4 / NVFP4** (`kt_ep_methods.py`, `csrc/pcie_fp4_hybrid.cu`, `libyuzuri_pcie_fp4.so`): built automatically by
+  `setup.sh --package` when `nvcc` is available and registered via `kt_kernel_ext.register_pcie_fp4_hybrid` for gated
+  SiLU/GELU FP4 MoE layers (non-gated activations are skipped). Uses double-buffered staging synchronized by per-buffer
+  `ev_compute_done` events so multi-expert jobs never overwrite an in-flight buffer.
+- **Diagnostics** (`tools/check-kt-kernel.py`): independently reports GGUF PCIe Hybrid (`register_pcie_hybrid`),
+  FP4 PCIe Hybrid (`register_pcie_fp4_hybrid`), `libyuzuri_pcie_fp4.so`, `libyuzuri_sm120_decode.so`, and
+  `pcie_hybrid_stats()` runtime counters.
+
+## SM120 decode kernels (`sm120_decode`)
+
+`hooks/sm120_decode.py` (`libyuzuri_sm120_decode.so`, built by `setup.sh --package` on SM120+) provides native SM120
+FP8 GEMV and non-gated MXFP4 decode/grouped-MM kernels:
+
+- Selected automatically from checkpoint layout and GPU compute capability (`>= sm_120`), without model-name branches
+  in `tools/auto_profile.py`.
+- `YUZURI_SM120_DECODE=0` disables the hook independently; non-SM120 GPUs skip loading cleanly.
 
 ## NVFP4 on cuTile
 
@@ -386,23 +419,25 @@ DeepSeek has no baseline row.
 
 | model | experts | setting | pool | hot slots | decode | 35K prefill | 131K prefill | long decode | NLL |
 |---|---|---|---|---|---|---|---|---|---|
-| Qwen4-35B-A3B | bf16 (p12+P12B) | on | 1,048,576 | 4,123 (103–104 a layer) | 115.5 tok/s | 7,093 tok/s | 7,675 tok/s | 80.8 tok/s | 1.6508 |
+| Qwen4-35B-A3B | bf16 (p12+P12B) | on | 1,048,576 | 4,259 (106–107 a layer) | 125.0 tok/s | 7,264 tok/s | 7,783 tok/s | 79.7 tok/s | 1.6527 |
 | | bf16 | off | 760,448 | 1 a layer | 40.3 tok/s | 351 tok/s | 357 tok/s | 40.4 tok/s | 1.6484 |
-| Qwen3.8-Flash-Next | NVFP4 (ModelOpt, W4A4) | on | 262,144 | 5,538 (115–116 a layer) | 68.9 tok/s | 4,665 tok/s | 4,329 tok/s | 59.4 tok/s | 1.5912 |
+| Qwen3.8-Flash-Next | NVFP4 (ModelOpt, W4A4) | on | 262,144 | 5,627 (117–118 a layer) | 74.4 tok/s | 4,628 tok/s | 4,096 tok/s | 60.9 tok/s | 1.5946 |
 | | | off | 262,144 | 27 a layer | 46.6 tok/s | 287 tok/s | 283 tok/s | 46.0 tok/s | 1.5882 |
-| Qwen3.8-Flash-Next | GGUF IQ3_S | on | 262,144 | 3,414 (71–72 a layer) | 80.0 tok/s | 4,822 tok/s | 4,532 tok/s | 62.0 tok/s | 1.6000 |
+| Qwen3.8-Flash-Next | GGUF IQ3_S | on | 262,144 | 3,488 (72–73 a layer) | 85.1 tok/s | 4,748 tok/s | 4,162 tok/s | 59.6 tok/s | 1.5997 |
 | | | off | 262,144 | 28 a layer | 54.0 tok/s | 437 tok/s | 438 tok/s | 53.7 tok/s | 1.5973 |
-| Qwen3.8-Flash-Next | bf16 (p12+P12B) | on | 262,144 | 2,004 (41–42 a layer) | 48.2 tok/s | 3,002 tok/s | 3,014 tok/s | 36.8 tok/s | 1.5775 |
+| Qwen3.8-Flash-Next | bf16 (p12+P12B) | on | 262,144 | 2,059 (42–43 a layer) | 46.9 tok/s | 2,965 tok/s | 2,700 tok/s | 36.7 tok/s | 1.5788 |
 | | bf16 | off | 262,144 | 1 a layer | 22.2 tok/s | 144 tok/s | 144 tok/s | 22.0 tok/s | 1.5794 |
-| Qwen3.5-35B-A3B | bf16 (p12+P12B) | on | 262,144 | 4,830 (120–121 a layer) | 128.9 tok/s | 9,789 tok/s | 6,644 tok/s | 82.1 tok/s | 1.7754 |
+| Qwen3.5-35B-A3B | bf16 (p12+P12B) | on | 262,144 | 4,659 (116–117 a layer) | 136.5 tok/s | 10,063 tok/s | 6,703 tok/s | 86.1 tok/s | 1.7754 |
 | | bf16 | off | 262,144 | 54 a layer | 55.0 tok/s | 440 tok/s | 435 tok/s | 49.6 tok/s | 1.7766 |
-| Gemma 4 26B-A4B | bf16 (p12+P12B) | on | 262,144 | 1,706 (56–57 a layer) | 112.1 tok/s | 5,448 tok/s | 2,508 tok/s | 42.9 tok/s | 10.1846 |
+| Gemma 4 26B-A4B | bf16 (p12+P12B) | on | 262,144 | 1,732 (57–58 a layer) | 115.6 tok/s | 5,693 tok/s | 2,530 tok/s | 42.5 tok/s | 10.1941 |
 | | bf16 | off | 88,859 | 1 a layer | 36.2 tok/s | 223 tok/s | does not fit the pool | | 10.1520 |
-| MiMo-V2.6-Flash | MXFP4 | on | 1,048,576 | 1,346 (28–29 a layer) | 55.6 tok/s | 1,955 tok/s | 1,219 tok/s | 41.8 tok/s | 1.2355 |
+| MiMo-V2.6-Flash | MXFP4 | on | 1,048,576 | 1,387 (29–30 a layer) | 53.6 tok/s | 2,693 tok/s | 1,460 tok/s | 39.8 tok/s | 1.2348 |
 | | | off | 637,143 | 1 a layer | 27.3 tok/s | 95 tok/s | 94 tok/s | 22.0 tok/s | 1.2334 |
 | GLM-5.3-Flash | NVFP4, FP8 dense | on | 1,048,576 | none | 25.2 tok/s | 2,090 tok/s | 2,259 tok/s | 25.3 tok/s | 1.0752 |
 | | | off | 610,560 | none | 24.5 tok/s | 94 tok/s | 94 tok/s | 23.7 tok/s | 1.0752 |
-| DeepSeek-V4.1-Flash (1017) | MXFP4, bf16 dense (p12) | on | 1,048,576 | 906 (22–23 a layer) | 56.6 tok/s | 3,530 tok/s | 3,911 tok/s | 44.1 tok/s | 0.7174 |
+| DeepSeek-V4.1-Flash (1214) | MXFP4, bf16 dense (p12) | on | 1,048,576 | 919 (22–23 a layer) | 60.0 tok/s | 3,497 tok/s | 3,841 tok/s | 42.7 tok/s | 0.6972 |
+| DeepSeek-V4.1-Flash (1214) | GGUF IQ2_XXS-Engram-Q3_K | on | 1,048,576 | 1,025 (25–26 a layer) | 74.6 tok/s | 2,536 tok/s | 2,132 tok/s | 51.2 tok/s | 0.9329 |
+| NemoChonk-Nano-95B-A7B-Preview | MXFP4 (non-gated), MXFP8/bf16 dense (p12) | on | 1,048,576 | dynamic (`hot=0`) | 115.0 tok/s | 4,126 tok/s | 4,102 tok/s | 85.5 tok/s | 1.5279 |
 
 ### TP=1 comparison
 
@@ -412,18 +447,23 @@ Their rates cover different prompt lengths from the corresponding on rows.
 
 | model | experts | setting | pool | hot slots | decode | 35K prefill | 131K prefill | long decode | NLL |
 |---|---|---|---|---|---|---|---|---|---|
-| Qwen4-35B-A3B | bf16 (p12+P12B) | on | 1,048,576 | 1,608 (40–41 a layer) | 74.9 tok/s | 5,805 tok/s | 5,531 tok/s | 51.5 tok/s | 1.6484 |
+| Qwen4-35B-A3B | bf16 (p12+P12B) | on | 1,048,576 | 1,744 (43–44 a layer) | 80.0 tok/s | 5,810 tok/s | 5,583 tok/s | 51.7 tok/s | 1.6475 |
 | | bf16 | off | 242,560 | 1 a layer | 33.1 tok/s | 219 tok/s | 220 tok/s | 32.8 tok/s | 1.6488 |
-| Qwen3.8-Flash-Next | NVFP4 (ModelOpt, W4A4) | on | 262,144 | 1,135 (23–24 a layer) | 40.4 tok/s | 4,019 tok/s | 3,784 tok/s | 32.0 tok/s | 1.5949 |
+| Qwen3.8-Flash-Next | NVFP4 (ModelOpt, W4A4, PCIe Hybrid) | on | 262,144 | 1,812 (37–38 a layer) | 48.0 tok/s | 4,040 tok/s | 3,898 tok/s | 35.9 tok/s | 1.5907 |
 | | | off | 18,240 | 1 a layer | 33.2 tok/s | 166 tok/s (17,240 tokens) | does not fit the pool | | 1.5902 |
-| Qwen3.8-Flash-Next | GGUF IQ3_S | on | 262,144 | 1,430 (29–30 a layer) | 44.6 tok/s | 3,067 tok/s | 3,240 tok/s | 35.7 tok/s | 1.5987 |
+| Qwen3.8-Flash-Next | GGUF IQ3_S (PCIe Hybrid) | on | 262,144 | 1,954 (40–41 a layer) | 47.4 tok/s | 2,927 tok/s | 2,867 tok/s | 35.0 tok/s | 1.6015 |
 | | | off | 196,416 | 1 a layer | 39.5 tok/s | 267 tok/s | 269 tok/s | 39.2 tok/s | 1.5947 |
-| Qwen3.8-Flash-Next | bf16 (p12+P12B) | on | 262,144 | 354 (7–8 a layer) | 35.4 tok/s | 1,448 tok/s | 1,679 tok/s | 29.5 tok/s | 1.5784 |
+| Qwen3.8-Flash-Next | bf16 (p12+P12B) | on | 262,144 | 641 (13–14 a layer) | 37.0 tok/s | 1,446 tok/s | 1,671 tok/s | 29.5 tok/s | 1.5820 |
 | | bf16 | off | 6,784 | 1 a layer | 21.1 tok/s | does not fit the pool | does not fit the pool | | 1.5775 |
-| Qwen3.5-35B-A3B | bf16 (p12+P12B) | on | 262,144 | 1,982 (49–50 a layer) | 79.3 tok/s | 7,462 tok/s | 4,314 tok/s | 47.6 tok/s | 1.7758 |
+| Qwen3.5-35B-A3B | bf16 (p12+P12B) | on | 262,144 | 1,928 (48–49 a layer) | 78.7 tok/s | 7,503 tok/s | 4,427 tok/s | 46.9 tok/s | 1.7753 |
 | | bf16 | off | 262,144 | 3 a layer | 36.2 tok/s | 227 tok/s | 223 tok/s | 32.2 tok/s | 1.7755 |
-| Gemma 4 26B-A4B | bf16 (p12+P12B) | on | 262,144 | 721 (24–25 a layer) | 75.7 tok/s | 3,270 tok/s | 1,487 tok/s | 31.9 tok/s | 10.1329 |
+| Gemma 4 26B-A4B | bf16 (p12+P12B) | on | 262,144 | 747 (24–25 a layer) | 74.9 tok/s | 3,395 tok/s | 1,508 tok/s | 31.0 tok/s | 10.1504 |
 | | bf16 | off | 31,762 | 1 a layer | 28.5 tok/s | 132 tok/s (30,762 tokens) | does not fit the pool | | 10.1983 |
+| DeepSeek-V4.1-Flash (1214) | GGUF IQ2_XXS-Engram-Q3_K (PCIe Hybrid, 512 GB) | on | 1,048,576 | 976 (24–25 a layer) | 50.1 tok/s | 1,522 tok/s | 1,722 tok/s | 32.2 tok/s | 0.9284 |
+| DeepSeek-V4.1-Flash (1214) | GGUF IQ2_XXS-Engram-Q3_K (1-socket 256 GB) | on | 1,048,576 | 984 (24–25 a layer) | 50.6 tok/s | 1,569 tok/s | 1,825 tok/s | 32.3 tok/s | 0.9284 |
+| DeepSeek-V4.1-Flash (1214) | GGUF IQ2_XXS-Engram-Q3_K (1-socket 64 GB cgroup) | on | 1,048,576 | 984 (24–25 a layer) | 26.7 tok/s | 1,473 tok/s | 1,696 tok/s | 14.8 tok/s | 0.9288 |
+| DeepSeek-V4.1-Flash (1214) | MXFP4, bf16 dense (p12, 1-socket 256 GB) | on | 1,048,576 | 280 (7–7 a layer) | 27.6 tok/s | 1,088 tok/s | 1,302 tok/s | 18.7 tok/s | 0.6947 |
+| NemoChonk-Nano-95B-A7B-Preview | MXFP4 (non-gated), MXFP8/bf16 dense (p12) | on | 1,048,576 | dynamic (`hot=0`) | 78.4 tok/s | 3,179 tok/s | 2,773 tok/s | 61.4 tok/s | 1.5338 |
 
 Long prompts reclaim GPU memory from hot slots.
 The slots become available again when KV entries are freed.

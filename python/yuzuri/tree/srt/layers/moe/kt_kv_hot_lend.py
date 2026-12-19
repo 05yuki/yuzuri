@@ -182,15 +182,16 @@ def _route_fused(L, ids, w):
     """The dynamic route in one kernel launch (route lists what each output is)."""
     ids, w = ids.contiguous(), w.contiguous()
     cid, cw, sw = torch.empty_like(ids), torch.empty_like(w), torch.empty_like(w)
-    sid = torch.empty(ids.shape, dtype=torch.int64, device=ids.device) if _MASK_ZERO else torch.empty_like(ids)
+    mz = _MASK_ZERO and not _is_mxfp4_ng(L)
+    sid = torch.empty(ids.shape, dtype=torch.int64, device=ids.device) if mz else torch.empty_like(ids)
     rows = torch.empty_like(ids) if DYN_RES else None
     n = ids.numel()
     if n:
         tbl, cnt = STATE["tbl"][L.idx], STATE["cnt"][L.idx]
         _route_kernel[(triton.cdiv(n, 128),)](
             ids, w, tbl, STATE["utbl"][L.idx], STATE["rtbl"][L.idx] if DYN_RES else tbl, cnt, cid, cw, sid, sw,
-            rows if DYN_RES else cid, n, HAS_RES=DYN_RES, MASK_ZERO=_MASK_ZERO,
-            CPU_SKIP=-1 if DYN_RES else 0, BLOCK=128)
+            rows if DYN_RES else cid, n, HAS_RES=DYN_RES, MASK_ZERO=mz,
+            CPU_SKIP=-1 if (DYN_RES or L.n == 0) else 0, BLOCK=128)
     return cid, cw, sid, sw, rows
 
 
@@ -228,15 +229,15 @@ def _log(msg: str) -> None:
 def load_count(n: int) -> int:
     """GPU experts a loader that skips CPU experts' tensors must still read: the
     resident N and, with the hot lend, the X the shadows hold."""
-    return n + _banks() if _on() and n > 0 else n
+    return n + _banks() if _on() and n >= 0 else n
 
 
 def cpu_holds_all(wrapper) -> bool:
     """Whether kt-kernel is to load every expert, the resident ones too (no GPU mask):
     the resident rows swap (KT_KV_HOT_DYNAMIC_RESIDENT), so route decides alone what
     the CPU computes. Only where make_shadow makes a shadow, so route runs."""
-    return (DYN_RES and _on() and int(wrapper.num_gpu_experts) > 0
-            and os.environ.get("KT_HOT_DYNAMIC", "0") != "1")
+    return (_on() and os.environ.get("KT_HOT_DYNAMIC", "0") != "1"
+            and (int(wrapper.num_gpu_experts) == 0 or (DYN_RES and int(wrapper.num_gpu_experts) > 0)))
 
 
 def make_shadow(wrapper, layer, hidden_size: int, intermediate_size_per_partition: int,
@@ -543,7 +544,7 @@ def split(wrapper, layer) -> None:
         # slots would compute nothing for the routes they take
         raise RuntimeError(f"KT_KV_HOT_LEND: no checkpoint tensor of experts {wrapper.num_gpu_experts}.."
                            f"{wrapper.num_gpu_experts + x - 1} reached layer {wrapper.kt_config.layer_idx}'s shadow")
-    dev = next(p.device for p in layer.parameters() if p.is_cuda)
+    dev = next((p.device for p in layer.parameters() if p.is_cuda), torch.device("cuda", torch.cuda.current_device()))
     torch.cuda.synchronize(dev)
     before = torch.cuda.memory_allocated(dev)
     # what the layer got after create_weights (the rest of its __init__): the
@@ -570,7 +571,7 @@ def split(wrapper, layer) -> None:
         from sglang.srt.layers.moe.kt_ep_wrapper import kt_fill_global_expert_params
     except ImportError:  # a tree without that patch
         kt_fill_global_expert_params = None
-    if kt_fill_global_expert_params is not None:
+    if kt_fill_global_expert_params is not None and int(wrapper.num_gpu_experts) > 0:
         kt_fill_global_expert_params(shadow, src=layer)
     with torch.cuda.device(dev):
         if gguf:
@@ -584,7 +585,9 @@ def split(wrapper, layer) -> None:
     found = _per_expert(shadow, x)
     # only the method's per-expert tensors (the layer has them with N rows): a bank of two
     # rows could match some other tensor's first dimension
-    res_names = {nm for _, nm, _ in _per_expert(layer, L.n)}
+    # When L.n == 0, the base layer skipped process_weights_after_loading, so its 0-row params
+    # lack post-load tensors (e.g. CutileNvfp4Method.kt_cutile_w13_alpha); filter only when L.n > 0.
+    res_names = {nm for _, nm, _ in _per_expert(layer, L.n)} if L.n > 0 else set()
     if res_names:
         found = [f for f in found if f[1] in res_names]
     if not found:
@@ -796,10 +799,11 @@ def route(wrapper, dispatch_output):
             topk_weights=torch.where(gpu, torch.zeros_like(w), w)))
     else:
         any_lent = any_lent if DYNAMIC else lent
+        skip = -1 if L.n == 0 else 0
         cpu = dispatch_output._replace(topk_output=topk._replace(
-            topk_ids=torch.where(any_lent, torch.zeros_like(ids), ids),
+            topk_ids=torch.where(any_lent, torch.full_like(ids, skip), ids),
             topk_weights=torch.where(any_lent, torch.zeros_like(w), w)))
-    if _MASK_ZERO:
+    if _MASK_ZERO and not _is_mxfp4_ng(L):
         # a runner that cannot take -1 (Marlin): slot 0 at weight 0, which reads
         # zeros when nothing is lent
         sid = torch.where(lent, slot, torch.zeros_like(ids)).to(torch.int64)
@@ -851,7 +855,7 @@ def check(wrapper, layer, dispatch_output, hot, output) -> None:
     x = dispatch_output.hidden_states
     topk = dispatch_output.topk_output
     cpu_id = ids >= L.n
-    if _MASK_ZERO:
+    if _MASK_ZERO and not _is_mxfp4_ng(L):
         rid = torch.where(cpu_id, torch.zeros_like(ids), ids).to(torch.int64)
         rw = torch.where(cpu_id, torch.zeros_like(w), w)
     else:
@@ -2357,7 +2361,9 @@ def _dyn_setup(dev) -> None:
             if p12_bk is not None:
                 freed_bank_b += sum(t_bk.numel() * t_bk.element_size() for t_bk in p12_bk)
                 M.p12_bank_bf16 = None
-        _log(f"dynamic slots on: arena experts match the banks ({'gate' if order == 0 else 'up'} rows first), "
+        _ng_only = all(_is_mxfp4_ng(M) for M in LAYERS)
+        _src_msg = "host banks ready (non-gated MXFP4)" if _ng_only else f"arena experts match the banks ({'gate' if order == 0 else 'up'} rows first)"
+        _log(f"dynamic slots on: {_src_msg}, "
              + (f"a round every {DYN_EVERY} forwards" if _EVERY_ENV else
                 f"a round every {DYN_EVERY} forwards until the rounds' measures set the period")
              + f", up to {DYN_SWAPS} swaps a forward and layer, half-life {DYN_HALF_LIFE:g}"
@@ -2369,6 +2375,8 @@ def _dyn_setup(dev) -> None:
         L = LAYERS[0]
         if not DYN["on"]:
             ok, why = 0, "the dynamic slots are off"
+        elif L.n == 0:
+            ok, why = 0, "no fixed resident rows (N=0)"
         elif _is_gguf(L):
             # the prefill lend unmaps the GGUF resident rows and writes
             # their load-time experts back (a swapped row crashed a back-to-back prefill, 10-25)
@@ -2479,8 +2487,10 @@ def _dyn_table(dev) -> None:
     if DYN_RES:
         rtbl = STATE["rtbl"]
         rtbl.fill_(-1)
-        t = torch.tensor([(L.idx, L.res_now[r], r) for L in LAYERS for r in range(L.n)], dtype=torch.int64).to(dev)
-        rtbl[t[:, 0], t[:, 1]] = t[:, 2]
+        rrows = [(L.idx, L.res_now[r], r) for L in LAYERS for r in range(L.n)]
+        if rrows:
+            t = torch.tensor(rrows, dtype=torch.int64).to(dev)
+            rtbl[t[:, 0], t[:, 1]] = t[:, 2]
 
 
 def res_guard() -> None:
@@ -2601,8 +2611,8 @@ def _drv_settle(period: int) -> None:
     P, T, bar = D["period"], 0, 0
     if ok:
         if not _EVERY_ENV:
-            top = max(1, int(DYN_HALF_LIFE / 2))
-            P = top if not D["q"] else int(min(top, max(1, round((D["r0"] / (g * D["q"])) ** 0.5))))
+            top = max(4, int(DYN_HALF_LIFE / 2))
+            P = top if not D["q"] else int(min(top, max(4, round((D["r0"] / (g * D["q"])) ** 0.5))))
         places = sum(L.k + (L.n if DYN.get("res") and L.res_t is not None else 0) for L in LAYERS)
         T = int(min(1 << 30, max(2 * P, places / D["s"]))) if D["s"] else 1 << 30
         bar = int(D["b"] * DYN_HALF_LIFE / (g * _LN2 * T) * 1e6)
@@ -2612,6 +2622,8 @@ def _drv_settle(period: int) -> None:
         ok, P, T, bar = v[0] == world, v[1] // world, v[2] // world, v[3] // world
     if not ok:
         D["bar"], D["T"] = None, None
+        if not _EVERY_ENV:
+            D["period"] = DYN_EVERY
         return
     D["period"], D["T"] = max(1, P), T
     D["bar"] = None if _HYST_ENV else bar / 1e6

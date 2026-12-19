@@ -67,17 +67,69 @@ def main() -> int:
         print("            still runs automatically and cuts scale H2D 13.3x, but host RAM is ~68 GB higher on 1017-class models.")
         print("    build:  kt-kernel with patches/kt-kernel-mxfp4-e8m0-arena.patch, then run setup.sh --package again.")
 
-    # 4. Hybrid CPU+GPU PCIe MoE decode (KT_PCIE_HYBRID=1 by default; off via --without pcie-hybrid or KT_PCIE_HYBRID=0)
+    # 4. GGUF Hybrid CPU+GPU PCIe MoE decode (register_pcie_hybrid)
+    import ctypes
+    import os
+    here = os.path.dirname(os.path.abspath(__file__))
     ext_mod = next((m for k, m in sys.modules.items() if k.endswith("kt_kernel_ext")), None)
-    has_hybrid = ext_mod is not None and hasattr(ext_mod, "register_pcie_hybrid")
+    has_gguf_hybrid = ext_mod is not None and hasattr(ext_mod, "register_pcie_hybrid")
+    has_fp4_hybrid = ext_mod is not None and hasattr(ext_mod, "register_pcie_fp4_hybrid")
     has_stats = ext_mod is not None and hasattr(ext_mod, "pcie_hybrid_stats")
-    if has_hybrid:
+    if has_gguf_hybrid:
         stats_note = " + pcie_hybrid_stats" if has_stats else ""
-        print(f"  PCIe Hybrid MoE decode: yes (register_pcie_hybrid{stats_note}; default ON, off via --without pcie-hybrid or KT_PCIE_HYBRID=0)")
+        print(f"  GGUF PCIe Hybrid (kt-kernel): yes (register_pcie_hybrid{stats_note})")
     else:
-        print("  PCIe Hybrid MoE decode: no")
-        print("    effect: GGUF CPU experts run on CPU only; pcie-hybrid is skipped safely.")
+        print("  GGUF PCIe Hybrid (kt-kernel): no")
+        print("    effect: single-GPU GGUF CPU experts run on CPU only; GGUF pcie-hybrid is skipped safely.")
         print("    build:  kt-kernel with patches/kt-pcie-hybrid.patch, then run setup.sh --package again.")
+
+    # 5. FP4 Hybrid CPU+GPU PCIe MoE decode (register_pcie_fp4_hybrid + libyuzuri_pcie_fp4.so)
+    fp4_so = os.path.normpath(os.path.join(here, "..", "python", "yuzuri", "tree", "srt", "layers", "moe", "libyuzuri_pcie_fp4.so"))
+    fp4_so_ok = False
+    if os.path.isfile(fp4_so):
+        try:
+            fp4_lib = ctypes.CDLL(fp4_so)
+            fp4_so_ok = hasattr(fp4_lib, "kt_pcie_fp4_hybrid_run")
+        except OSError:
+            fp4_so_ok = False
+    if has_fp4_hybrid:
+        print("  FP4 PCIe Hybrid (kt-kernel): yes (register_pcie_fp4_hybrid)")
+    else:
+        print("  FP4 PCIe Hybrid (kt-kernel): no")
+        print("    effect: single-GPU MXFP4/NVFP4 CPU experts run on CPU only even when libyuzuri_pcie_fp4.so is built.")
+    print(f"  FP4 PCIe Hybrid CUDA (libyuzuri_pcie_fp4.so): {'yes' if fp4_so_ok else 'no'} ({fp4_so})")
+    if not fp4_so_ok:
+        print("    build:  run ./setup.sh --package <venv> with nvcc available to compile python/yuzuri/csrc/pcie_fp4_hybrid.cu.")
+
+    # 6. SM120 decode/prefill CUDA kernels (libyuzuri_sm120_decode.so + GPU capability + YUZURI_SM120_DECODE)
+    sm120_so = os.path.normpath(os.path.join(here, "..", "python", "yuzuri", "hooks", "libyuzuri_sm120_decode.so"))
+    sm120_so_ok = False
+    if os.path.isfile(sm120_so):
+        try:
+            sm120_lib = ctypes.CDLL(sm120_so)
+            sm120_so_ok = hasattr(sm120_lib, "launch_mxfp4_ng_lutfree")
+        except OSError:
+            sm120_so_ok = False
+    sm120_env = os.environ.get("YUZURI_SM120_DECODE", "1")
+    gpu_cap = "unknown"
+    try:
+        import torch
+        if torch.cuda.is_available():
+            c0, c1 = torch.cuda.get_device_capability()
+            gpu_cap = f"sm_{c0}{c1}"
+    except Exception:
+        pass
+    print(f"  SM120 CUDA kernels (libyuzuri_sm120_decode.so): {'yes' if sm120_so_ok else 'no'} (gpu={gpu_cap}, YUZURI_SM120_DECODE={sm120_env})")
+
+    # 7. Runtime telemetry verification summary
+    if has_stats:
+        try:
+            st = ext_mod.pcie_hybrid_stats()
+            print(f"  PCIe Hybrid runtime stats API: yes (pcie_hybrid_stats() -> {st})")
+        except Exception:
+            print("  PCIe Hybrid runtime stats API: yes (pcie_hybrid_stats callable inside worker)")
+    else:
+        print("  PCIe Hybrid runtime stats API: no (check server log for '[kt-pcie-fp4] activated' / '[kt-gguf-hot]')")
     return 0
 
 

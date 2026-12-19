@@ -122,6 +122,22 @@ for name in sorted(_patched.MODULES):
       echo "built $sm120_lib (${gencode:-default arch})"
     fi
   fi
+  # libyuzuri_pcie_fp4.so: pure-CUDA PCIe Hybrid FP4 (MXFP4/NVFP4) decode runner
+  fp4_src="$here/python/yuzuri/csrc/pcie_fp4_hybrid.cu"
+  fp4_lib="$here/python/yuzuri/tree/srt/layers/moe/libyuzuri_pcie_fp4.so"
+  if [[ -f "$fp4_src" && ( ! -f "$fp4_lib" || "$fp4_src" -nt "$fp4_lib" ) ]]; then
+    nvcc_bin=""
+    for c in ${CUDA_HOME:+"$CUDA_HOME/bin/nvcc"} /usr/local/cuda/bin/nvcc "$site"/nvidia/*/bin/nvcc "$(command -v nvcc 2>/dev/null || true)"; do
+      [[ -n "$c" && -x "$c" ]] && { nvcc_bin="$c"; break; }
+    done
+    if [[ -n "$nvcc_bin" ]]; then
+      sm_arch="$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -1 | tr -d ".[:space:]" || true)"
+      gencode="${sm_arch:+-arch=sm_${sm_arch}}"
+      "$nvcc_bin" -O3 -std=c++17 --shared -Xcompiler -fPIC ${gencode:-} "$fp4_src" -o "$fp4_lib.new"
+      mv "$fp4_lib.new" "$fp4_lib"
+      echo "built $fp4_lib (${gencode:-default arch})"
+    fi
+  fi
   "$py" "$here/tools/install-pth.py" "$venv" "${@:3}"
   # the C++ side of kt-kernel is the server's own build: say what it lacks, and what that turns off
   CUDA_VISIBLE_DEVICES="" "$py" "$here/tools/check-kt-kernel.py" || true

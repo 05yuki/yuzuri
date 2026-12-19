@@ -13,6 +13,10 @@ KTEPWrapperMethod (create_weights, process_weights_after_loading, submit, apply)
 import contextlib
 import inspect
 import os
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from sglang.srt.layers.moe.ep_moe.token_dispatcher import CombineInput, StandardDispatchOutput
 
 import torch
 
@@ -420,6 +424,116 @@ def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
 
         stream_prefill_init_early(self, layer)
     kt_hot_cache.register(self, layer)
+    if (self.tp_rank == 0 and getattr(self, "tp_size", 1) == 1
+            and self.kt_config.layer_idx == 0
+            and os.environ.get("KT_PCIE_HYBRID", "1") != "0"):
+        if hasattr(self.gpu_method, "register_pcie_hybrid"):
+            self.gpu_method.register_pcie_hybrid()
+        else:
+            _register_pcie_fp4_hybrid(self.kt_config, self.wrapper, layer)
+
+
+_PCIE_FP4_LIB = None
+
+
+def _register_pcie_fp4_hybrid(kt_config=None, wrapper=None, layer=None) -> None:
+    global _PCIE_FP4_LIB
+    if _PCIE_FP4_LIB is not None:
+        return
+    method = str(getattr(kt_config, "method", "") or "").upper()
+    if method and "FP4" not in method:
+        return
+    # pcie_fp4_hybrid.cu only supports gated SiLU / GELU experts (not non-gated ReLU2)
+    cfg = getattr(layer, "moe_runner_config", None) if layer is not None else None
+    if cfg is not None:
+        if not bool(getattr(cfg, "is_gated", True)):
+            return
+        act = str(getattr(cfg, "activation", None) or "silu").lower()
+        if act != "silu" and not act.startswith("gelu"):
+            return
+    try:
+        from kt_kernel import kt_kernel_ext
+    except Exception:
+        return
+    if not hasattr(kt_kernel_ext, "register_pcie_fp4_hybrid"):
+        return
+    import ctypes
+    lib_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "libyuzuri_pcie_fp4.so")
+    if not os.path.isfile(lib_path):
+        return
+    try:
+        lib = ctypes.CDLL(lib_path)
+        dev_id = int(torch.cuda.current_device())
+        K = int(getattr(wrapper, "hidden_size", 0) or getattr(kt_config, "hidden_size", 0) or 0)
+        N = int(getattr(wrapper, "moe_intermediate_size", 0) or getattr(kt_config, "intermediate_size", 0) or 0)
+        gs = 16 if "NVFP4" in method else 32
+        if K <= 0 or N <= 0:
+            print(f"[kt-pcie-fp4] skipped: unknown K={K} N={N} method={method}", flush=True)
+            return
+        if hasattr(lib, "kt_pcie_fp4_hybrid_init"):
+            lib.kt_pcie_fp4_hybrid_init.argtypes = [
+                ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int
+            ]
+            lib.kt_pcie_fp4_hybrid_init.restype = ctypes.c_int
+            rc = lib.kt_pcie_fp4_hybrid_init(dev_id, K, N, gs, 4)
+            if rc != 0:
+                print(f"[kt-pcie-fp4] init failed rc={rc} on cuda:{dev_id}", flush=True)
+                return
+        fn_ptr = ctypes.cast(lib.kt_pcie_fp4_hybrid_run, ctypes.c_void_p).value
+        if not fn_ptr:
+            return
+        _PCIE_FP4_LIB = lib
+        _active = [False]
+
+        def _activate(_fn=int(fn_ptr), _dev=dev_id):
+            if kt_kernel_ext.register_pcie_fp4_hybrid(_fn, _dev):
+                _active[0] = True
+                print(f"[kt-pcie-fp4] activated libyuzuri_pcie_fp4.so on cuda:{_dev} (method={method}, K={K}, N={N}, gs={gs})", flush=True)
+
+        # Guard Triton lazy cuModuleLoadData() against AB-BA deadlock with KtPcieFp4Worker
+        try:
+            from triton.compiler.compiler import CompiledKernel
+            if not getattr(CompiledKernel, "_kt_pcie_fp4_guarded", False):
+                _orig_init_handles = CompiledKernel._init_handles
+
+                def _guarded_init_handles(kern, *a, **k):
+                    if getattr(kern, "module", None) is not None:
+                        return
+                    if _active[0]:
+                        kt_kernel_ext.register_pcie_fp4_hybrid(0, dev_id)
+                        try:
+                            torch.cuda.synchronize()
+                            return _orig_init_handles(kern, *a, **k)
+                        finally:
+                            kt_kernel_ext.register_pcie_fp4_hybrid(int(fn_ptr), dev_id)
+                    return _orig_init_handles(kern, *a, **k)
+
+                CompiledKernel._init_handles = _guarded_init_handles
+                CompiledKernel._kt_pcie_fp4_guarded = True
+        except Exception:
+            pass
+
+        # Activate only after DecodeCudaGraphRunner.capture() finishes (avoids CUDA capture deadlock)
+        try:
+            from sglang.srt.model_executor.runner.decode_cuda_graph_runner import DecodeCudaGraphRunner
+            if not getattr(DecodeCudaGraphRunner, "_kt_pcie_fp4_hooked", False):
+                _orig_capture = DecodeCudaGraphRunner.capture
+
+                def _capture_then_activate(runner, *a, **k):
+                    try:
+                        return _orig_capture(runner, *a, **k)
+                    finally:
+                        _activate()
+
+                DecodeCudaGraphRunner.capture = _capture_then_activate
+                DecodeCudaGraphRunner._kt_pcie_fp4_hooked = True
+                print(f"[kt-pcie-fp4] armed on cuda:{dev_id} (method={method}, K={K}, N={N}, gs={gs}; activates after CUDA graph capture)", flush=True)
+            else:
+                _activate()
+        except Exception:
+            _activate()
+    except Exception as e:
+        print(f"[kt-pcie-fp4] registration skipped: {e}", flush=True)
 
 
 def submit(
@@ -445,7 +559,8 @@ def submit(
     topk_output = dispatch_output.topk_output
     # attributes, not unpacking: the packed variant carries a fourth field
     topk_weights, topk_ids = topk_output.topk_weights, topk_output.topk_ids
-    if not getattr(layer, "should_fuse_routed_scaling_factor_in_topk", True):
+    if (not hasattr(self, "_yuzuri_scale_in_topk")
+            and not getattr(layer, "should_fuse_routed_scaling_factor_in_topk", True)):
         routed_scale = getattr(
             getattr(self, "moe_runner_config", None), "routed_scaling_factor", None
         )
@@ -618,7 +733,7 @@ def apply(
         masked_topk_ids = mask_cpu_expert_ids(topk_ids, self.num_gpu_experts)
 
     # Create modified dispatch output for GPU computation
-    if _gpu_mask_zero:
+    if _gpu_mask_zero and type(self.gpu_method).__name__ != "Mxfp4NonGatedMoEMethod":
         # KT_GPU_MASK_ZERO=1: the Marlin MoE path cannot take -1 ids (its
         # alignment kernels index weights with them: illegal address at
         # graph capture, 09-13). Send the CPU-bound rows to GPU expert 0

@@ -229,14 +229,19 @@ class KTGGUFHotExpertsMethod(FusedMoEMethodBase):
 
     def process_weights_after_loading(self, layer) -> None:
         E = layer.w13_qweight.shape[0] if hasattr(layer, "w13_qweight") else self.num_gpu_experts
-        if E == 0:
-            return
-        from sglang.srt.eplb.expert_location_dispatch import get_global_expert_location_metadata
+        if E > 0:
+            from sglang.srt.eplb.expert_location_dispatch import get_global_expert_location_metadata
 
-        meta = get_global_expert_location_metadata()
-        p2l = meta.physical_to_logical_map_cpu[self.kt_config.layer_idx][:E].to(torch.int64) if meta is not None else torch.arange(E)
-        self.fill_experts(layer, p2l)
+            meta = get_global_expert_location_metadata()
+            p2l = meta.physical_to_logical_map_cpu[self.kt_config.layer_idx][:E].to(torch.int64) if meta is not None else torch.arange(E)
+            self.fill_experts(layer, p2l)
+        self.register_pcie_hybrid()
+
+    def register_pcie_hybrid(self) -> None:
+        if getattr(self, "_pcie_hybrid_registered", False):
+            return
         if self.kt_config.layer_idx == 0 and self.world == 1 and os.environ.get("KT_PCIE_HYBRID", "1") != "0":
+            self._pcie_hybrid_registered = True
             try:
                 from kt_kernel import kt_kernel_ext
 

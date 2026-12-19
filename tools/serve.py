@@ -672,7 +672,12 @@ def main():
         hot = a.hot
     else:
         hot = plan["hot_fixed_with_kv_lend"] if kv_lend else plan["hot_experts_per_layer"]
-        if (prof.get("env") or {}).get("KT_KV_HOT_BANK_DYN") == "1" and kv_hot:
+        prof_env = prof.get("env") or {}
+        prof_cmd = prof.get("command") or []
+        prof_method = prof_cmd[prof_cmd.index("--kt-method") + 1] if "--kt-method" in prof_cmd[:-1] else ""
+        hot0_capable = (not prof_method) or (prof_method in ("BF16", "FP8", "MXFP4", "NVFP4", "LLAMAFILE"))
+        if (not prof.get("no_hot") and kv_hot and hot0_capable
+                and "kv-vmm" not in names_off and prof_env.get("KT_HOT_DYNAMIC", "0") != "1"):
             hot = 0
         else:
             hot = max(hot, prof.get("min_hot", 1))
@@ -681,7 +686,7 @@ def main():
             # no lend: the fixed count is what the card holds beside the pool at this context, as a user sizes it
             room = plan["left_for_hot"] + (plan["context"] - context) * plan["kv_bytes_per_token"]
             hot = max(hot, int(room // per_layer))
-        elif not kv_hot and not kv_lend and per_layer:
+        elif not prof.get("no_hot") and not kv_hot and not kv_lend and per_layer:
             # KT_KV_HOT_LEND is off (e.g. non-gated MXFP4): fill card VRAM that host-KV does not hold
             kv_total = float(plan.get("terms", {}).get("kv_pool") or 0.0)
             if plan.get("card_context", context) < context and kv_total > 0:
@@ -704,6 +709,8 @@ def main():
                 room = plan["left_for_hot"]
             if room > 0:
                 hot = max(hot, int(room // per_layer))
+        if prof.get("no_hot"):
+            hot = 0
     # the first window's chunk: small enough to fit any model, measured by the plan for the windows after it
     chunk = a.chunk or d.get("chunk") or 4096
     threads = a.threads or d.get("threads") or plan["threads"]

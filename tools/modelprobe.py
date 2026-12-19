@@ -237,6 +237,9 @@ def config_summary(cfg):
     if t.get("index_topk"):
         out["indexer"] = {"topk": t["index_topk"], "head_dim": t.get("index_head_dim"), "n_heads": t.get("index_n_heads"),
                           "note": "the DSA indexer keeps its own compressed K pool per token, not counted here"}
+    ffn_t = str(cfg.get("ffn_type") or t.get("ffn_type") or "").lower()
+    if t.get("moe_is_gated") is False or t.get("is_gated") is False or ffn_t in ("squared_relu", "relu2", "relu_squared"):
+        out["non_gated_moe"] = True
     return out
 
 

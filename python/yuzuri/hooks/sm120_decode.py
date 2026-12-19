@@ -12,9 +12,11 @@ except ImportError:
 from yuzuri._finder import after_import
 
 _SO_PATH = os.path.join(os.path.dirname(__file__), "libyuzuri_sm120_decode.so")
-if os.path.exists(_SO_PATH):
+_ENABLED = os.environ.get("YUZURI_SM120_DECODE", "1") != "0"
+if _ENABLED and os.path.exists(_SO_PATH):
     os.environ.setdefault("KT_CUDA_DOORBELL_SO", _SO_PATH)
 _LIB = None
+_UNSUPPORTED = False
 _LOGGED = set()
 
 
@@ -24,8 +26,31 @@ def _log_once(tag, msg):
         print(f"[yuzuri-sm120] {msg}", file=sys.stderr, flush=True)
 
 
+def _gpu_sm120_ok() -> bool:
+    if not _ENABLED:
+        return False
+    if os.environ.get("YUZURI_SM120_FORCE", "0") == "1":
+        return True
+    if torch is None or not torch.cuda.is_available():
+        return False
+    try:
+        cap = torch.cuda.get_device_capability()
+    except Exception:
+        return False
+    if cap[0] < 12:
+        _log_once("unsupported_gpu", f"skipped SM120 kernels on sm_{cap[0]}{cap[1]} (requires sm_120+)")
+        return False
+    return True
+
+
 def _get_lib():
-    global _LIB
+    global _LIB, _UNSUPPORTED
+    if not _ENABLED or _UNSUPPORTED:
+        return None
+    if not _gpu_sm120_ok():
+        if torch is not None and torch.cuda.is_available():
+            _UNSUPPORTED = True
+        return None
     if _LIB is None and os.path.exists(_SO_PATH):
         lib = ctypes.CDLL(_SO_PATH)
         lib.launch_gdp_decode.argtypes = [
@@ -445,8 +470,9 @@ def _install_mxfp4_ng(m):
             cum = torch.cumsum(counts, dim=0, dtype=torch.int32)
             G = 16 if T > 1024 else 4
             n_groups = (E + G - 1) // G
-            end_indices = [min((g + 1) * G, E) - 1 for g in range(n_groups)]
-            group_ends = cum[end_indices].tolist()
+            cum_host = cum.tolist()
+            bounds = [0] + cum_host
+            group_ends = [cum_host[min((g + 1) * G, E) - 1] for g in range(n_groups)]
 
             out_fp32 = torch.zeros((T, H), dtype=torch.float32, device=x.device)
             w1_bf16_full = torch.empty((min(G, E), N, H), dtype=torch.bfloat16, device=x.device)
@@ -477,12 +503,19 @@ def _install_mxfp4_ng(m):
                 grp_offs = cum[start : start + cnt] - tok_start
                 gx = sorted_x[tok_start:tok_end]
                 h = torch._grouped_mm(gx, w1_bf16.transpose(1, 2), offs=grp_offs)
-                lib.launch_relu2_softcap_inplace_bf16(
+                rc3 = lib.launch_relu2_softcap_inplace_bf16(
                     h.data_ptr(), h.numel(), float(clamp_val) if clamp_val is not None else 0.0, stream
                 )
+                if rc3 != 0:
+                    raise RuntimeError(f"launch_relu2_softcap_inplace_bf16 failed with rc={rc3}")
                 y = torch._grouped_mm(h, w2_bf16.transpose(1, 2), offs=grp_offs).float()
                 y.mul_(sorted_w[tok_start:tok_end].unsqueeze(-1))
-                out_fp32.index_add_(0, sorted_tok[tok_start:tok_end], y)
+                t_slice = sorted_tok[tok_start:tok_end]
+                for j in range(cnt):
+                    a_i = max(bounds[start + j], tok_start) - tok_start
+                    b_i = min(bounds[start + j + 1], tok_end) - tok_start
+                    if b_i > a_i:
+                        out_fp32.index_add_(0, t_slice[a_i:b_i], y[a_i:b_i])
 
             _log_once("mxfp4_ng_prefill", f"mxfp4_ng_grouped_mm ACTIVE (T={T}, E={E}, N={N}, H={H})")
             return StandardCombineInput(hidden_states=out_fp32.to(x.dtype))

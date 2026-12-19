@@ -83,6 +83,53 @@ FORMAT_ARGS = {
 }
 
 
+def _is_non_gated_moe(config_dir, experts_src) -> bool:
+    """True when routed experts are non-gated (2 matrices w1+w2 without w3/gate+up, or ffn_type=squared_relu/relu2)."""
+    for fn in ("config.json", "params.json"):
+        p = os.path.join(config_dir, fn)
+        if os.path.isfile(p):
+            try:
+                raw = json.load(open(p))
+            except (OSError, ValueError):
+                raw = {}
+            t = raw.get("text_config") or raw
+            if t.get("moe_is_gated") is False or t.get("is_gated") is False:
+                return True
+            ffn = str(raw.get("ffn_type") or t.get("ffn_type") or "").lower()
+            if ffn in ("squared_relu", "relu2", "relu_squared"):
+                return True
+    if not any(f.endswith(".gguf") for f in os.listdir(experts_src)):
+        per = re.compile(r"^(?:.*\.)?layers\.\d+\.(?:[^.]+\.)*experts\.0\.([^.]+)\.[^.]+$")
+        projs = set()
+        for k in _headers(experts_src):
+            m = per.match(k)
+            if m:
+                projs.add(m.group(1))
+        if projs and projs <= {"w1", "w2"} and len(projs) == 2:
+            return True
+    return False
+
+
+def _sm120_kernel_available() -> bool:
+    """True when libyuzuri_sm120_decode.so is built and the host GPU is sm_120+ (unless disabled via env)."""
+    if os.environ.get("YUZURI_SM120_DECODE", "1") == "0":
+        return False
+    so = os.path.join(HERE, "..", "python", "yuzuri", "hooks", "libyuzuri_sm120_decode.so")
+    if not os.path.isfile(so):
+        return False
+    try:
+        out = subprocess.run(
+            ["nvidia-smi", "--query-gpu=compute_cap", "--format=csv,noheader"],
+            capture_output=True, text=True, timeout=3, check=False,
+        ).stdout.strip().splitlines()
+        if out:
+            major = int(out[0].split(".")[0].strip())
+            return major >= 12
+    except Exception:
+        pass
+    return False
+
+
 def _declares_modelopt(d):
     """The checkpoint declares ModelOpt quantization (hf_quant_config.json, or quant_method modelopt). SGLang's
     FlashInfer CUTLASS MoE takes only ModelOpt's quantizations; another NVFP4 declaration (compressed-tensors, a
@@ -99,7 +146,7 @@ def _declares_modelopt(d):
 
 def _headers(d):
     """{tensor name: (dtype, shape)} of the safetensors files of d."""
-    idx = os.path.join(d, "model.safetensors.index.json")
+    idx = next((os.path.join(d, n) for n in ("model.safetensors.index.json", "consolidated.safetensors.index.json") if os.path.exists(os.path.join(d, n))), "")
     files = sorted(set(json.load(open(idx))["weight_map"].values())) if os.path.exists(idx) else \
         [f for f in os.listdir(d) if f.endswith(".safetensors")]
     out = {}
@@ -206,7 +253,11 @@ def build(config_dir, experts_dir=None, gguf=None, tp=2):
         # the hot slots are filled from the expert tensors the server's own loader hands each layer; a checkpoint
         # that keeps none (its experts live only under --experts) leaves them empty, so the slots are not made
         no_hot = "the config directory's own weights hold no expert tensor, and a hot expert is filled from them"
-    if per_rank and fmt_env.get("KT_GPU_STREAM_W16") == "1":
+    non_gated = _is_non_gated_moe(config_dir, src)
+    if per_rank and non_gated and method == "MXFP4":
+        # kt_stream_prefill_mxfp4_ng keeps 2 packed DMA slots + BF16 dequantized w1/w2 + grouped_mm intermediate workspace (~10x packed)
+        kept = 10 * per_rank
+    elif per_rank and fmt_env.get("KT_GPU_STREAM_W16") == "1":
         # the W16 streamer keeps, for every expert of a group, its packed DMA slots and either the bf16 copy
         # (non-MMQ) or the MMQ block_mxfp4 buffer (MMQ drops the bf16 buffer): count what stays on the card,
         # not the packed file (V4.1 MXFP4: 8.8 MB packed, 6 slots + MMQ buffer = ~62 MB an expert a rank)
@@ -238,7 +289,8 @@ def build(config_dir, experts_dir=None, gguf=None, tp=2):
            "--enable-metrics", "--cuda-graph-backend-prefill", "disabled",
            "--reasoning-parser", "auto", "--tool-call-parser", "auto"]
     if method != "NVFP4" or _declares_modelopt(config_dir):
-        if c.get("architecture") == "MistralLarge5ForConditionalGeneration":
+        if non_gated and method == "MXFP4":
+            # Marlin MXFP4 expects gated SwiGLU w13; non-gated 2-matrix MXFP4 uses triton/custom runner
             cmd += ["--moe-runner-backend", "triton"]
         else:
             cmd += FORMAT_ARGS.get(method, [])
@@ -253,12 +305,13 @@ def build(config_dir, experts_dir=None, gguf=None, tp=2):
         env["KT_MXFP4_SCALE_ARENA_E8M0"] = "1"
     note = ""
     env["KT_GPU_STREAM_GROUP"] = str(group)
-    if c.get("architecture") == "MistralLarge5ForConditionalGeneration":
+    if non_gated and method == "MXFP4":
+        env["KT_GPU_MASK_ZERO"] = "0"
+    if _sm120_kernel_available():
         env["YUZURI_SM120_DECODE"] = "1"
         env["KT_CPUINFER_DOORBELL"] = "1"
-        env["KT_DOORBELL_FUSED"] = "1"
-        env["YUZURI_P12"] = "1"
-        env["KT_GPU_STREAM_GROUP"] = "32"
+        if non_gated and method == "MXFP4":
+            env["KT_DOORBELL_FUSED"] = "1"
     if no_hot:
         env["KT_KV_HOT_LEND"] = "0"
         note = "; no hot expert, fixed or lent: no expert tensor in the config directory's own weights"
@@ -287,9 +340,9 @@ def build(config_dir, experts_dir=None, gguf=None, tp=2):
                                "--speculative-num-draft-tokens", "2", "--speculative-draft-model-path", "{draft_dir}"],
         "env_with_draft": {"KT_MTP_GGUF": "{draft_gguf}"},
         "defaults": {str(tp): {"kv_dtype": c.get("kv_store") or "bf16", "mamba_slots": 8 if linear else 1, "pools": tp,
-                               "chunk": 28672 if c.get("architecture") == "MistralLarge5ForConditionalGeneration" else None,
+                               "chunk": None,
                                "threads": None, "free_min_gb": 1.0}},
-        "min_hot": 0 if no_hot else 1, "no_hot": no_hot,
+        "min_hot": 0 if (no_hot or (env.get("KT_KV_HOT_LEND") == "1" and env.get("KT_HOT_DYNAMIC", "0") != "1" and method in ("BF16", "FP8", "MXFP4", "NVFP4", "LLAMAFILE"))) else 1, "no_hot": no_hot,
     }
 
 

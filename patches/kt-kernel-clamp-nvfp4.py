@@ -14,14 +14,11 @@ import re
 import sys
 from pathlib import Path
 
-K = Path(sys.argv[1])
-n = 0
 
-
-def add_nvfp4(rel, head, tail):
+def add_nvfp4(root: Path, rel: str, head: str, tail: str) -> int:
     """`head (methods) tail` with "NVFP4" among the methods, whichever methods the tuple names and however it is
     laid out; 1 when the file changed."""
-    p = K / rel
+    p = root / rel
     s = p.read_text()
     found = list(re.finditer(re.escape(head) + r"\(([^()]*)\)(:[^\n]*\n)" + re.escape(tail), s))
     if len(found) != 1:
@@ -40,27 +37,80 @@ def add_nvfp4(rel, head, tail):
     return 1
 
 
-# the three gates that name the methods the clamp is allowed for
-n += add_nvfp4("experts.py", "    if method in ",
-               '        extra_kwargs["swiglu_limit"] = swiglu_limit\n        extra_kwargs["swiglu_alpha"] = swiglu_alpha\n')
-n += add_nvfp4("utils/amx.py", "        if swiglu_limit != 0.0 and method not in ",
-               '            raise ValueError(\n                f"NativeMoEWrapper received swiglu_limit=')
-n += add_nvfp4("utils/amx.py", "        if self.swiglu_limit != 0.0 and self.method not in ",
-               '            raise ValueError(\n                f"NativeMoEWrapper.load_weights: swiglu_limit=')
-
-for rel, mark, old, new in (  # mark: what an applied edit leaves, whatever a comment beside it says
-    ("utils/amx.py", 'moe_config.swiglu_alpha = getattr(self, "_swiglu_alpha", 0.0)',
-     '''        moe_config.swiglu_limit = self.swiglu_limit''', '''        moe_config.swiglu_limit = self.swiglu_limit
-        # swigluoai (gate * sigmoid(alpha * gate) * (up + 1)) on every FP4/FP8 kernel; 0.0 is SiLU. It
-        # was set in the MXFP8 branch only, so NVFP4 experts ran plain SiLU.
-        moe_config.swiglu_alpha = getattr(self, "_swiglu_alpha", 0.0)'''),
-):
-    p = K / rel
+def ensure_swiglu_alpha_after_limit(root: Path, rel: str = "utils/amx.py") -> int:
+    """Ensure every `moe_config.swiglu_limit = self.swiglu_limit` block sets `moe_config.swiglu_alpha` immediately
+    after it, even when another branch (e.g. MXFP8) elsewhere in the file already assigns `moe_config.swiglu_alpha`."""
+    p = root / rel
     s = p.read_text()
-    if mark in s:
-        continue
-    if s.count(old) != 1:
-        raise SystemExit(f"anchor found {s.count(old)} times in {p}:\n{old}")
-    p.write_text(s.replace(old, new, 1))
-    n += 1
-print(f"patched {n} places under {K}" if n else f"already patched {K}")
+    pattern = re.compile(r"^([ \t]*)moe_config\.swiglu_limit\s*=\s*self\.swiglu_limit[ \t]*$", re.MULTILINE)
+    matches = list(pattern.finditer(s))
+    if not matches:
+        raise SystemExit(f"anchor `moe_config.swiglu_limit = self.swiglu_limit` not found in {p}")
+
+    changed = 0
+    out = []
+    pos = 0
+    mark = "moe_config.swiglu_alpha"
+    for m in matches:
+        out.append(s[pos:m.end()])
+        indent = m.group(1)
+        # Inspect consecutive same-indent statements immediately following swiglu_limit
+        # (do not match an indented sub-branch such as `if self.method == "MXFP8":`).
+        after = s[m.end():]
+        next_lines = after.splitlines()[:8]
+        same_level_lines = []
+        for ln in next_lines[1:] if next_lines and next_lines[0] == "" else next_lines:
+            stripped = ln.strip()
+            if not stripped:
+                break
+            if stripped.startswith("#"):
+                continue
+            cur_indent = len(ln) - len(ln.lstrip())
+            if cur_indent != len(indent) or stripped.endswith(":"):
+                break
+            same_level_lines.append(ln)
+        if not any(mark in ln for ln in same_level_lines):
+            out.append(
+                f"\n{indent}# swigluoai (gate * sigmoid(alpha * gate) * (up + 1)) on every FP4/FP8 kernel; 0.0 is SiLU."
+                f"\n{indent}moe_config.swiglu_alpha = getattr(self, \"_swiglu_alpha\", 0.0)"
+            )
+            changed += 1
+        pos = m.end()
+    out.append(s[pos:])
+    if changed:
+        p.write_text("".join(out))
+    return changed
+
+
+def patch_kt_kernel(root: Path) -> int:
+    n = 0
+    n += add_nvfp4(
+        root,
+        "experts.py",
+        "    if method in ",
+        '        extra_kwargs["swiglu_limit"] = swiglu_limit\n        extra_kwargs["swiglu_alpha"] = swiglu_alpha\n',
+    )
+    n += add_nvfp4(
+        root,
+        "utils/amx.py",
+        "        if swiglu_limit != 0.0 and method not in ",
+        '            raise ValueError(\n                f"NativeMoEWrapper received swiglu_limit=',
+    )
+    n += add_nvfp4(
+        root,
+        "utils/amx.py",
+        "        if self.swiglu_limit != 0.0 and self.method not in ",
+        '            raise ValueError(\n                f"NativeMoEWrapper.load_weights: swiglu_limit=',
+    )
+    n += ensure_swiglu_alpha_after_limit(root, "utils/amx.py")
+    return n
+
+
+def main() -> None:
+    root = Path(sys.argv[1])
+    n = patch_kt_kernel(root)
+    print(f"patched {n} places under {root}" if n else f"already patched {root}")
+
+
+if __name__ == "__main__":
+    main()

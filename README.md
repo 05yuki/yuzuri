@@ -21,29 +21,29 @@ We measured NemoChonk-Nano-95B-A7B-Preview (95.2B-A7B) with dynamic KV-lent hot 
 
 | Model | Expert format | Pool | Decode | 35K prefill | 131K prefill | Long decode |
 |---|---|---:|---:|---:|---:|---:|
-| Qwen4-35B-A3B | bf16 (p12+P12B) | 1,048,576 | 115.5 | 7,093 | 7,675 | 80.8 |
-| Qwen3.8-Flash-Next | NVFP4 (ModelOpt, W4A4) | 262,144 | 71.1 | 4,563 | 3,983 | 53.8 |
-| Qwen3.8-Flash-Next | GGUF IQ3_S | 262,144 | 80.2 | 4,362 | 3,894 | 58.9 |
-| Qwen3.8-Flash-Next | bf16 (p12+P12B) | 262,144 | 50.1 | 2,285 | 2,754 | 37.7 |
-| Qwen3.5-35B-A3B | bf16 (p12+P12B) | 262,144 | 126.7 | 9,699 | 6,512 | 82.9 |
-| Gemma 4 26B-A4B | bf16 (p12+P12B) | 262,144 | 109.3 | 5,442 | 2,435 | 42.7 |
-| MiMo-V2.6-Flash | MXFP4 | 1,048,576 | 54.2 | 1,987 | 1,231 | 41.5 |
+| Qwen4-35B-A3B | bf16 (p12+P12B) | 1,048,576 | 125.0 | 7,264 | 7,783 | 79.7 |
+| Qwen3.8-Flash-Next | NVFP4 (ModelOpt, W4A4) | 262,144 | 74.4 | 4,628 | 4,096 | 60.9 |
+| Qwen3.8-Flash-Next | GGUF IQ3_S | 262,144 | 85.1 | 4,748 | 4,162 | 59.6 |
+| Qwen3.8-Flash-Next | bf16 (p12+P12B) | 262,144 | 46.9 | 2,965 | 2,700 | 36.7 |
+| Qwen3.5-35B-A3B | bf16 (p12+P12B) | 262,144 | 136.5 | 10,063 | 6,703 | 86.1 |
+| Gemma 4 26B-A4B | bf16 (p12+P12B) | 262,144 | 115.6 | 5,693 | 2,530 | 42.5 |
+| MiMo-V2.6-Flash | MXFP4 | 1,048,576 | 53.6 | 2,693 | 1,460 | 39.8 |
 | GLM-5.3-Flash | NVFP4, FP8 dense | 1,048,576 | 24.6 | 2,106 | 1,612 | 24.8 |
-| DeepSeek-V4.1-Flash (1017 / 1214) | MXFP4, bf16 dense (p12) | 1,048,576 | 56.6 | 3,530 | 3,911 | 44.1 |
-| NemoChonk-Nano-95B-A7B-Preview | MXFP4 (non-gated), MXFP8/bf16 dense (p12) | 1,048,576 | 105.1 | 4,470 | 4,107 | 58.6 |
+| DeepSeek-V4.1-Flash (1017 / 1214) | MXFP4, bf16 dense (p12) | 1,048,576 | 60.0 | 3,497 | 3,841 | 42.7 |
+| NemoChonk-Nano-95B-A7B-Preview | MXFP4 (non-gated), MXFP8/bf16 dense (p12) | 1,048,576 | 115.0 | 4,126 | 4,102 | 85.5 |
 
 ### TP=1
 
 | Model | Expert format | Pool | Decode | 35K prefill | 131K prefill | Long decode |
 |---|---|---:|---:|---:|---:|---:|
-| Qwen4-35B-A3B | bf16 (p12+P12B) | 1,048,576 | 74.9 | 5,805 | 5,531 | 51.5 |
-| Qwen3.8-Flash-Next | NVFP4 (ModelOpt, W4A4) | 262,144 | 41.7 | 3,202 | 3,545 | 33.2 |
-| Qwen3.8-Flash-Next | GGUF IQ3_S (PCIe Hybrid) | 262,144 | 58.4 | 2,920 | 2,798 | 38.8 |
-| Qwen3.8-Flash-Next | bf16 (p12+P12B) | 262,144 | 33.2 | 1,415 | 1,649 | 30.3 |
-| Qwen3.5-35B-A3B | bf16 (p12+P12B) | 262,144 | 77.6 | 7,281 | 4,206 | 46.9 |
-| Gemma 4 26B-A4B | bf16 (p12+P12B) | 262,144 | 74.4 | 3,270 | 1,476 | 31.4 |
-| DeepSeek-V4.1-Flash (1214) | GGUF IQ2_XXS-Engram-Q3_K (PCIe Hybrid) | 1,048,576 | 50.2 | 1,573 | 1,827 | 32.9 |
-| NemoChonk-Nano-95B-A7B-Preview | MXFP4 (non-gated), MXFP8/bf16 dense (p12) | 1,048,576 | 70.0 | 2,931 | 2,449 | 43.6 |
+| Qwen4-35B-A3B | bf16 (p12+P12B) | 1,048,576 | 80.0 | 5,810 | 5,583 | 51.7 |
+| Qwen3.8-Flash-Next | NVFP4 (ModelOpt, W4A4, PCIe Hybrid) | 262,144 | 48.0 | 4,040 | 3,898 | 35.9 |
+| Qwen3.8-Flash-Next | GGUF IQ3_S (PCIe Hybrid) | 262,144 | 47.4 | 2,927 | 2,867 | 35.0 |
+| Qwen3.8-Flash-Next | bf16 (p12+P12B) | 262,144 | 37.0 | 1,446 | 1,671 | 29.5 |
+| Qwen3.5-35B-A3B | bf16 (p12+P12B) | 262,144 | 78.7 | 7,503 | 4,427 | 46.9 |
+| Gemma 4 26B-A4B | bf16 (p12+P12B) | 262,144 | 74.9 | 3,395 | 1,508 | 31.0 |
+| DeepSeek-V4.1-Flash (1214) | GGUF IQ2_XXS-Engram-Q3_K (PCIe Hybrid) | 1,048,576 | 50.1 | 1,522 | 1,722 | 32.2 |
+| NemoChonk-Nano-95B-A7B-Preview | MXFP4 (non-gated), MXFP8/bf16 dense (p12) | 1,048,576 | 78.4 | 3,179 | 2,773 | 61.4 |
 
 ## Install and serve
 

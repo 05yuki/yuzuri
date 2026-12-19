@@ -8,3 +8,4 @@ python/yuzuri/tree/srt/layers/quantization/libyuzuri_p12.so
 
 python/yuzuri/hooks/libyuzuri_sm120_decode.so
 logs/
+python/yuzuri/tree/srt/layers/moe/libyuzuri_pcie_fp4.so

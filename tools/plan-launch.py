@@ -133,7 +133,8 @@ def plan(host, model, a):
     # (plus IQ1_M 76/56 repack overhead when IQ1_M tensors are present).
     iq1m_bytes = model["buckets"]["experts"]["types"].get("IQ1_M", 0) if (a.gguf and e) else 0
     iq1m_extra = iq1m_bytes * (76 - 56) / 56 if iq1m_bytes else 0.0
-    held_times = 2 if a.gguf else 1
+    # GGUF and non-gated MXFP4 (kt_stream_prefill_mxfp4_ng) both keep pinned host expert banks beside kt-kernel arenas
+    held_times = 2 if (a.gguf or c.get("non_gated_moe")) else 1
     gguf_nvme_prefill = False
     # a per-layer token table the launch reads from a file is page cache, which the kernel takes back: not RAM held
     table = 0 if a.table_in_file else model["ple_bytes"]
