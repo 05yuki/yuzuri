@@ -49,7 +49,6 @@ def _encoder_modules(model):
                     break
                 if isinstance(obj, torch.nn.Module):
                     found.setdefault(id(obj), obj)
-                    break
     return list(found.values())
 
 

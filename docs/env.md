@@ -171,7 +171,7 @@ Default is the value the code falls back to. A dash means the code only checks w
 | `KT_KV_HOT_FILL_VERIFY` | `"0"` | kt_kv_hot_lend.py |
 | `KT_KV_HOT_GROW_HOLD` | `"0"` | kt_kv_hot_lend.py |
 | `KT_KV_HOT_HANDOFF` | `"1"` | kt_kv_prefill_lend.py |
-| `KT_KV_HOT_LEND` | `"0" / "1"` | kt_kv_hot_lend.py, kt_kv_prefill_lend.py, p12_moe.py |
+| `KT_KV_HOT_LEND` | `"0" / "1"` | kt_kv_hot_lend.py, kt_kv_prefill_lend.py, kt_stream_prefill_mxfp4_ng.py, p12_moe.py |
 | `KT_KV_HOT_MARGIN_MB` | `"64"` | kt_kv_hot_lend.py |
 | `KT_KV_HOT_MIN_MB` | `"256"` | kt_kv_hot_lend.py |
 | `KT_KV_HOT_P12` | - | kt_kv_hot_lend.py |

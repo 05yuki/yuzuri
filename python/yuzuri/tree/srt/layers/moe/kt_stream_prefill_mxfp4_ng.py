@@ -146,7 +146,7 @@ class MXFP4NonGatedStreamPrefill:
         self.device = layer.w13_weight.device
         self.num_gpu_experts = int(method.num_gpu_experts)
         self.global_num_experts = int(method.global_num_experts)
-        self.dynamic_hot = bool(kt_hot_cache.ENABLED)
+        self.dynamic_hot = bool(kt_hot_cache.ENABLED) or (os.environ.get("KT_KV_HOT_LEND", "0") == "1")
         self.bank_size = self.global_num_experts if self.dynamic_hot else (self.global_num_experts - self.num_gpu_experts)
         self.G = min(GROUP_SIZE, max(1, self.bank_size))
 

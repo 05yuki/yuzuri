@@ -1061,6 +1061,22 @@ def _is_gguf(L: _Layer) -> bool:
     return getattr(L.method, "reader", None) is not None and hasattr(L.method, "fill_experts")
 
 
+def _is_mxfp4_ng(L: _Layer) -> bool:
+    """Non-gated MXFP4 MoE (Mxfp4NonGatedMoEMethod): fills from kt_stream_prefill_mxfp4_ng pinned host banks."""
+    return type(L.method).__name__ == "Mxfp4NonGatedMoEMethod"
+
+
+def _mxfp4_ng_load(L: _Layer, e: int, dst) -> None:
+    from sglang.srt.layers.moe import kt_stream_prefill_mxfp4_ng as _ng
+
+    inst = _ng.get_or_init(L.wrapper, L.layer)
+    bank = inst.host_banks[L.layer_idx]
+    dst[("w13", False)].view(torch.uint8).copy_(bank.w1[e], non_blocking=True)
+    dst[("w13", True)].view(torch.uint8).copy_(bank.w1s[e], non_blocking=True)
+    dst[("w2", False)].view(torch.uint8).copy_(bank.w2[e], non_blocking=True)
+    dst[("w2", True)].view(torch.uint8).copy_(bank.w2s[e], non_blocking=True)
+
+
 _NV_PER_EXPERT = ("w13_weight_scale_2", "w2_weight_scale_2", "g1_alphas", "g1_alphas_up", "g2_alphas")
 
 
@@ -1880,6 +1896,8 @@ def _arena_load(L: _Layer, e: int, dst, order: int) -> None:
         return
     if _is_gguf(L):
         return _gguf_load(L, e, dst)
+    if _is_mxfp4_ng(L):
+        return _mxfp4_ng_load(L, e, dst)
     from sglang.srt.layers.moe import kt_stream_prefill
 
     st = kt_stream_prefill._instance
@@ -2059,7 +2077,7 @@ FILL_VERIFY = int(os.environ.get("KT_KV_HOT_FILL_VERIFY", "0") or 0)
 def _batchable(L: _Layer, roles):
     """How the layer's slots fill from kt-kernel's MXFP4 arenas (FP32 scales): "bytes" (the packed bytes as they
     are, _arena_load's own path), "marlin" (repacked for Marlin, _arena_load_marlin), None (another way)."""
-    if _is_gguf(L) or ("w13", True) not in roles or ("nv", "g1_alphas") in roles \
+    if _is_gguf(L) or _is_mxfp4_ng(L) or ("w13", True) not in roles or ("nv", "g1_alphas") in roles \
             or ("nv", "kt_cutile_w13_alpha") in roles:
         return None
     from sglang.srt.layers.moe import kt_stream_prefill
@@ -2277,6 +2295,12 @@ def _dyn_setup(dev) -> None:
                         why = f"GGUF rows of expert {L.n + j} differ from the bank ({nm}: {bad} bytes)"
             if good:
                 order = 0
+    elif _is_mxfp4_ng(L):
+        if roles is None:
+            why = f"slot tensors {[(nm, str(L.slots[nm].dtype)) for _, nm in L.names]} are not the MXFP4 non-gated layout"
+        else:
+            DYN["roles"] = {M.idx: _roles(M) for M in LAYERS}
+            order = 0
     elif st is None or (getattr(st, "_mxc", None) is None and L.layer_idx not in getattr(st, "_arenas", {})):
         why = "no zero-copy arenas (KT_GPU_STREAM_ZEROCOPY=1 with KT_EXPERT_SHM=1)"
     elif roles is None:

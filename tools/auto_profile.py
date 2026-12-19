@@ -254,17 +254,11 @@ def build(config_dir, experts_dir=None, gguf=None, tp=2):
     note = ""
     env["KT_GPU_STREAM_GROUP"] = str(group)
     if c.get("architecture") == "MistralLarge5ForConditionalGeneration":
-        env["KT_KV_HOT_LEND"] = "0"
-        env["KT_GPU_MASK_ZERO"] = "0"
         env["YUZURI_SM120_DECODE"] = "1"
         env["KT_CPUINFER_DOORBELL"] = "1"
         env["KT_DOORBELL_FUSED"] = "1"
         env["YUZURI_P12"] = "1"
         env["KT_GPU_STREAM_GROUP"] = "32"
-        env["KT_HOT_DYNAMIC"] = "1"
-        env["KT_HOT_INTERVAL"] = "32"
-        env["KT_HOT_SWAPS"] = "4"
-        env["KT_HOT_MARGIN"] = "1.2"
     if no_hot:
         env["KT_KV_HOT_LEND"] = "0"
         note = "; no hot expert, fixed or lent: no expert tensor in the config directory's own weights"

@@ -13,7 +13,7 @@ Two RTX 5070 Ti 16 GB, two EPYC 7452, 512 GB DDR4, one request at a time (`TP=2`
 Throughput is in tokens/s. Pool size is in tokens.
 Long decode measures generation after a 131,072-token prompt.
 We measured Qwen4 on a separate build (SGLang PR #55182, `b69214f35e`).
-We measured NemoChonk-Nano-95B-A7B-Preview (95.2B-A7B) with dynamic hot experts (`KT_HOT_DYNAMIC=1`, no static placement file; 108-token Reference NLL 1.484 vs 1.491 BF16 ref).
+We measured NemoChonk-Nano-95B-A7B-Preview (95.2B-A7B) with dynamic KV-lent hot experts (`KT_KV_HOT_LEND=1`, no static placement file, vision-on-demand).
 
 [Install and serve](#install-and-serve) · [Benchmark settings and comparisons](docs/details.md#benchmark-methodology)
 
@@ -30,7 +30,7 @@ We measured NemoChonk-Nano-95B-A7B-Preview (95.2B-A7B) with dynamic hot experts 
 | MiMo-V2.6-Flash | MXFP4 | 1,048,576 | 54.2 | 1,987 | 1,231 | 41.5 |
 | GLM-5.3-Flash | NVFP4, FP8 dense | 1,048,576 | 24.6 | 2,106 | 1,612 | 24.8 |
 | DeepSeek-V4.1-Flash (1017 / 1214) | MXFP4, bf16 dense (p12) | 1,048,576 | 56.6 | 3,530 | 3,911 | 44.1 |
-| NemoChonk-Nano-95B-A7B-Preview | MXFP4 (non-gated), MXFP8/bf16 dense (p12) | 1,048,576 | 115.0 | 5,093 | 4,510 | 78.2 |
+| NemoChonk-Nano-95B-A7B-Preview | MXFP4 (non-gated), MXFP8/bf16 dense (p12) | 1,048,576 | 105.1 | 4,470 | 4,107 | 58.6 |
 
 ### TP=1
 
@@ -43,6 +43,7 @@ We measured NemoChonk-Nano-95B-A7B-Preview (95.2B-A7B) with dynamic hot experts 
 | Qwen3.5-35B-A3B | bf16 (p12+P12B) | 262,144 | 77.6 | 7,281 | 4,206 | 46.9 |
 | Gemma 4 26B-A4B | bf16 (p12+P12B) | 262,144 | 74.4 | 3,270 | 1,476 | 31.4 |
 | DeepSeek-V4.1-Flash (1214) | GGUF IQ2_XXS-Engram-Q3_K (PCIe Hybrid) | 1,048,576 | 50.2 | 1,573 | 1,827 | 32.9 |
+| NemoChonk-Nano-95B-A7B-Preview | MXFP4 (non-gated), MXFP8/bf16 dense (p12) | 1,048,576 | 70.0 | 2,931 | 2,449 | 43.6 |
 
 ## Install and serve
 

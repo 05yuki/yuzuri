@@ -697,7 +697,8 @@ def main():
                     float(terms.get(k) or 0.0)
                     for k in ("dense+hc", "lm_head", "token_table", "draft", "cuda_context", "weights_fixed", "overhead")
                 )
-                pre_room = float(plan.get("budget") or 0.0) - fixed_pre - 1.65 * (1 << 30)
+                vision_pre = float(plan.get("vision_bytes") or 0.0) / max(1, tp)
+                pre_room = float(plan.get("budget") or 0.0) - fixed_pre - vision_pre - 0.50 * (1 << 30)
                 room = min(post_room, pre_room) if p12_on else post_room
             else:
                 room = plan["left_for_hot"]

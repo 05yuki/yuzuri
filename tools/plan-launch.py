@@ -330,7 +330,7 @@ def plan(host, model, a):
             # without the package's pool (kv-vmm, host KV off): the tokens of KV the card itself holds, and SGLang's
             # static share of the card that leaves the graphs and the decode's free memory
             "card_context": max(4096, min(a.context, fit)), "card_fraction": round(budget / vram, 3), "kv_bytes_per_token": kv_tok, "kv_dtype": a.kv_dtype, "mamba_slots": a.mamba_slots, "chunk": chunk,
-            "cpu_pools": pools, "node_need": {str(n): int(v) for n, v in sorted(node_need(pools).items())}, "threads": threads, "expert_cache_bytes": cache, "expert_cache_iq1m_copy": repack, "expert_cache_post_load_bytes": int(post_load_bytes), "gguf_nvme_prefill": gguf_nvme_prefill, "gguf_iq1m_repack": bool(iq1m_extra and not cache), "ram_usable": ram_usable, "ram_held_now": held_now, "ram_need_experts_ple": ram_need, "ram_park_host": park_host, "table_in_file": bool(a.table_in_file), "stop": stop, "notes": notes}
+            "cpu_pools": pools, "node_need": {str(n): int(v) for n, v in sorted(node_need(pools).items())}, "threads": threads, "expert_cache_bytes": cache, "expert_cache_iq1m_copy": repack, "expert_cache_post_load_bytes": int(post_load_bytes), "gguf_nvme_prefill": gguf_nvme_prefill, "gguf_iq1m_repack": bool(iq1m_extra and not cache), "ram_usable": ram_usable, "ram_held_now": held_now, "ram_need_experts_ple": ram_need, "vision_bytes": int(vision_bytes), "ram_park_host": park_host, "table_in_file": bool(a.table_in_file), "stop": stop, "notes": notes}
 
 
 def table(p):

@@ -511,8 +511,9 @@ class HotCache:
         mask = torch.ones((counts.shape[0], counts.shape[1] + 1), dtype=torch.bool)
         mask.scatter_(1, torch.where(res >= 0, res, torch.full_like(res, counts.shape[1])), False)
         mask = mask[:, :-1]
-        cand_score, cand_idx = torch.topk(torch.where(mask, counts, torch.full_like(counts, -1.0)), MAX_SWAPS, dim=1)
-        order = torch.argsort(score_res, dim=1)[:, :MAX_SWAPS]  # coldest slots first
+        k_swaps = min(MAX_SWAPS, score_res.shape[1], counts.shape[1])
+        cand_score, cand_idx = torch.topk(torch.where(mask, counts, torch.full_like(counts, -1.0)), k_swaps, dim=1)
+        order = torch.argsort(score_res, dim=1)[:, :k_swaps]  # coldest slots first
         rs = score_res.gather(1, order)
         do = ((cand_score > 0) & (cand_score > MARGIN * rs)).to(torch.int64).cumprod(1).bool()
         swaps = 0
