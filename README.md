@@ -29,7 +29,6 @@ We measured NemoChonk-Nano-95B-A7B-Preview (95.2B-A7B) with dynamic KV-lent hot 
 | Gemma 4 26B-A4B | bf16 (p12+P12B) | 262,144 | 115.6 | 5,693 | 2,530 | 42.5 |
 | MiMo-V2.6-Flash | MXFP4 | 1,048,576 | 53.6 | 2,693 | 1,460 | 39.8 |
 | GLM-5.3-Flash | NVFP4, FP8 dense | 1,048,576 | 24.6 | 2,106 | 1,612 | 24.8 |
-| DeepSeek-V4.1-Flash (1017 / 1214) | MXFP4, bf16 dense (p12) | 1,048,576 | 60.0 | 3,497 | 3,841 | 42.7 |
 | NemoChonk-Nano-95B-A7B-Preview | MXFP4 (non-gated), MXFP8/bf16 dense (p12) | 1,048,576 | 115.0 | 4,126 | 4,102 | 85.5 |
 
 ### TP=1
@@ -42,7 +41,6 @@ We measured NemoChonk-Nano-95B-A7B-Preview (95.2B-A7B) with dynamic KV-lent hot 
 | Qwen3.8-Flash-Next | bf16 (p12+P12B) | 262,144 | 37.0 | 1,446 | 1,671 | 29.5 |
 | Qwen3.5-35B-A3B | bf16 (p12+P12B) | 262,144 | 78.7 | 7,503 | 4,427 | 46.9 |
 | Gemma 4 26B-A4B | bf16 (p12+P12B) | 262,144 | 74.9 | 3,395 | 1,508 | 31.0 |
-| DeepSeek-V4.1-Flash (1214) | GGUF IQ2_XXS-Engram-Q3_K (PCIe Hybrid) | 1,048,576 | 50.1 | 1,522 | 1,722 | 32.2 |
 | NemoChonk-Nano-95B-A7B-Preview | MXFP4 (non-gated), MXFP8/bf16 dense (p12) | 1,048,576 | 78.4 | 3,179 | 2,773 | 61.4 |
 
 ## Install and serve

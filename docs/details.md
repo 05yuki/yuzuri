@@ -415,7 +415,6 @@ Two RTX 5070 Ti 16 GB, two EPYC 7452, 512 GB DDR4, one request at a time (`TP=2`
 
 MiMo uses BF16 KV with Yuzuri on and FP8 KV with `--swa-full-tokens-ratio 0.0657` off.
 The comparison includes the effect of changing KV precision.
-DeepSeek has no baseline row.
 
 | model | experts | setting | pool | hot slots | decode | 35K prefill | 131K prefill | long decode | NLL |
 |---|---|---|---|---|---|---|---|---|---|
@@ -435,8 +434,6 @@ DeepSeek has no baseline row.
 | | | off | 637,143 | 1 a layer | 27.3 tok/s | 95 tok/s | 94 tok/s | 22.0 tok/s | 1.2334 |
 | GLM-5.3-Flash | NVFP4, FP8 dense | on | 1,048,576 | none | 25.2 tok/s | 2,090 tok/s | 2,259 tok/s | 25.3 tok/s | 1.0752 |
 | | | off | 610,560 | none | 24.5 tok/s | 94 tok/s | 94 tok/s | 23.7 tok/s | 1.0752 |
-| DeepSeek-V4.1-Flash (1214) | MXFP4, bf16 dense (p12) | on | 1,048,576 | 919 (22–23 a layer) | 60.0 tok/s | 3,497 tok/s | 3,841 tok/s | 42.7 tok/s | 0.6972 |
-| DeepSeek-V4.1-Flash (1214) | GGUF IQ2_XXS-Engram-Q3_K | on | 1,048,576 | 1,025 (25–26 a layer) | 74.6 tok/s | 2,536 tok/s | 2,132 tok/s | 51.2 tok/s | 0.9329 |
 | NemoChonk-Nano-95B-A7B-Preview | MXFP4 (non-gated), MXFP8/bf16 dense (p12) | on | 1,048,576 | dynamic (`hot=0`) | 115.0 tok/s | 4,126 tok/s | 4,102 tok/s | 85.5 tok/s | 1.5279 |
 
 ### TP=1 comparison
@@ -459,10 +456,6 @@ Their rates cover different prompt lengths from the corresponding on rows.
 | | bf16 | off | 262,144 | 3 a layer | 36.2 tok/s | 227 tok/s | 223 tok/s | 32.2 tok/s | 1.7755 |
 | Gemma 4 26B-A4B | bf16 (p12+P12B) | on | 262,144 | 747 (24–25 a layer) | 74.9 tok/s | 3,395 tok/s | 1,508 tok/s | 31.0 tok/s | 10.1504 |
 | | bf16 | off | 31,762 | 1 a layer | 28.5 tok/s | 132 tok/s (30,762 tokens) | does not fit the pool | | 10.1983 |
-| DeepSeek-V4.1-Flash (1214) | GGUF IQ2_XXS-Engram-Q3_K (PCIe Hybrid, 512 GB) | on | 1,048,576 | 976 (24–25 a layer) | 50.1 tok/s | 1,522 tok/s | 1,722 tok/s | 32.2 tok/s | 0.9284 |
-| DeepSeek-V4.1-Flash (1214) | GGUF IQ2_XXS-Engram-Q3_K (1-socket 256 GB) | on | 1,048,576 | 984 (24–25 a layer) | 50.6 tok/s | 1,569 tok/s | 1,825 tok/s | 32.3 tok/s | 0.9284 |
-| DeepSeek-V4.1-Flash (1214) | GGUF IQ2_XXS-Engram-Q3_K (1-socket 64 GB cgroup) | on | 1,048,576 | 984 (24–25 a layer) | 26.7 tok/s | 1,473 tok/s | 1,696 tok/s | 14.8 tok/s | 0.9288 |
-| DeepSeek-V4.1-Flash (1214) | MXFP4, bf16 dense (p12, 1-socket 256 GB) | on | 1,048,576 | 280 (7–7 a layer) | 27.6 tok/s | 1,088 tok/s | 1,302 tok/s | 18.7 tok/s | 0.6947 |
 | NemoChonk-Nano-95B-A7B-Preview | MXFP4 (non-gated), MXFP8/bf16 dense (p12) | on | 1,048,576 | dynamic (`hot=0`) | 78.4 tok/s | 3,179 tok/s | 2,773 tok/s | 61.4 tok/s | 1.5338 |
 
 Long prompts reclaim GPU memory from hot slots.
