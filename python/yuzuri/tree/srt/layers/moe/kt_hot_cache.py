@@ -325,22 +325,22 @@ class HotCache:
         if self.is_mxfp4_ng:
             from sglang.srt.layers.moe import kt_stream_prefill_mxfp4_ng as _ng
             inst = _ng.get_or_init(self.kt_methods[layer_idx], layer)
-            bank = inst.host_banks[layer_idx]
-            w1, w1s, w2, w2s = bank.w1[logical], bank.w1s[logical], bank.w2[logical], bank.w2s[logical]
-            layer.w13_weight.data[slot].copy_(w1, non_blocking=True)
-            layer.w13_weight_scale_inv.data[slot].copy_(w1s, non_blocking=True)
-            layer.w2_weight.data[slot].copy_(w2, non_blocking=True)
-            layer.w2_weight_scale_inv.data[slot].copy_(w2s, non_blocking=True)
-            for p, src in (
-                (layer.w13_weight, w1),
-                (layer.w13_weight_scale_inv, w1s),
-                (layer.w2_weight, w2),
-                (layer.w2_weight_scale_inv, w2s),
-            ):
-                m = self._mirror(layer_idx, p)
-                if m is not None:
-                    m[slot].copy_(src)
-            self.bytes += w1.numel() + w1s.numel() + w2.numel() + w2s.numel()
+            mirrors = (
+                self._mirror(layer_idx, layer.w13_weight),
+                self._mirror(layer_idx, layer.w13_weight_scale_inv),
+                self._mirror(layer_idx, layer.w2_weight),
+                self._mirror(layer_idx, layer.w2_weight_scale_inv),
+            )
+            self.bytes += inst.copy_expert_to_gpu(
+                layer_idx,
+                logical,
+                layer.w13_weight.data[slot],
+                layer.w13_weight_scale_inv.data[slot],
+                layer.w2_weight.data[slot],
+                layer.w2_weight_scale_inv.data[slot],
+                mirrors=mirrors,
+                mirror_slot=slot,
+            )
             return
         N = method.N
         w13, w2 = layer.w13_qweight.data, layer.w2_qweight.data

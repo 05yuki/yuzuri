@@ -1074,11 +1074,14 @@ def _mxfp4_ng_load(L: _Layer, e: int, dst) -> None:
     from sglang.srt.layers.moe import kt_stream_prefill_mxfp4_ng as _ng
 
     inst = _ng.get_or_init(L.wrapper, L.layer)
-    bank = inst.host_banks[L.layer_idx]
-    dst[("w13", False)].view(torch.uint8).copy_(bank.w1[e], non_blocking=True)
-    dst[("w13", True)].view(torch.uint8).copy_(bank.w1s[e], non_blocking=True)
-    dst[("w2", False)].view(torch.uint8).copy_(bank.w2[e], non_blocking=True)
-    dst[("w2", True)].view(torch.uint8).copy_(bank.w2s[e], non_blocking=True)
+    inst.copy_expert_to_gpu(
+        L.layer_idx,
+        e,
+        dst[("w13", False)],
+        dst[("w13", True)],
+        dst[("w2", False)],
+        dst[("w2", True)],
+    )
 
 
 _NV_PER_EXPERT = ("w13_weight_scale_2", "w2_weight_scale_2", "g1_alphas", "g1_alphas_up", "g2_alphas")

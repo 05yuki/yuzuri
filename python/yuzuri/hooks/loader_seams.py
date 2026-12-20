@@ -205,7 +205,6 @@ def _install(m):
             from sglang.srt.layers.moe import kt_lend
 
             _live_size_expert_cache()
-            got = orig(model, target_device)
             if os.environ.get("SGLANG_EMBED_ON_HOST", "0") == "1":
                 from sglang.srt.layers.host_embedding import move_embedding_to_host
                 from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
@@ -214,8 +213,15 @@ def _install(m):
                     if name.endswith("embed_tokens") and type(mod) is VocabParallelEmbedding:
                         nb = move_embedding_to_host(mod)
                         logger.info("token embedding %s on host: %.1f MiB moved to pinned host memory", name, nb / 2**20)
+            from sglang.srt.layers import mm_on_demand
+            b_mm = mm_on_demand.install(model)
+            if b_mm:
+                logger.info("multimodal encoder on demand (early): %.1f MiB moved to pinned host memory", b_mm / 2**20)
+            got = orig(model, target_device)
             kt_lend.after_load()
             kt_lend.return_loose_segments(model)
+            from yuzuri.hooks import p12_linear
+            p12_linear.restore_deferred_spills(model)
             kt_lend.say_host_nodes()
             return got
 

@@ -14,7 +14,7 @@ _STATE = {}  # id(model) -> {"parts": [part], "depth": int}
 
 
 def _nbytes(mod) -> int:
-    return sum(p.numel() * p.element_size() for p in mod.parameters() if p.is_cuda)
+    return sum(p.numel() * p.element_size() for p in mod.parameters() if p.numel() > 0)
 
 
 def _encoder_modules(model):
@@ -78,22 +78,36 @@ def install(model) -> int:
     parts, total = [], 0
     for mod in _candidates(model):
         store = []
+        dev = None
+        for sub in mod.modules():
+            sp = getattr(sub, "_p12_cpu_spill", None)
+            if sp is not None:
+                if dev is None:
+                    dev = sp
+                sub._p12_cpu_spill = None
         for p in mod.parameters():
-            if not p.is_cuda or p.numel() == 0:
+            if p.numel() == 0:
                 continue
-            try:
-                from sglang.srt.layers.moe import kt_pinned
-                host = kt_pinned.empty(p.shape, p.dtype)
-            except ImportError:
-                host = torch.empty(p.shape, dtype=p.dtype, pin_memory=True)
+            if p.is_cuda and dev is None:
+                dev = p.device
+            if not p.is_cuda and dev is None:
+                dev = torch.device("cuda", torch.cuda.current_device())
+            if os.environ.get("KT_MM_ON_DEMAND_PIN") == "1":
+                try:
+                    from sglang.srt.layers.moe import kt_pinned
+                    host = kt_pinned.empty(p.shape, p.dtype)
+                except ImportError:
+                    host = torch.empty(p.shape, dtype=p.dtype, pin_memory=True)
+            else:
+                host = torch.empty(p.shape, dtype=p.dtype)
             host.copy_(p.data)
             store.append((p, host))
         if not store:
             continue
         part = {"mod": mod, "store": store, "resident": False, "pinned": False,
-                "bytes": sum(h.numel() * h.element_size() for _, h in store), "dev": store[0][0].device}
+                "bytes": sum(h.numel() * h.element_size() for _, h in store), "dev": dev}
         for p, _ in store:
-            p.data = torch.empty(0, dtype=p.dtype, device=p.device)
+            p.data = torch.empty(0, dtype=p.dtype, device=dev)
         mod.register_forward_pre_hook(lambda m, args, _part=part, _model=model: _guard(_model, _part))
         parts.append(part)
         total += part["bytes"]
@@ -176,6 +190,7 @@ def on_gpu(model):
     if not st:
         yield
         return
+    parked_devs = []
     if st["depth"] == 0:
         try:
             from sglang.srt.layers.moe import kt_kv_prefill_lend
@@ -184,6 +199,26 @@ def on_gpu(model):
         except Exception:
             pass
         _make_room(st["parts"])
+        # If VRAM is still short for encoder weights + activations, temporarily park
+        # kt_lend decoder spans while the encoder runs and restore them right after.
+        need_by_dev = {}
+        for part in st["parts"]:
+            if not part["resident"]:
+                d = torch.device(part["dev"])
+                need_by_dev[d] = need_by_dev.get(d, 0) + part["bytes"]
+        if need_by_dev:
+            try:
+                from sglang.srt.layers.moe import kt_lend
+            except ImportError:
+                kt_lend = None
+            if kt_lend is not None and hasattr(kt_lend, "park_out"):
+                for d, nb in need_by_dev.items():
+                    torch.cuda.empty_cache()
+                    free_b, _ = torch.cuda.mem_get_info(d)
+                    if free_b < nb + (256 << 20):
+                        if kt_lend.park_out(d):
+                            parked_devs.append(d)
+                            torch.cuda.empty_cache()
         for part in st["parts"]:
             _bring(part)
     st["depth"] += 1
@@ -194,6 +229,11 @@ def on_gpu(model):
         if st["depth"] == 0:
             for part in st["parts"]:
                 _drop(part)
+            if parked_devs:
+                torch.cuda.empty_cache()
+                from sglang.srt.layers.moe import kt_lend
+                for d in parked_devs:
+                    kt_lend.park_back(d)
 
 
 def call(func, items):

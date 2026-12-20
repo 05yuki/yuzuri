@@ -6,7 +6,7 @@ The launcher sets what a run needs. A variable here is a switch for a measuremen
 
 Default is the value the code falls back to. A dash means the code only checks whether it is set, or takes the default from elsewhere.
 
-345 names.
+350 names.
 
 ## KT_
 
@@ -85,6 +85,7 @@ Default is the value the code falls back to. A dash means the code only checks w
 | `KT_GPU_STREAM_MMQ` | `"0"` | kt_stream_prefill.py |
 | `KT_GPU_STREAM_MMQ_ROUTES` | `"8192"` | kt_stream_prefill.py |
 | `KT_GPU_STREAM_NOMOE` | - | kt_stream_prefill.py |
+| `KT_GPU_STREAM_PIN_MODE` | `"bounce" / PIN_MODE` | kt_kv_vmm.py, kt_stream_prefill_mxfp4_ng.py |
 | `KT_GPU_STREAM_PIN_SERIAL` | `"0"` | kt_stream_prefill.py |
 | `KT_GPU_STREAM_PREFILL` | `"0"` | kt_stream_threshold.py |
 | `KT_GPU_STREAM_PROFILE` | `"0"` | kt_stream_prefill.py |
@@ -107,6 +108,7 @@ Default is the value the code falls back to. A dash means the code only checks w
 | `KT_HC_MIX_FP8` | `"0"` | hc_mix_m1.py, p12_linear.py |
 | `KT_HC_MIX_M1` | `"1"` | hc_mix_m1.py |
 | `KT_HC_MIX_M1_SPLIT_K` | `"8"` | hc_mix_m1.py |
+| `KT_HOST_EMBED_PIN` | - | host_embedding.py |
 | `KT_HOST_KV` | `"1"` | kv_pool_seams.py |
 | `KT_HOST_KV_DEBUG` | - | kt_kv_vmm.py, kv_pool_seams.py |
 | `KT_HOST_KV_HEADROOM_TOKENS` | `"8192"` | kt_kv_vmm.py |
@@ -203,11 +205,13 @@ Default is the value the code falls back to. A dash means the code only checks w
 | `KT_MAMBA_SLOT_OFFLOAD` | `"1"` | mamba_slot_offload.py |
 | `KT_MHC_DECODE` | `"1"` | mhc_decode.py |
 | `KT_MMQ_ADD_ORDER` | `"1"` | kt_stream_prefill.py |
+| `KT_MM_ON_DEMAND_PIN` | - | mm_on_demand.py |
 | `KT_MTP_GGUF` | - | moe_layer_kt_methods.py |
 | `KT_MTP_MMQ_CHUNK` | `"2048"` | kt_gguf_draft.py |
 | `KT_MULTI_GRAPH_IDLE_STEPS` | `"128"` | multi_graph_offload.py |
 | `KT_MULTI_GRAPH_OFFLOAD` | `"1"` | multi_graph_offload.py |
 | `KT_MXFP4_EXPERT_CACHE_GIB` | `"0"` | kt_stream_prefill.py |
+| `KT_MXFP4_NG_COPY_WORKERS` | `""` | kt_stream_prefill_mxfp4_ng.py |
 | `KT_MXFP4_STREAM_PIECE_KIB` | `"1024"` | kt_stream_prefill.py |
 | `KT_MXFP4_STREAM_READERS` | `"8"` | kt_stream_prefill.py |
 | `KT_MXFP4_STREAM_REPORT` | `"40"` | kt_stream_prefill.py |
@@ -351,6 +355,7 @@ Default is the value the code falls back to. A dash means the code only checks w
 | `YUZURI_MEMT` | - | memt.py |
 | `YUZURI_P12` | `"1"` | p12_runtime.py, serve.py |
 | `YUZURI_P12_LIB` | - | p12_runtime.py |
+| `YUZURI_P12_TILE_MB` | `"16"` | p12_runtime.py |
 | `YUZURI_PACKAGE` | `"0"` | _boot.py, check-hooks.py |
 | `YUZURI_PARK` | - | kt_park.py, lora_kt.py, park.py, serve.py |
 | `YUZURI_PARK_LIST` | - | kt_park.py |

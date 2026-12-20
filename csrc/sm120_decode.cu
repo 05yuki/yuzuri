@@ -1183,3 +1183,72 @@ extern "C" int launch_mxfp4_ng_gather_dma(
     }
     return (int)cudaGetLastError();
 }
+
+// ============================================================================
+// 10. Deterministic fused weighted scatter-add (BF16 -> FP32) for streamed MoE
+// ============================================================================
+__global__ void weighted_add_routes_bf16_to_fp32_kernel(
+    float* __restrict__ out_fp32,
+    const __nv_bfloat16* __restrict__ y,
+    const int64_t* __restrict__ tok_sorted,
+    const int64_t* __restrict__ orig_idx,
+    const float* __restrict__ weights,
+    int64_t M,
+    int H)
+{
+    int64_t i = (int64_t)blockIdx.x;
+    if (i >= M) return;
+    int64_t tok = tok_sorted[i];
+    if (i > 0 && tok_sorted[i - 1] == tok) return;
+
+    int h2 = ((int)blockIdx.y * blockDim.x + (int)threadIdx.x) * 2;
+    if (h2 >= H) return;
+
+    if (h2 + 1 < H) {
+        float2 cur = *reinterpret_cast<const float2*>(out_fp32 + tok * (int64_t)H + h2);
+        int64_t j = i;
+        do {
+            int64_t r = orig_idx[j];
+            float w = weights[r];
+            __nv_bfloat162 v = *reinterpret_cast<const __nv_bfloat162*>(y + r * (int64_t)H + h2);
+            cur.x += __bfloat162float(v.x) * w;
+            cur.y += __bfloat162float(v.y) * w;
+            ++j;
+        } while (j < M && tok_sorted[j] == tok);
+        *reinterpret_cast<float2*>(out_fp32 + tok * (int64_t)H + h2) = cur;
+    } else {
+        float cur = out_fp32[tok * (int64_t)H + h2];
+        int64_t j = i;
+        do {
+            int64_t r = orig_idx[j];
+            cur += __bfloat162float(y[r * (int64_t)H + h2]) * weights[r];
+            ++j;
+        } while (j < M && tok_sorted[j] == tok);
+        out_fp32[tok * (int64_t)H + h2] = cur;
+    }
+}
+
+extern "C" int launch_weighted_add_routes_bf16_to_fp32(
+    void* out_fp32,
+    const void* y_bf16,
+    const void* tok_sorted,
+    const void* orig_idx,
+    const void* weights_fp32,
+    int64_t M,
+    int H,
+    void* stream_ptr)
+{
+    if (M <= 0 || H <= 0) return 0;
+    int n_pairs = (H + 1) >> 1;
+    int threads = (n_pairs < 256) ? n_pairs : 256;
+    dim3 grid((unsigned int)M, (unsigned int)((n_pairs + threads - 1) / threads), 1);
+    weighted_add_routes_bf16_to_fp32_kernel<<<grid, threads, 0, (cudaStream_t)stream_ptr>>>(
+        (float*)out_fp32,
+        (const __nv_bfloat16*)y_bf16,
+        (const int64_t*)tok_sorted,
+        (const int64_t*)orig_idx,
+        (const float*)weights_fp32,
+        M,
+        H);
+    return (int)cudaGetLastError();
+}

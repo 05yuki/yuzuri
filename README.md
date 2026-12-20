@@ -28,6 +28,7 @@ We measured NemoChonk-Nano-95B-A7B-Preview (95.2B-A7B) with dynamic KV-lent hot 
 | Gemma 4 26B-A4B | bf16 (p12+P12B) | 262,144 | 115.6 | 5,693 | 2,530 | 42.5 |
 | GLM-5.3-Flash | NVFP4, FP8 dense | 1,048,576 | 24.6 | 2,106 | 1,612 | 24.8 |
 | NemoChonk-Nano-95B-A7B-Preview | MXFP4 (non-gated), MXFP8/bf16 dense (p12) | 1,048,576 | 115.0 | 4,126 | 4,102 | 85.5 |
+| NemoChonk-Flash-422B-A24B-Preview | MXFP4 (non-gated), bf16 dense (p12, bounce) | 1,048,576 | 23.6 | 912 | — | 23.4 |
 
 ### TP=1
 

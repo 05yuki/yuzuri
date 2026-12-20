@@ -198,11 +198,15 @@ def _install(m):
     min_elems = int(os.environ.get("SGLANG_P12_MIN_ELEMS", "131072") or 131072)
 
     def _pack_layer(layer: nn.Module) -> None:
+        spill_dev = getattr(layer, "_p12_cpu_spill", None)
+        w = getattr(layer, "weight", None)
+        if spill_dev is not None and isinstance(w, torch.Tensor) and not w.is_cuda:
+            w.data = w.data.to(spill_dev)
+            layer._p12_cpu_spill = None
         if not _enabled():
             return
         if getattr(layer, "_p12_packed", False):
             return
-        w = getattr(layer, "weight", None)
         if w is None or not isinstance(w, torch.Tensor):
             return
         if not w.is_cuda or w.dtype != torch.bfloat16 or w.dim() != 2:
@@ -277,6 +281,40 @@ def _install(m):
             return orig(self, layer, x, bias)
         return apply
 
+    def _make_create(orig):
+        def create_weights(
+            self,
+            layer,
+            input_size_per_partition,
+            output_partition_sizes,
+            input_size,
+            output_size,
+            params_dtype,
+            **extra_weight_attrs,
+        ):
+            if _enabled() and params_dtype == torch.bfloat16 and torch.cuda.is_available():
+                def_dev = torch.get_default_device()
+                if def_dev.type == "cuda":
+                    need = int(sum(output_partition_sizes)) * int(input_size_per_partition) * 2
+                    free_b, _ = torch.cuda.mem_get_info(def_dev)
+                    if free_b < need + (4096 << 20):
+                        with torch.device("cpu"):
+                            got = orig(
+                                self, layer, input_size_per_partition, output_partition_sizes,
+                                input_size, output_size, params_dtype, **extra_weight_attrs,
+                            )
+                        layer._p12_cpu_spill = def_dev
+                        return got
+            return orig(
+                self, layer, input_size_per_partition, output_partition_sizes,
+                input_size, output_size, params_dtype, **extra_weight_attrs,
+            )
+        return create_weights
+
+    wrap(cls, "create_weights", [
+        "self", "layer", "input_size_per_partition", "output_partition_sizes",
+        "input_size", "output_size", "params_dtype", "...",
+    ], _make_create)
     wrap(cls, "process_weights_after_loading", ["self", "layer"], _make_process)
     wrap(cls, "apply", ["self", "layer", "x", "bias"], _make_apply)
 
@@ -465,7 +503,7 @@ def _pack_lm_head(model) -> None:
     lp = getattr(model, "logits_processor", None)
     if lp is not None and (getattr(lp, "use_fp32_lm_head", False) or getattr(lp, "use_fp32_lm_head_output", False)):
         return
-    lm_head = getattr(model, "lm_head", None)
+    lm_head = getattr(model, "lm_head", None) or getattr(getattr(model, "language_model", None), "lm_head", None)
     if lm_head is None:
         return
     if getattr(lm_head, "_p12_packed", False):
@@ -960,16 +998,69 @@ def _install_logits(m):
     wrap(cls, "_compute_lm_head", ["self", "hidden_states", "lm_head", "embedding_bias", "out"], _make_compute)
 
 
+def _restore_cpu_spill(module, force=False):
+    spill_dev = getattr(module, "_p12_cpu_spill", None)
+    if spill_dev is None:
+        return True
+    import torch
+
+    w = getattr(module, "weight", None)
+    if isinstance(w, torch.Tensor) and not w.is_cuda:
+        torch.cuda.empty_cache()
+        if not force:
+            free_b, _ = torch.cuda.mem_get_info(spill_dev)
+            if free_b < w.numel() * w.element_size() + (64 << 20):
+                return False
+        w.data = w.data.to(spill_dev)
+    module._p12_cpu_spill = None
+    return True
+
+
+def restore_deferred_spills(model):
+    restored = 0
+    _MODEL[0] = model
+    try:
+        for mod in model.modules():
+            if getattr(mod, "_p12_cpu_spill", None) is not None:
+                _restore_cpu_spill(mod, force=True)
+                qm = getattr(mod, "quant_method", None)
+                if qm is not None:
+                    qm.process_weights_after_loading(mod)
+                restored += 1
+        if restored:
+            _pack_lm_head(model)
+    finally:
+        _MODEL[0] = None
+    return restored
+
+
 def _install_loader(m):
     L = getattr(m, "DefaultModelLoader", None)
     if L is None:
         return
 
+    def _make_with_quant(orig):
+        def _modules_with_quant_method(model):
+            for module, quant_method in orig(model):
+                # Move construct-spilled BF16 weights to GPU *before* device_loading_context
+                # enters, so unpacked layers are not bounced back to CPU on context exit.
+                # If VRAM is too tight (e.g. before kt_lend.after_load reclaims dead holes),
+                # skip yielding so device_loading_context does not stage it prematurely;
+                # restore_deferred_spills() handles it right after kt_lend.after_load().
+                if not _restore_cpu_spill(module, force=False):
+                    continue
+                yield module, quant_method
+
+        return _modules_with_quant_method
+
     def _make_postprocess(orig):
         def postprocess_weights(model, target_device):
             _MODEL[0] = model
             try:
+                _pack_lm_head(model)
                 got = orig(model, target_device)
+                for mod in model.modules():
+                    _restore_cpu_spill(mod, force=False)
                 _pack_extra_modules(model)
                 _pack_lm_head(model)
             finally:
@@ -978,6 +1069,8 @@ def _install_loader(m):
 
         return postprocess_weights
 
+    if hasattr(m, "_modules_with_quant_method"):
+        wrap(m, "_modules_with_quant_method", ["model"], _make_with_quant)
     wrap(L, "postprocess_weights", ["model", "target_device"], _make_postprocess)
 
 

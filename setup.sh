@@ -88,6 +88,7 @@ for name in sorted(_patched.MODULES):
   p12_src1="${p12_core_dir:+$p12_core_dir/csrc/p12_v2.cu}"
   p12_src2="${p12_core_dir:+$p12_core_dir/csrc/p12_moe.cu}"
   p12_src3="$here/python/yuzuri/csrc/p12_hot_arena.cu"
+  p12_kv_src="$here/python/yuzuri/csrc/p12_kv.cu"
   p12_src4="${p12_core_dir:+$p12_core_dir/csrc/p12_lora.cu}"
   p12_lib="$here/python/yuzuri/tree/srt/layers/quantization/libyuzuri_p12.so"
   if [[ -n "$p12_src1" && -f "$p12_src1" && -f "$p12_src2" && -f "$p12_src3" && -f "$p12_src4" ]] && \

@@ -56,6 +56,31 @@
 #define MAX_DEV 16
 #define MAX_ALLOCS 4096
 
+#include <dlfcn.h>
+#include <string.h>
+typedef int (*p12_kv_pack_fn)(const void*, void*, void*, void*, uint32_t, size_t, void*);
+typedef int (*p12_kv_unpack_fn)(const void*, const void*, void*, size_t, void*);
+static p12_kv_pack_fn g_p12_pack = NULL;
+static p12_kv_unpack_fn g_p12_unpack = NULL;
+static int g_p12_init = 0;
+
+static int p12_kv_available(void) {
+  if (!g_p12_init) {
+    g_p12_init = 1;
+    const char* off = getenv("YUZURI_P12_KV");
+    if (off && strcmp(off, "0") == 0) return 0;
+    const char* path = getenv("YUZURI_P12_KV_LIB");
+    void* dl = NULL;
+    if (path && *path) dl = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    if (!dl) dl = dlopen("libyuzuri_p12_kv.so", RTLD_NOW | RTLD_LOCAL);
+    if (dl) {
+      g_p12_pack = (p12_kv_pack_fn)dlsym(dl, "p12_kv_pack_bf16");
+      g_p12_unpack = (p12_kv_unpack_fn)dlsym(dl, "p12_kv_unpack_bf16");
+    }
+  }
+  return (g_p12_pack != NULL && g_p12_unpack != NULL);
+}
+
 typedef struct {
   CUdeviceptr va;
   size_t size;  // reserved and mapped size, a multiple of chunk

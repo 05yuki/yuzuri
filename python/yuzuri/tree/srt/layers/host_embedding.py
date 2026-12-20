@@ -6,6 +6,7 @@ table's VRAM goes to what needs it. Values are copied, not computed: the output 
 GPU table's. Out-of-shard rows are zero, as _embed_local_shard gives, and the caller's
 all-reduce is unchanged. Graph capture works: the host pointer does not move.
 """
+import os
 import types
 
 import torch
@@ -145,11 +146,14 @@ def move_embedding_to_host(embed) -> int:
     if qw is not None and qw.is_cuda and qw.dtype == torch.uint8 and qw.dim() == 2 and qw.numel() > 0:
         qt = getattr(getattr(embed, "qweight_type", None), "weight_type", None)
         if qt is not None:
-            try:
-                from sglang.srt.layers.moe import kt_pinned
-                host = kt_pinned.empty(qw.shape, qw.dtype)
-            except ImportError:
-                host = torch.empty(qw.shape, dtype=qw.dtype, pin_memory=True)
+            if os.environ.get("KT_HOST_EMBED_PIN") == "1":
+                try:
+                    from sglang.srt.layers.moe import kt_pinned
+                    host = kt_pinned.empty(qw.shape, qw.dtype)
+                except ImportError:
+                    host = torch.empty(qw.shape, dtype=qw.dtype, pin_memory=True)
+            else:
+                host = torch.empty(qw.shape, dtype=qw.dtype)
             host.copy_(qw.data)
             torch.cuda.synchronize()
             qw.data = host
@@ -163,11 +167,14 @@ def move_embedding_to_host(embed) -> int:
     w = embed.weight
     if not w.is_cuda or w.dtype != torch.bfloat16 or w.numel() == 0:
         return 0
-    try:
-        from sglang.srt.layers.moe import kt_pinned
-        host = kt_pinned.empty(w.shape, w.dtype)
-    except ImportError:
-        host = torch.empty(w.shape, dtype=w.dtype, pin_memory=True)
+    if os.environ.get("KT_HOST_EMBED_PIN") == "1":
+        try:
+            from sglang.srt.layers.moe import kt_pinned
+            host = kt_pinned.empty(w.shape, w.dtype)
+        except ImportError:
+            host = torch.empty(w.shape, dtype=w.dtype, pin_memory=True)
+    else:
+        host = torch.empty(w.shape, dtype=w.dtype)
     host.copy_(w.data)
     torch.cuda.synchronize()
     w.data = host

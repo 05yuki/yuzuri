@@ -394,10 +394,12 @@ def linear_forward(
             )
             out = F.linear(x2, w, bias)
     else:
-        if rows > 32768:
-            # Chunk huge projections (e.g. lm_head) so peak temp VRAM stays <= ~80 MiB
+        # Cap temporary unpacked weight buffer to <= 16 MiB via row-tiling so tight-VRAM
+        # regimes (e.g. 16 GiB cards with BF16 KV) never spike 100+ MiB on wide projections.
+        max_tile_bytes = int(os.environ.get("YUZURI_P12_TILE_MB", "16") or 16) * 1024 * 1024
+        if rows * cols * 2 > max_tile_bytes:
             out = torch.empty((m, rows), dtype=x2.dtype, device=dev)
-            chunk_r = 16384
+            chunk_r = max(256, min(rows, ((max_tile_bytes // max(cols * 2, 1)) // 128) * 128 or 256))
             w_buf = torch.empty((chunk_r, cols), dtype=x2.dtype, device=dev)
             unpack_fn = lib.unpack_bf16_u16 if is_bf16 else lib.unpack_h16
             for r0 in range(0, rows, chunk_r):

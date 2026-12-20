@@ -940,7 +940,9 @@ def _node_usable(node: int) -> int:
 
 
 def _host_tensor(shape, dtype, index: int) -> torch.Tensor:
-    _drop_model_cache()
+    _bounce_pin = (os.environ.get("KT_GPU_STREAM_PIN_MODE", "bounce") or "bounce").strip().lower() != "full"
+    if not _bounce_pin:
+        _drop_model_cache()
     _place_sig()
     lib = _load()
     lib.kv_vmm_place_range.restype = ctypes.c_longlong
@@ -962,6 +964,10 @@ def _host_tensor(shape, dtype, index: int) -> torch.Tensor:
         left = [n for n in order if n not in failed]
         usable = {n: _node_usable(n) for n in left}
         fit = [n for n in left if usable[n] >= size]
+        if _bounce_pin and not fit and not HOST.get("dropped"):
+            _drop_model_cache()
+            usable = {n: _node_usable(n) for n in left}
+            fit = [n for n in left if usable[n] >= size]
         node = fit[0] if fit else max(left, key=lambda n: usable[n])
         if now.get(index, order[0]) != node or (not fit and not HOST.get("into_reserve")):
             why = (f"keeps {NODE_RESERVE >> 30} GiB free" if fit else
