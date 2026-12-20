@@ -786,8 +786,19 @@ def main():
         plan_note = f"prefill lend at chunk {chunk}, no plan"
         calibrate = False
         warm = False
+    _forced_numa = None
+    for _item in (a.env or []):
+        if _item.startswith("KT_NUMA_NODES="):
+            _raw = _item.split("=", 1)[1].strip()
+            if _raw:
+                _forced_numa = [int(x) for x in _raw.split(",") if x.strip()]
+    if _forced_numa:
+        pools = len(_forced_numa)
+        _numa_arg = " ".join(str(_forced_numa[i % len(_forced_numa)]) for i in range(tp))
+    else:
+        _numa_arg = " ".join(str(g["numa_node"]) for g in ranks)
     vals = {"config_dir": a.config_dir, "experts_dir": experts_dir, "draft_dir": a.draft_dir or "", "port": a.port, "host": a.host, "tp": tp,
-            "numa_nodes": " ".join(str(g["numa_node"]) for g in ranks), "context": context, "context_length": context_length,
+            "numa_nodes": _numa_arg, "context": context, "context_length": context_length,
             "mem_fraction": mem_fraction,
             "kv_cache_dtype": "fp8_e4m3" if kv_dtype == "fp8" else "bfloat16", "mamba_slots": mamba_slots, "hot": hot,
             "threads": threads, "pools": pools, "chunk": chunk, "cache_dir": a.cache_dir, "key": key,

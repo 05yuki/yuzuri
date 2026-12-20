@@ -174,7 +174,8 @@ def plan(host, model, a):
     own_rank = (host_reserve_gb + a.host_extra_gb) * GiB / max(1, len(rank_nodes))
 
     def node_room(x):
-        return 0.9 * x["mem_total"] - x.get("mem_held", x.get("mem_kernel", 0)) - x.get("watermark_high", 0)
+        frac = 1.0 if a.host_reserve_gb is not None else 0.9
+        return frac * x["mem_total"] - x.get("mem_held", x.get("mem_kernel", 0)) - x.get("watermark_high", 0)
 
     def node_need(ps):
         on = [q["node"] for q in ps]
@@ -273,7 +274,8 @@ def plan(host, model, a):
     # The server's own share: --host-reserve-gb (dense weights' host copies, pinned streamer buffers, host KV,
     # Python) and what the caller says it adds (--host-extra-gb: HiCache, a model's own tables)
     cache, repack = 0, False
-    if e and not stop and (ram_need + park_host > ram_usable * 0.9 or short(pools)):
+    fit_lim = (ram_usable - own) if a.host_reserve_gb is not None else (ram_usable * 0.9)
+    if e and not stop and (ram_need + park_host > fit_lim or short(pools)):
         # and what no process can fill: the kernel's own memory on those nodes and their zones' high watermarks.
         # A cache sized to the last byte leaves the node at its low watermark with nothing reclaimable (shared and
         # pinned memory, no swap), and the next allocation there is an out-of-memory kill

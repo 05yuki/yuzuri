@@ -152,6 +152,42 @@ def _split_gate(g: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
     return q, k
 
 
+
+def _pad_shared_expert_tensor(name: str, tensor: torch.Tensor, raw_gguf: bool, ggml_type=None) -> torch.Tensor:
+    pad_blk = int(os.environ.get("KT_GGUF_SHARED_PAD_BLOCK", "0") or 0)
+    if pad_blk <= 0 or ".shared_experts." not in name:
+        return tensor
+    try:
+        from sglang.srt.distributed.parallel_state import get_tensor_model_parallel_world_size
+        tp = get_tensor_model_parallel_world_size()
+    except Exception:
+        tp = 1
+    if tp <= 1:
+        return tensor
+    unit = tp * pad_blk
+    if name.endswith((".w1.weight", ".w3.weight", ".w1", ".w3")):
+        rows = tensor.shape[0]
+        if rows % unit != 0:
+            pad_rows = ((rows + unit - 1) // unit) * unit - rows
+            z = torch.zeros((pad_rows, *tensor.shape[1:]), dtype=tensor.dtype)
+            return torch.cat([tensor, z], dim=0)
+    elif name.endswith((".w2.weight", ".w2")):
+        if raw_gguf:
+            blck, ts = gguf.quants.GGML_QUANT_SIZES[ggml_type]
+            cols = (tensor.shape[1] // ts) * blck
+            if cols % unit != 0:
+                pad_cols = ((cols + unit - 1) // unit) * unit - cols
+                pad_bytes = (pad_cols // blck) * ts
+                z = torch.zeros((tensor.shape[0], pad_bytes), dtype=tensor.dtype)
+                return torch.cat([tensor, z], dim=1)
+        else:
+            cols = tensor.shape[1]
+            if cols % unit != 0:
+                pad_cols = ((cols + unit - 1) // unit) * unit - cols
+                z = torch.zeros((tensor.shape[0], pad_cols), dtype=tensor.dtype)
+                return torch.cat([tensor, z], dim=1)
+    return tensor
+
 def gguf_v41_dense_weights(gguf_dir: str, model=None) -> Iterator[Tuple[str, torch.Tensor]]:
     shards = sorted(glob.glob(os.path.join(gguf_dir, "*-000??-of-000??.gguf")))
     if not shards:
@@ -167,10 +203,12 @@ def gguf_v41_dense_weights(gguf_dir: str, model=None) -> Iterator[Tuple[str, tor
                 if t.tensor_type.name in ("F32", "F16", "BF16"):
                     # a GGUF linear whose weight the GGUF keeps unquantized: the bf16 matrix itself, typed BF16
                     # (SGLang's GGUF method multiplies those directly)
+                    bf = _pad_shared_expert_tensor(base, _to_torch(t).to(torch.bfloat16), raw_gguf=False)
                     yield base + ".qweight_type", torch.tensor(30, dtype=torch.uint8)
-                    yield base + ".qweight", _to_torch(t).to(torch.bfloat16)
+                    yield base + ".qweight", bf
                     continue
                 raw = torch.from_numpy(np.asarray(t.data).reshape(-1, np.asarray(t.data).shape[-1]).copy())
+                raw = _pad_shared_expert_tensor(base, raw, raw_gguf=True, ggml_type=t.tensor_type)
                 yield base + ".qweight_type", torch.tensor(int(t.tensor_type), dtype=torch.uint8)
                 yield base + ".qweight", raw
                 continue
@@ -182,6 +220,7 @@ def gguf_v41_dense_weights(gguf_dir: str, model=None) -> Iterator[Tuple[str, tor
                 continue
             if name.endswith("attn.wo_a.weight") and w.dim() == 3:
                 w = w.reshape(-1, w.shape[-1])  # [8, 1024, 4096] -> [8192, 4096]
+            w = _pad_shared_expert_tensor(name, w, raw_gguf=False)
             yield name, w
     if model is not None:
         # (runs once the loader has taken the last tensor) parameters nothing filled: a name map gap

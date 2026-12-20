@@ -299,6 +299,11 @@ def build(config_dir, experts_dir=None, gguf=None, tp=2):
         cmd += ["--max-mamba-cache-size", "{mamba_slots}"]
     env = dict(COMMON_ENV)
     env.update(FORMAT_ENV.get(method, {}))
+    if method == "LLAMAFILE" and tp > 1:
+        # Under TP>1, source=bank pins a full copy of the GGUF per rank (2x RAM) and stalls
+        # kt-lend on NUMA node 0; buffered nvme reads share the OS page cache across ranks.
+        env["KT_GGUF_STREAM_SOURCE"] = "nvme"
+        env["KT_GGUF_STREAM_DIRECT"] = "0"
     if method == "MXFP4" and "F8_E8M0" in why:
         # OCP MXFP4 checkpoints store exact power-of-two E8M0 block scales: kt-kernel keeps 1-byte E8M0
         # arenas directly when built with KT_MXFP4_SCALE_ARENA_E8M0 (ignored safely by older builds)
@@ -325,9 +330,12 @@ def build(config_dir, experts_dir=None, gguf=None, tp=2):
             env["SGLANG_QWEN4_PLE_FILE_SKIP_DEVICE_CHECK"] = "1"
         cut = shared_expert_cut(gguf, tp)
         if cut:
-            # a GGUF block cannot be cut: the shared expert whole on every rank
-            env["SGLANG_SHARED_EXPERT_TP1"] = "1"
-            note += f"; shared expert whole on every rank ({cut[0]}: {cut[1]} inputs over {tp} ranks are not blocks of {cut[2]})"
+            # Pad shared expert intermediate up to a (tp * block)-aligned width with zero blocks
+            # so TP stays sharded across all ranks (bit-exact: SiLU(0)*0 == 0).
+            unit = tp * cut[2]
+            padded = ((cut[1] + unit - 1) // unit) * unit
+            env["KT_GGUF_SHARED_PAD_BLOCK"] = str(cut[2])
+            note += f"; shared expert zero-padded for TP={tp} ({cut[0]}: {cut[1]} -> {padded}, {padded // tp}/rank, block {cut[2]})"
     return {
         "name": os.path.basename(config_dir.rstrip("/")),
         "description": f"auto: {c.get('architecture')}, experts {method} ({why}), stream group {group}{note}",

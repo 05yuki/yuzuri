@@ -342,14 +342,45 @@ class _Eager:
         self.fn()
 
 
-class KTStreamPrefillGGUFBank(_SglDequant, P.KTStreamPrefillGGUF):
-    """The pinned-bank edition (experts in RAM) with the sgl_kernel dequant: KT_GGUF_STREAM_SOURCE=bank."""
+class KTStreamPrefillGGUFBank(_MmqGroup, _SglDequant, P.KTStreamPrefillGGUF):
+    """The pinned-bank edition (experts in RAM) with MMQ (KT_GGUF_STREAM_MMQ=1) or sgl_kernel dequant."""
 
     def __init__(self, method, layer):
         super().__init__(method, layer)
+        self._tl = {}
+        if MMQ_ON:
+            _MmqGroup._mmq_init(self, layer)
         # the experts this rank streams, the NVMe edition's groups
         g = self._groups(method)
         self._bank_range = (g[0][0], g[-1][0] + g[-1][1]) if g else (0, 0)
+
+    def _stage(self, layer_idx: int, gi: int, base: int, n: int, stats):
+        banks = self._bank(layer_idx)
+        part_bytes = self._part_bytes[layer_idx]
+        slot = self.slots[gi % 2]
+        t0 = time.perf_counter()
+        with torch.cuda.stream(self.transfer_stream):
+            if slot.compute_used:
+                self.transfer_stream.wait_event(slot.compute_done)
+            lo = base - getattr(self, "_bank_range", (0, 0))[0]
+            for pi in range(3):
+                pb = part_bytes[pi]
+                slot.raw[pi][:n * pb].view(n, pb).copy_(banks[pi][lo:lo + n], non_blocking=True)
+                if MMQ_ON:  # zero padding tail read past last row by MMQ kernel
+                    slot.raw[pi][n * pb:n * pb + 512].zero_()
+            slot.dma_done.record(self.transfer_stream)
+        stats["dma_enq"] += time.perf_counter() - t0
+
+    @property
+    def accumulates_into(self) -> bool:
+        return MMQ_ON and INTO
+
+    def run(self, method, layer, dispatch_output, physical_ids: torch.Tensor, into=None) -> torch.Tensor:
+        self._into = into if self.accumulates_into else None
+        try:
+            return super().run(method, layer, dispatch_output, physical_ids)
+        finally:
+            self._into = None
 
 
 class KTStreamPrefillGGUFNVMe(_MmqGroup, _SglDequant, P.KTStreamPrefillGGUF):
@@ -723,6 +754,8 @@ class KTStreamPrefillGGUFNVMe(_MmqGroup, _SglDequant, P.KTStreamPrefillGGUF):
 
 # the bank edition streams the same share of the experts as the NVMe edition
 KTStreamPrefillGGUFBank._groups = KTStreamPrefillGGUFNVMe._groups
+KTStreamPrefillGGUFBank._graph_inputs = KTStreamPrefillGGUFNVMe._graph_inputs
+KTStreamPrefillGGUFBank._graph_for = KTStreamPrefillGGUFNVMe._graph_for
 EDITION = os.environ.get("KT_GGUF_STREAM_SOURCE", "nvme")
 _CLASS = KTStreamPrefillGGUFBank if EDITION == "bank" else KTStreamPrefillGGUFNVMe
 _instance = None

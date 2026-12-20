@@ -6,7 +6,7 @@ The launcher sets what a run needs. A variable here is a switch for a measuremen
 
 Default is the value the code falls back to. A dash means the code only checks whether it is set, or takes the default from elsewhere.
 
-350 names.
+351 names.
 
 ## KT_
 
@@ -50,12 +50,13 @@ Default is the value the code falls back to. A dash means the code only checks w
 | `KT_GGUF_MOE_RPW` | `"4"` | kt_gguf_moe_multi.py |
 | `KT_GGUF_PREFETCH_CPUS` | - | kt_hot_cache.py |
 | `KT_GGUF_Q2_NATIVE` | `"1"` | kt_gguf_hot.py |
+| `KT_GGUF_SHARED_PAD_BLOCK` | `"0"` | kt_gguf_dense_v41.py, kt_routed_scale_once.py |
 | `KT_GGUF_STREAM_DIRECT` | `"1"` | kt_stream_prefill_gguf_nvme.py |
 | `KT_GGUF_STREAM_EP` | `"1"` | kt_stream_prefill_gguf.py |
 | `KT_GGUF_STREAM_EP_WEIGHTS` | `""` | kt_stream_prefill_gguf_nvme.py |
 | `KT_GGUF_STREAM_FROM_CACHE` | `"1"` | kt_stream_prefill_gguf_nvme.py |
 | `KT_GGUF_STREAM_INTO` | `"1"` | kt_stream_prefill_gguf_nvme.py |
-| `KT_GGUF_STREAM_MMQ` | `"0"` | kt_stream_prefill_gguf_nvme.py |
+| `KT_GGUF_STREAM_MMQ` | `"0"` | kt_stream_prefill_gguf.py, kt_stream_prefill_gguf_nvme.py |
 | `KT_GGUF_STREAM_MMQ_PROFILE` | `"0"` | kt_stream_prefill_gguf_nvme.py |
 | `KT_GGUF_STREAM_MMQ_ROUTES` | `"8192"` | kt_stream_prefill_gguf_nvme.py |
 | `KT_GGUF_STREAM_MMQ_SORTED` | `"1"` | kt_stream_prefill_gguf_nvme.py |

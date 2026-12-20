@@ -156,7 +156,7 @@ _prealloc = {}
 
 
 def preallocate(layer):
-    if STREAM_THRESHOLD <= 0:
+    if STREAM_THRESHOLD <= 0 or os.environ.get("KT_GGUF_STREAM_MMQ", "0") == "1":
         return
     from sglang.srt.runtime_context import get_server_args
 
