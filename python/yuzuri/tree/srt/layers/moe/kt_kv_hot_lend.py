@@ -223,6 +223,8 @@ STATE = {"k": None, "want": True, "since": 0, "lent_slots": 0, "any_lent": False
          "hooked": False, "calls": 0, "checks": 0}
 
 
+from yuzuri.tree.srt.layers.moe import _kt_hot_policy as policy
+from yuzuri.tree.srt.layers.moe._kt_hot_policy import is_ep as _ep, is_gguf as _is_gguf
 from yuzuri.tree.srt.layers.moe._kt_common import make_logger as _make_logger
 
 _log = _make_logger("kt-kv-hot", timestamp=True)
@@ -990,33 +992,36 @@ def _cost(L: _Layer, k: int) -> int:
     return sum(_span(L, nm, k) for _, nm in L.names) if k > 0 else 0
 
 
+def _release_slots(L: _Layer, keep: int, end: int) -> None:
+    """Release whole chunks past the retained slots, up to the previous mapping."""
+    for _, name in L.names:
+        start, stop = _span(L, name, keep), _span(L, name, end)
+        if stop > start:
+            kt_kv_vmm.release(L.slots[name], start, stop - start)
+
+
 def _plan(budget: int) -> List[int]:
-    """Slots per layer within budget bytes: one slot at a time to the layer with
-    the fewest, while the next one's chunks fit."""
+    """Give each eligible layer one slot per pass, in layer order."""
     ks = [0] * len(LAYERS)
-    spent = 0
-    while True:
-        best = None
+    count = 0
+    for k in range(max((L.x for L in LAYERS), default=0)):
+        blocked = False
         for i, L in enumerate(LAYERS):
-            if ks[i] >= L.x:
+            if L.x <= k:
                 continue
-            if best is None or ks[i] < ks[best]:
-                best = i
-        if best is None or (SLOTS_MAX > 0 and sum(ks) >= SLOTS_MAX):
+            if 0 < SLOTS_MAX <= count:
+                return ks
+            extra = _cost(L, k + 1) - _cost(L, k)
+            if extra > budget:
+                # Peers may fit in mapped chunks, but none can advance to k+2
+                # while a layer is still waiting for its (k+1)th slot.
+                blocked = True
+                continue
+            ks[i] += 1
+            count += 1
+            budget -= extra
+        if blocked:
             break
-        L = LAYERS[best]
-        extra = _cost(L, ks[best] + 1) - _cost(L, ks[best])
-        if spent + extra > budget:
-            # another layer's next slot may still fit in a chunk already mapped
-            cheaper = [i for i, M in enumerate(LAYERS) if ks[i] < M.x and ks[i] == ks[best]
-                       and spent + _cost(M, ks[i] + 1) - _cost(M, ks[i]) <= budget]
-            if not cheaper:
-                break
-            best = cheaper[0]
-            L = LAYERS[best]
-            extra = _cost(L, ks[best] + 1) - _cost(L, ks[best])
-        ks[best] += 1
-        spent += extra
     return ks
 
 
@@ -1045,11 +1050,6 @@ def _world() -> int:
     return get_tp_group().world_size
 
 
-def _ep(L) -> bool:
-    """The slots hold whole experts, this rank's share (kt_gguf_hot.py under KT_GGUF_HOT_EP)."""
-    return bool(getattr(L.method, "ep", False))
-
-
 def _union() -> None:
     """Under EP: utbl from every rank's slot table (an all-reduce, the same forward on every rank), so rank 0's
     CPU skips the routes any rank's slots take."""
@@ -1060,11 +1060,6 @@ def _union() -> None:
     held = (STATE["tbl"] >= 0).to(torch.int32)
     torch.distributed.all_reduce(held, op=torch.distributed.ReduceOp.MAX, group=get_tp_group().device_group)
     STATE["utbl"].copy_(torch.where(held > 0, 0, -1))
-
-
-def _is_gguf(L: _Layer) -> bool:
-    """The slots' method is the GGUF hot method (kt_gguf_hot.py): raw GGUF rows, a reader for more."""
-    return getattr(L.method, "reader", None) is not None and hasattr(L.method, "fill_experts")
 
 
 def _is_mxfp4_ng(L: _Layer) -> bool:
@@ -2518,92 +2513,7 @@ def res_guard() -> None:
         rtbl[L.idx, : L.n] = torch.arange(L.n, device=dev)
 
 
-# -- the period and the bar ---------------------------------------------------------
-# What a round costs and what a swap wins are measured where they happen, in seconds of the decode:
-#   r0  the host time of a round without its loads (counts, scores, the choice);
-#   b   the host time of one swap's load (the copy from the arena);
-#   g   what one route on the CPU adds to a forward: the slope of the forward time against the routes the tables
-#       did not hold, over consecutive windows' differences (a slow drift, the context growing, cancels). It
-#       stands once it is more than twice its standard error away from zero;
-#   q   per forward, the rate the swaps wait for: for each swap half the rate it wins (the wait for a round,
-#       P / 2 forwards on average) plus the new expert's rate (in no table until the next round, P forwards);
-#   T   how long a place keeps an expert: the places over the swaps a forward (their turnover).
-# A score is a rate x half-life / ln 2. A swap of a victim scored v for an expert scored e wins, over the T
-# forwards it lasts, g x ln 2 / half-life x (e x (T - P) - v x T) and costs b:
-#   swap when  e x (1 - P / T) - v > b x half-life / (g x ln 2 x T)    (the bar)
-# and a period P costs r0 / P + g x q x P a forward, least at
-#   P = sqrt(r0 / (g x q))                                             (between 1 and half the half-life)
-# Until g, b and r0 stand on every rank (and where the loads run in the background, GGUF: no b), the period and
-# new > victim x KT_KV_HOT_DYN_HYST stay as they start.
-_LN2 = float(np.log(2.0))
-_DRV = {"period": DYN_EVERY, "since": 0, "t_call": None, "gap_sum": 0.0, "gap_max": 0.0, "gaps": 0, "f": None,
-        "win": None, "last_xy": None, "masks": [], "counted": None,
-        "n": 0, "sxx": 0.0, "sxy": 0.0, "syy": 0.0, "g": None, "g_se": None,
-        "r0": None, "b": None, "q": None, "s": None, "T": None, "bar": None}
-
-
-def _drv_ema(key: str, v: float, period: int) -> None:
-    D = _DRV
-    D[key] = v if D[key] is None else D[key] + (v - D[key]) * (1.0 - 0.5 ** (period / DYN_HALF_LIFE))
-
-
-def _drv_mask(new):
-    """What the tables hold through the window that starts now: the held experts less the ones this round chose
-    (those enter the table a round later)."""
-    M = np.zeros(DYN["scores"].shape, dtype=bool)
-    res = bool(DYN.get("res"))
-    for L in LAYERS:
-        on = [e for e in L.held[: L.k] if e >= 0] + (L.res_now if res else [])
-        if on:
-            M[L.idx, on] = True
-    for i, e in new:
-        M[i, e] = False
-    return M
-
-
-def _drv_counted():
-    C = _DRV["counted"]
-    if C is None or C.shape != DYN["scores"].shape:
-        C = np.zeros(DYN["scores"].shape, dtype=bool)
-        res = bool(DYN.get("res"))
-        for L in LAYERS:
-            C[L.idx, 0 if res else L.n:] = True
-        _DRV["counted"] = C
-    return C
-
-
-def _drv_may(Ls, res, shape):
-    """The experts each of these layers may take into a place: past the resident ones unless the resident rows
-    swap too, and under EP this rank's."""
-    D = _DRV
-    key = (tuple(L.idx for L in Ls), tuple(res), shape)
-    if D.get("may_key") != key:
-        A = np.zeros(shape, dtype=bool)
-        for i, (L, r) in enumerate(zip(Ls, res)):
-            A[i, 0 if r else L.n:] = True
-            if _ep(L):
-                A[i, np.arange(shape[1]) % L.method.world != L.method.rank] = False
-        D["may_key"], D["may"] = key, A
-    return D["may"]
-
-
-def _drv_window(x: float, y: float) -> None:
-    """One window: x routes a forward the tables did not hold, y seconds a forward."""
-    D = _DRV
-    last, D["last_xy"] = D["last_xy"], (x, y)
-    if last is None:
-        return
-    dx, dy = x - last[0], y - last[1]
-    D["n"] += 1
-    D["sxx"] += dx * dx
-    D["sxy"] += dx * dy
-    D["syy"] += dy * dy
-    if D["n"] < 3 or D["sxx"] <= 0:
-        return
-    g = D["sxy"] / D["sxx"]
-    se = (max(D["syy"] - g * D["sxy"], 0.0) / (D["n"] - 1) / D["sxx"]) ** 0.5
-    D["g_se"] = se
-    D["g"] = g if g > 2.0 * se else None
+_DRV = policy.new_driver(DYN_EVERY)
 
 
 def _drv_settle(period: int) -> None:
@@ -2611,16 +2521,7 @@ def _drv_settle(period: int) -> None:
     hold the same experts (a slot another rank lacked leaves its share of that route uncomputed) and their rounds
     fall on the same forward, so the values are the ranks' mean, as whole numbers."""
     D = _DRV
-    g = D["g"]
-    ok = bool(g) and D["r0"] is not None and D["b"] is not None
-    P, T, bar = D["period"], 0, 0
-    if ok:
-        if not _EVERY_ENV:
-            top = max(4, int(DYN_HALF_LIFE / 2))
-            P = top if not D["q"] else int(min(top, max(4, round((D["r0"] / (g * D["q"])) ** 0.5))))
-        places = sum(L.k + (L.n if DYN.get("res") and L.res_t is not None else 0) for L in LAYERS)
-        T = int(min(1 << 30, max(2 * P, places / D["s"]))) if D["s"] else 1 << 30
-        bar = int(D["b"] * DYN_HALF_LIFE / (g * _LN2 * T) * 1e6)
+    ok, P, T, bar = policy.proposal(D, LAYERS, DYN.get("res"), DYN_HALF_LIFE, _EVERY_ENV)
     world = _world()
     if world > 1:
         v = _over_ranks([int(ok), P, T, bar], torch.distributed.ReduceOp.SUM)
@@ -2713,25 +2614,10 @@ def _dyn_round_impl(dev) -> None:
     DYN["calls"] += 1
     D = _DRV
     t_in = time.perf_counter()
-    if D["t_call"] is not None:
-        gap = t_in - D["t_call"]
-        D["gap_sum"] += gap
-        D["gap_max"] = max(D["gap_max"], gap)
-        D["gaps"] += 1
-    D["t_call"] = t_in
-    D["since"] += 1
-    if D["since"] < D["period"]:
+    window = policy.advance(D, t_in, DYN_HALF_LIFE)
+    if window is None:
         return
-    period, D["since"] = D["since"], 0
-    # this window's forward time: none when a prompt or a pause sat in it (one gap far above the others, or the
-    # window far above the ones before)
-    y = D["gap_sum"] / D["gaps"] if D["gaps"] else None
-    if y is not None and (D["gap_max"] > 2.0 * y or (D["f"] is not None and y > 2.0 * D["f"])):
-        y = None
-    if y is not None:
-        _drv_ema("f", y, period)
-    D["gap_sum"], D["gap_max"], D["gaps"] = 0.0, 0.0, 0
-    win, D["win"] = D["win"], (y, period)  # (the counts of a window come a round after its time)
+    period, win = window
     t_load = 0.0
     cur = torch.cuda.current_stream(dev)
     tbl = STATE["tbl"]
@@ -2784,80 +2670,33 @@ def _dyn_round_impl(dev) -> None:
     _ck("counts and scores")
     # the window's routes against what the tables held through it (the mask made two rounds ago: one round for
     # the window to run, one for its counts to come)
+    resident = bool(DYN.get("res"))
+    shape = DYN["scores"].shape
     M = D["masks"].pop(0) if len(D["masks"]) >= 2 else None
     if seen is not None and M is not None and M.shape == seen.shape:
-        C = _drv_counted()
+        C = policy.counted_mask(D, LAYERS, shape, resident)
         hit, every = float(seen[M & C].sum()), float(seen[C].sum())
         DYN["hit"] = DYN.get("hit", 0.0) + hit
         DYN["all"] = DYN.get("all", 0.0) + every
         if win is not None and win[0] is not None:
-            _drv_window((every - hit) / win[1], win[0])
+            policy.observe_window(D, (every - hit) / win[1], win[0])
         else:
             D["last_xy"] = None
     else:
         D["last_xy"] = None
     _ck("hit accounting")
     _drv_settle(period)
-    bar, tilt = D["bar"], (1.0 - D["period"] / D["T"] if D["T"] else 1.0)
     _ck("settle over the ranks")
     budget = 0 if busy else DYN_SWAPS * period  # none while a batch is out
-    swaps = []  # (layer, 0: slot / 1: resident row, its index, expert out, expert in)
-    moved = 0.0  # the scores the swaps move, as in q
-    Ls = [L for L in LAYERS if L.k] if budget else []
-    if Ls:
-        # Every layer at once. A layer's places are its lent slots, and with the dynamic resident rows those rows
-        # too (one pool: the lowest score anywhere goes). The places are given up in order: the empty ones as they
-        # stand, then the lowest score first; the experts come in by score, the highest first; pair i swaps while
-        # every pair before it did.
-        S = DYN["scores"]
-        res = [bool(DYN.get("res")) and L.res_t is not None for L in Ls]
-        width = max(L.k + (L.n if r else 0) for L, r in zip(Ls, res))
-        place = np.full((len(Ls), width), -2, dtype=np.int64)  # the expert a place holds; -1 empty, -2 no place
-        for i, (L, r) in enumerate(zip(Ls, res)):
-            place[i, : L.k] = L.held[: L.k]
-            if r:
-                place[i, L.k: L.k + L.n] = L.res_held
-        Sl = S[[L.idx for L in Ls]]
-        free = _drv_may(Ls, res, Sl.shape).copy()  # the experts a layer may take: not held, this rank's
-        ii, jj = np.nonzero(place >= 0)
-        free[ii, place[ii, jj]] = False
-        cs = np.where(free, Sl, -np.inf)
-        ci = np.argsort(-cs, axis=1, kind="stable")[:, :width]
-        cv = np.take_along_axis(cs, ci, 1)
-        vs = np.where(place >= 0, np.take_along_axis(Sl, np.maximum(place, 0), 1),
-                      np.where(place == -1, -np.inf, np.inf))
-        vi = np.argsort(vs, axis=1, kind="stable")
-        vv = np.take_along_axis(vs, vi, 1)
-        with np.errstate(invalid="ignore"):
-            pays = cv > vv * DYN_HYST if bar is None else cv * tilt - vv > bar
-        ok = (cv > 0) & (vv < np.inf) & ((vv == -np.inf) | pays)
-        take = np.minimum(np.cumprod(ok, axis=1).sum(axis=1), budget)
-        # The background loader's batch has a size (its staging). The pairs that gain the most go first, whichever
-        # layer they are in: an empty slot before any other, and a layer's pairs in their own order (their gain
-        # only falls), so a pair still swaps only while every pair before it did.
-        pairs = [(i, t) for i in range(len(Ls)) for t in range(int(take[i]))]
-        cap = _AsyncGGUF.cap() if DYN_ASYNC and any(_is_gguf(L) for L in Ls) else 0
-        if cap and len(pairs) > cap:
-            pairs.sort(key=lambda p: -(cv[p] - vv[p]))
-        left, shut = cap, set()
-        for i, t in pairs:
-            L = Ls[i]
-            if cap and _is_gguf(L):
-                if not left:
-                    shut.add(i)
-                if i in shut:
-                    continue
-                left -= 1
-            j, e = int(vi[i, t]), int(ci[i, t])
-            old = int(place[i, j])
-            se, so = float(cv[i, t]), (float(vv[i, t]) if old >= 0 else 0.0)
-            if j < L.k:
-                swaps.append((L, 0, j, old, e))
-                L.held[j] = e
-            else:
-                swaps.append((L, 1, j - L.k, old, e))
-                L.res_held[j - L.k] = e
-            moved += (se - so) / 2.0 + se
+    active = [L for L in LAYERS if L.k] if budget else []
+    cap = _AsyncGGUF.cap() if DYN_ASYNC and any(_is_gguf(L) for L in active) else 0
+    swaps, moved = policy.select_swaps(
+        D, active, DYN["scores"], budget, resident=resident,
+        hysteresis=DYN_HYST, cap=cap,
+    )
+    for L, which, j, _, e in swaps:
+        held = L.res_held if which else L.held
+        held[j] = e
     _ck("decide")
     if swaps:
         for which, table in ((0, tbl), (1, rtbl)):
@@ -2899,10 +2738,10 @@ def _dyn_round_impl(dev) -> None:
             DYN["p12_swaps"] = swaps
         DYN["swaps"] += len(swaps)
         t_load = time.perf_counter() - t_load
-        _drv_ema("b", t_load / len(swaps), period)
-    D["masks"].append(_drv_mask({(L.idx, e) for L, _, _, _, e in swaps}))
-    _drv_ema("q", moved * _LN2 / DYN_HALF_LIFE / period, period)
-    _drv_ema("s", len(swaps) / period, period)
+        policy.ema(D, "b", t_load / len(swaps), period, DYN_HALF_LIFE)
+    incoming = {(L.idx, e) for L, _, _, _, e in swaps}
+    D["masks"].append(policy.held_mask(LAYERS, shape, resident, incoming))
+    policy.observe_swaps(D, moved, len(swaps), period, DYN_HALF_LIFE)
     if DYN["calls"] - DYN.get("calls_logged", 0) >= DYN_LOG and DYN["seen"] is not None:
         res = bool(DYN.get("res"))
         hit, cpu = DYN.pop("hit", 0.0), DYN.pop("all", 0.0)
@@ -2919,7 +2758,7 @@ def _dyn_round_impl(dev) -> None:
     _union()
     _ck("unmap, submit, log")
     t_out = time.perf_counter()
-    _drv_ema("r0", t_out - t_in - t_load, period)
+    policy.ema(D, "r0", t_out - t_in - t_load, period, DYN_HALF_LIFE)
     D["t_call"] = t_out  # (the round is not a forward's time)
 
 
@@ -3179,8 +3018,7 @@ def tick(runner) -> None:
             _log(f"mapping layer {i}'s slots failed ({torch.cuda.mem_get_info(dev)[0] >> 20} MiB free): "
                  f"stopping at {sum(ks[:i]) + sum(base[i:])} slots")
             for M, b in zip(LAYERS[i:], base[i:]):
-                for _, nm in M.names:
-                    kt_kv_vmm.release(M.slots[nm], _span(M, nm, b), _span(M, nm, M.x) - _span(M, nm, b))
+                _release_slots(M, b, M.x)
             ks = ks[:i] + base[i:]
             # the card is full now: the fill's repack and the next forward allocate beside the slots. The slots
             # mapped last go back until the floor is free again (V4.1 MXFP4 on a tree without the 1017 recipe's
@@ -3192,9 +3030,7 @@ def tick(runner) -> None:
                 j = max(range(len(ks)), key=lambda q: (ks[q] - base[q], q))
                 if ks[j] <= base[j]:
                     break
-                M = LAYERS[j]
-                for _, nm in M.names:
-                    kt_kv_vmm.release(M.slots[nm], _span(M, nm, ks[j] - 1), _span(M, nm, ks[j]) - _span(M, nm, ks[j] - 1))
+                _release_slots(LAYERS[j], ks[j] - 1, ks[j])
                 ks[j] -= 1
                 back += 1
             _log(f"the plan was {budget / 2**30:.2f} GiB ({got / 2**30:.2f} GiB of free pages, {spare / 2**30:.2f} GiB "
@@ -3206,8 +3042,7 @@ def tick(runner) -> None:
     agreed = ks if ep else _over_ranks(ks)
     for L, k, a in zip(LAYERS, ks, agreed):
         if a < k:
-            for _, nm in L.names:
-                kt_kv_vmm.release(L.slots[nm], _span(L, nm, a), _span(L, nm, k) - _span(L, nm, a))
+            _release_slots(L, a, k)
     ks = agreed
     ph("ranks agreed")
     if PHASES:
@@ -3481,10 +3316,7 @@ def shrink(need: int, why: str, exact: bool = False, slots=None, keep: bool = Fa
         torch.cuda.synchronize(dev)
         for L, k in zip(LAYERS, ks):
             if k < L.k:
-                for _, nm in L.names:
-                    a, b = _span(L, nm, k), _span(L, nm, L.k)
-                    if b > a:
-                        kt_kv_vmm.release(L.slots[nm], a, b - a)
+                _release_slots(L, k, L.k)
                 L.k = k
                 if k == 0:
                     _p12_clear_esc_from(L, 0)
@@ -3535,8 +3367,7 @@ def release(why: str) -> None:
     ph("sync")
     for L in LAYERS:
         if L.k:
-            for _, name in L.names:
-                kt_kv_vmm.release(L.slots[name], 0, _span(L, name, L.x))
+            _release_slots(L, 0, L.x)
         L.k = 0
     ph("unmap")
     torch.cuda.synchronize(dev)

@@ -81,6 +81,25 @@ def _sglang_stubs(fake_prefill):
 
 
 class TestHotLendRankAgreement(unittest.TestCase):
+    def test_plan_finishes_current_pass_when_a_layer_is_blocked(self):
+        hot = _load_hot()
+        hot.LAYERS[:] = [_FakeLayer() for _ in range(3)]
+        hot._cost = lambda layer, k: k * 4 if layer is hot.LAYERS[1] else (k + 1) // 2
+        hot.SLOTS_MAX = 0
+        self.assertEqual(hot._plan(6), [2, 1, 2])
+        hot.SLOTS_MAX = 4
+        self.assertEqual(hot._plan(6), [2, 1, 1])
+
+    def test_release_preserves_shared_chunk(self):
+        hot = _load_hot()
+        layer = _FakeLayer()
+        hot._span = lambda layer, name, k: ((k + 1) // 2) * 16
+        hot.kt_kv_vmm.release = mock.Mock()
+        hot._release_slots(layer, 1, 2)
+        hot.kt_kv_vmm.release.assert_not_called()
+        hot._release_slots(layer, 1, 3)
+        hot.kt_kv_vmm.release.assert_called_once_with(layer.slots["w"], 16, 16)
+
     def test_shrink_plan_matches_slot_estimate_across_chunk_boundaries(self):
         hot = _load_hot()
         hot.LAYERS[:] = [_FakeLayer(k) for k in (2, 0, 3, 3)]

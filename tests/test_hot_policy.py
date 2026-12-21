@@ -1,0 +1,54 @@
+"""CPU-only tests for dynamic expert selection and decode measurements."""
+from types import SimpleNamespace
+import unittest
+
+import numpy as np
+
+from yuzuri.tree.srt.layers.moe import _kt_hot_policy as policy
+
+
+def layer(idx, held, *, gguf=False, ep=False):
+    method = SimpleNamespace(ep=ep, rank=1, world=2)
+    if gguf:
+        method.reader, method.fill_experts = object(), object()
+    return SimpleNamespace(idx=idx, method=method, k=len(held), held=held,
+                           n=1, res_t=object(), res_held=[0], res_now=[0])
+
+
+class HotPolicyTests(unittest.TestCase):
+    def test_period_and_pause(self):
+        d = policy.new_driver(4)
+        windows = [policy.advance(d, t, 16) for t in (0, 1, 2, 3, 4, 5, 6, 100)]
+        self.assertEqual([w for w in windows if w], [(4, None), (4, (1, 4))])
+        self.assertEqual(d["win"], (None, 4))
+        self.assertEqual(d["f"], 1)
+
+    def test_slope_and_fixed_period(self):
+        d = policy.new_driver(8)
+        for x in range(4):
+            policy.observe_window(d, x, 1 + 2 * x)
+        self.assertEqual(d["g"], 2)
+        d.update(r0=32, b=1, q=1, s=1)
+        self.assertEqual(policy.proposal(d, [], False, 32, False)[:3], (True, 4, 8))
+        self.assertEqual(policy.proposal(d, [], False, 32, True)[:3], (True, 8, 16))
+
+    def test_rank_ties_and_resident_rows(self):
+        L = layer(0, [-1], ep=True)
+        swaps, moved = policy.select_swaps(
+            policy.new_driver(4), [L], np.array([[1., 5., 99., 5.]]), 2,
+            resident=True, hysteresis=1, cap=0,
+        )
+        self.assertEqual(swaps, [(L, 0, 0, -1, 1), (L, 1, 0, 0, 3)])
+        self.assertEqual(moved, 14.5)
+        self.assertEqual((L.held, L.res_held), ([-1], [0]))
+        L.held[0] = 1
+        mask = policy.held_mask([L], (1, 4), True, {(0, 1)})
+        self.assertEqual(mask.tolist(), [[True, False, False, False]])
+
+    def test_cap_only_limits_gguf(self):
+        layers = [layer(i, [1], gguf=i < 2) for i in range(3)]
+        swaps, _ = policy.select_swaps(
+            policy.new_driver(4), layers, np.array([[0., 1., 3.], [0., 1., 7.], [0., 1., 2.]]),
+            1, resident=False, hysteresis=1, cap=1,
+        )
+        self.assertEqual([s[0].idx for s in swaps], [1, 2])
