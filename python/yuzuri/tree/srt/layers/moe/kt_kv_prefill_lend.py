@@ -197,13 +197,7 @@ def _whole_chunks(tensors, mark, n: int, dev):
         p0, p1 = torch.clamp(p0, max=n + 1), torch.clamp(p1, max=n + 1)
         whole = inside & ((csum[p1 + 1] - csum[p0]) == (p1 - p0 + 1))
         idx = torch.nonzero(whole).flatten().cpu().tolist()
-        i = 0
-        while i < len(idx):
-            k = i
-            while k + 1 < len(idx) and idx[k + 1] == idx[k] + 1:
-                k += 1
-            runs.append((ti, c0 + idx[i] * C, (idx[k] - idx[i] + 1) * C))
-            i = k + 1
+        runs.extend(_chunk_runs(ti, idx, tensors))
     return runs
 
 
@@ -259,6 +253,13 @@ def _give_back(a, pages) -> None:
     if getattr(a, "_kt_lowest_first", False) and not getattr(a, "need_sort", False):
         free = torch.sort(free).values
     a.free_pages = free
+
+
+def _exclude_lent(a, mark) -> None:
+    """Remove lent pages from both lists before the allocator can reuse them."""
+    a.free_pages = a.free_pages[mark[a.free_pages] == 0]
+    if getattr(a, "release_pages", None) is not None and len(a.release_pages):
+        a.release_pages = a.release_pages[mark[a.release_pages] == 0]
 
 
 def _free_pages(a) -> torch.Tensor:
@@ -376,9 +377,9 @@ def loan_estimate(scheduler, rem: int) -> int:
     return sum(max(0, pages * pb - 2 * c) for _, pb, c, _ in STATE["tensors"])
 
 
-def _chunk_runs(ti: int, idx) -> list:
+def _chunk_runs(ti: int, idx, tensors) -> list:
     """[(ti, off, len)] for the sorted chunk indices idx of tensor ti, one run of consecutive chunks each."""
-    _, _, C, c0 = STATE["tensors"][ti]
+    _, _, C, c0 = tensors[ti]
     runs, i = [], 0
     while i < len(idx):
         k = i
@@ -389,12 +390,16 @@ def _chunk_runs(ti: int, idx) -> list:
     return runs
 
 
+def _chunk_indices(ti, off, length):
+    _, _, size, start = STATE["tensors"][ti]
+    return range((off - start) // size, (off - start + length) // size)
+
+
 def _chunks_of(ranges) -> Dict[int, set]:
     """{tensor: the chunk indices} of [(ti, off, len)] runs."""
     out: Dict[int, set] = {}
     for ti, off, ln in ranges:
-        _, _, C, c0 = STATE["tensors"][ti]
-        out.setdefault(ti, set()).update(range((off - c0) // C, (off - c0 + ln) // C))
+        out.setdefault(ti, set()).update(_chunk_indices(ti, off, ln))
     return out
 
 
@@ -442,7 +447,7 @@ def _settle_held(keep=(), why: str = "") -> int:
         go = sorted(i for i in idx if i not in stay)
         flat, _, C, _ = STATE["tensors"][ti]
         left += (len(idx) - len(go)) * C
-        for _, off, ln in _chunk_runs(ti, go):
+        for _, off, ln in _chunk_runs(ti, go, STATE["tensors"]):
             got = kt_kv_vmm.restore(flat, off, ln)
             if got < 0:
                 dev = STATE["alloc"].free_pages.device
@@ -508,10 +513,7 @@ def _release_free(keep_pages: int, need_pages: Optional[int] = None):
             ranges.append((ti, off, ln))
             total += max(0, got)
     total += _settle_held(keep=ranges, why="the window took them")
-    keep_mask = mark[a.free_pages] == 0
-    a.free_pages = a.free_pages[keep_mask]
-    if getattr(a, "release_pages", None) is not None and len(a.release_pages):
-        a.release_pages = a.release_pages[mark[a.release_pages] == 0]
+    _exclude_lent(a, mark)
     return cand, mark, ranges, total
 
 
@@ -625,17 +627,16 @@ def _take_back(short: int, why: str) -> bool:
     back, ok = 0, True
     for ti in sorted(go):
         flat = STATE["tensors"][ti][0]
-        for _, off, ln in _chunk_runs(ti, go[ti]):
+        for _, off, ln in _chunk_runs(ti, go[ti], STATE["tensors"]):
             got = kt_kv_vmm.restore(flat, off, ln)
             if got < 0:
                 ok = False
                 break
             back += got
-            C, c0 = STATE["tensors"][ti][2], STATE["tensors"][ti][3]
-            unm[ti].difference_update(range((off - c0) // C, (off - c0 + ln) // C))
+            unm[ti].difference_update(_chunk_indices(ti, off, ln))
         if not ok:
             break
-    STATE["ranges"] = [r for ti in sorted(unm) for r in _chunk_runs(ti, sorted(unm[ti]))]
+    STATE["ranges"] = [r for ti in sorted(unm) for r in _chunk_runs(ti, sorted(unm[ti]), STATE["tensors"])]
     STATE["bytes"] = max(0, STATE["bytes"] - back)
     if not ok:
         _log(f"partial take back for {why}: mapping {need >> 20} MiB back failed after {back >> 20} MiB: "
@@ -704,17 +705,15 @@ def decode_lend_more(runner, reserve_tokens: int, min_bytes: int) -> int:
     torch.cuda.synchronize(dev)
     total = 0
     for ti in sorted(add):
-        for _, off, ln in _chunk_runs(ti, add[ti]):
+        for _, off, ln in _chunk_runs(ti, add[ti], STATE["tensors"]):
             got = kt_kv_vmm.release(STATE["tensors"][ti][0], off, ln)
             if got > 0:
-                had.setdefault(ti, set()).update(
-                    range((off - STATE["tensors"][ti][3]) // STATE["tensors"][ti][2],
-                          (off - STATE["tensors"][ti][3] + ln) // STATE["tensors"][ti][2]))
+                had.setdefault(ti, set()).update(_chunk_indices(ti, off, ln))
                 total += got
     a.free_pages = a.free_pages[new_mark[a.free_pages.long()] == 0]
     if getattr(a, "release_pages", None) is not None and len(a.release_pages):
         a.release_pages = a.release_pages[new_mark[a.release_pages.long()] == 0]
-    STATE["ranges"] = [r for ti in sorted(had) for r in _chunk_runs(ti, sorted(had[ti]))]
+    STATE["ranges"] = [r for ti in sorted(had) for r in _chunk_runs(ti, sorted(had[ti]), STATE["tensors"])]
     STATE["lent"] = torch.cat((STATE["lent"], cand.to(STATE["lent"].dtype)))
     STATE["bytes"] += total
     STATE["more_floor"] = 0
@@ -919,16 +918,46 @@ def _extend_pages(a, args, kw) -> int:
     return int(tokens) // a.page_size + 2 * len(prefix_lens) + 1
 
 
+def _lent_count(pool) -> int:
+    lent = pool["lent"]
+    return 0 if lent is None else int(lent.numel())
+
+
+def _install_allocator_hooks(a, pool, ensure, clear_pool) -> None:
+    """Wrap only the methods this allocator exposes. Each pool owns its restore and clear order."""
+    orig = {}
+
+    def alloc(need_size: int):
+        ensure(-(-need_size // a.page_size), "alloc")
+        return orig["alloc"](need_size)
+
+    # the arguments pass through as given: trees differ in them (num_new_pages)
+    def alloc_extend(*args, **kw):
+        if pool["lent"] is not None:
+            ensure(_extend_pages(a, args, kw), "alloc_extend")
+        return orig["alloc_extend"](*args, **kw)
+
+    def alloc_decode(*args, **kw):
+        ensure(len(kw.get("seq_lens", args[0] if args else ())) + 1, "alloc_decode")
+        return orig["alloc_decode"](*args, **kw)
+
+    def available_size():
+        return orig["available_size"]() + _lent_count(pool) * a.page_size
+
+    def clear():
+        return clear_pool(orig["clear"])
+
+    for k, fn in (("alloc", alloc), ("alloc_extend", alloc_extend), ("alloc_decode", alloc_decode),
+                  ("available_size", available_size), ("clear", clear)):
+        if hasattr(a, k):
+            orig[k] = getattr(a, k)
+            setattr(a, k, fn)
+
+
 def _wrap_allocator(a) -> None:
     if getattr(a, "_kt_kv_pf_lend", False):
         return
     a._kt_kv_pf_lend = True
-    # the token allocator has alloc only (its callers extend and decode through it)
-    orig = {k: getattr(a, k) for k in ("alloc", "alloc_extend", "alloc_decode", "available_size", "clear")
-            if hasattr(a, k)}
-
-    def _lent() -> int:
-        return 0 if STATE["lent"] is None else int(STATE["lent"].numel())
 
     def ensure(pages: int, why: str) -> None:
         # pages handed over unmapped and not yet taken are in the free list, at its end (the highest-numbered: a lend
@@ -940,36 +969,16 @@ def _wrap_allocator(a) -> None:
         # pages count (the paged allocator stages every freed page until then)
         # a lend of the driver's spare alone has no page to give: taking it back for an allocation would hand the
         # slots back and load them again for nothing (a window or a pool clear still releases them)
-        if _lent() > 0 and pages > _free_count(a):
+        if _lent_count(STATE) > 0 and pages > _free_count(a):
             STATE["take_backs"] += 1
             if not _take_back(pages - _free_count(a), why) or pages > _free_count(a):
                 restore(f"take back for {why} ({pages} pages needed, {_free_count(a)} kept)")
 
-    def alloc(need_size: int):
-        ensure(-(-need_size // a.page_size), "alloc")
-        return orig["alloc"](need_size)
-
-    # the arguments pass through as given: trees differ in them (num_new_pages)
-    def alloc_extend(*args, **kw):
-        if STATE["lent"] is not None:
-            ensure(_extend_pages(a, args, kw), "alloc_extend")
-        return orig["alloc_extend"](*args, **kw)
-
-    def alloc_decode(*args, **kw):
-        ensure(len(kw.get("seq_lens", args[0] if args else ())) + 1, "alloc_decode")
-        return orig["alloc_decode"](*args, **kw)
-
-    def available_size():
-        return orig["available_size"]() + _lent() * a.page_size
-
-    def clear():
+    def clear(orig_clear):
         restore("clear")
-        return orig["clear"]()
+        return orig_clear()
 
-    for k, fn in (("alloc", alloc), ("alloc_extend", alloc_extend), ("alloc_decode", alloc_decode),
-                  ("available_size", available_size), ("clear", clear)):
-        if k in orig:
-            setattr(a, k, fn)
+    _install_allocator_hooks(a, STATE, ensure, clear)
 
 
 # -- the sliding-window pool: lent outside prefill ---------------------------------
@@ -1194,12 +1203,8 @@ def _swa_init(allocator, pool) -> None:
     swa_lend("pool setup", force=True)
     # what is unmapped now, the lent pages (a lazily made buffer never mapped them). The
     # device's released count holds every lazily made range: 81 GiB on MiMo against a 6.4 GiB SWA pool
-    lent = 0 if SWA["lent"] is None else int(SWA["lent"].numel())
+    lent = _lent_count(SWA)
     SWA["bytes"] = int(lent * a.page_size * SWA["row"])
-
-
-def _swa_free(a) -> int:
-    return _free_count(a)
 
 
 def swa_lend(why: str, force: bool = False) -> None:
@@ -1213,7 +1218,7 @@ def swa_lend(why: str, force: bool = False) -> None:
     if not force:
         swa_trim(why)
     keep = -(-SWA_KEEP // SWA["ps"]) + 1
-    surplus = _swa_free(a) - keep
+    surplus = _free_count(a) - keep
     if surplus <= 0 or (not force and surplus * SWA["row"] * SWA["ps"] < SWA_MIN):
         return
     t0 = time.perf_counter()
@@ -1228,9 +1233,7 @@ def swa_lend(why: str, force: bool = False) -> None:
     got = 0
     for ti, off, ln in _whole_chunks(SWA["tensors"], mark, n, dev):
         got += max(0, kt_kv_vmm.release(SWA["tensors"][ti][0], off, ln))
-    a.free_pages = a.free_pages[mark[a.free_pages] == 0]
-    if getattr(a, "release_pages", None) is not None and len(a.release_pages):
-        a.release_pages = a.release_pages[mark[a.release_pages] == 0]
+    _exclude_lent(a, mark)
     SWA["lent"] = torch.sort(lent).values
     SWA["bytes"] += got
     SWA["lends"] += 1
@@ -1277,8 +1280,8 @@ def _wrap_hicache_load(tree) -> None:
 
 
 def _swa_in_use(a) -> int:
-    lent = 0 if SWA["lent"] is None else int(SWA["lent"].numel())
-    return (SWA["n"] - _swa_free(a) - lent) * SWA["ps"]
+    lent = _lent_count(SWA)
+    return (SWA["n"] - _free_count(a) - lent) * SWA["ps"]
 
 
 def _swa_evict_for(a, short_pages: int) -> None:
@@ -1449,7 +1452,7 @@ def swa_terms():
     if a is None or SWA["lent"] is None:
         return None
     ps = SWA["ps"]
-    have = _swa_free(a) * ps - ps  # the request's first page may be partly used
+    have = _free_count(a) * ps - ps  # the request's first page may be partly used
     extra = sum(t[2] for t in SWA["tensors"]) + SWA_SLACK * SWA["row"]
     # a later chunk is allocated before the last one's slots are freed
     return have, SWA["row"], int(extra), _in_flight()
@@ -1467,7 +1470,7 @@ def swa_tick() -> None:
     if a is None:
         return
     SWA["ticks"] += 1
-    surplus = (_swa_free(a) - -(-SWA_KEEP // SWA["ps"]) - 1) * SWA["row"] * SWA["ps"]
+    surplus = (_free_count(a) - -(-SWA_KEEP // SWA["ps"]) - 1) * SWA["row"] * SWA["ps"]
     over = SWA.get("budget") and _swa_in_use(a) > SWA["budget"] + 4 * SWA["ps"]
     if over or surplus >= SWA_EAGER or (SWA["ticks"] % 32 == 0 and surplus >= SWA_MIN):
         swa_lend("decode")
@@ -1477,52 +1480,26 @@ def _wrap_swa(a) -> None:
     if getattr(a, "_kt_swa_lend", False):
         return
     a._kt_swa_lend = True
-    orig = {k: getattr(a, k) for k in ("alloc", "alloc_extend", "alloc_decode", "available_size", "clear")
-            if hasattr(a, k)}
-
-    def _lent() -> int:
-        return 0 if SWA["lent"] is None else int(SWA["lent"].numel())
 
     def ensure(pages: int, why: str) -> None:
-        if SWA["lent"] is not None and pages > _swa_free(a):
-            _swa_evict_for(a, pages - _swa_free(a))
-        if SWA["lent"] is not None and pages > _swa_free(a):
-            swa_map(pages - _swa_free(a), why, defer=_defer_ok())
+        if SWA["lent"] is not None and pages > _free_count(a):
+            _swa_evict_for(a, pages - _free_count(a))
+        if SWA["lent"] is not None and pages > _free_count(a):
+            swa_map(pages - _free_count(a), why, defer=_defer_ok())
 
-    def alloc(need_size: int):
-        ensure(-(-need_size // a.page_size), "alloc")
-        return orig["alloc"](need_size)
-
-    def alloc_extend(*args, **kw):
-        if SWA["lent"] is not None:
-            ensure(_extend_pages(a, args, kw), "alloc_extend")
-        return orig["alloc_extend"](*args, **kw)
-
-    def alloc_decode(*args, **kw):
-        ensure(len(kw.get("seq_lens", args[0] if args else ())) + 1, "alloc_decode")
-        return orig["alloc_decode"](*args, **kw)
-
-    def available_size():
-        return orig["available_size"]() + _lent() * a.page_size
-
-    def clear():
+    def clear(orig_clear):
         # the lent pages stay lent: the list the clear rebuilds loses them again. Mapped back first, they had to fit
         # beside whatever took their memory since, and with the KV pool's rows on the card nothing was left (Gemma 4:
         # "SWA pages for clear cannot be mapped back (8 MiB free)" at the flush after a launch's first prompts, 11-10)
-        r = orig["clear"]()
+        r = orig_clear()
         lent = SWA["lent"]
         if lent is not None and lent.numel():
             mark = torch.zeros(SWA["n"] + 2, dtype=torch.int32, device=a.free_pages.device)
             mark[lent] = 1
-            a.free_pages = a.free_pages[mark[a.free_pages] == 0]
-            if getattr(a, "release_pages", None) is not None and len(a.release_pages):
-                a.release_pages = a.release_pages[mark[a.release_pages] == 0]
+            _exclude_lent(a, mark)
         return r
 
-    for k, fn in (("alloc", alloc), ("alloc_extend", alloc_extend), ("alloc_decode", alloc_decode),
-                  ("available_size", available_size), ("clear", clear)):
-        if k in orig:
-            setattr(a, k, fn)
+    _install_allocator_hooks(a, SWA, ensure, clear)
     _wrap_budget()
 
 
@@ -1539,7 +1516,7 @@ def swa_room(tokens, why: str = "") -> None:
         return
     ps = SWA["ps"]
     lent = int(SWA["lent"].numel())
-    have = _swa_free(a)
+    have = _free_count(a)
     can = max(0, -(-int(tokens) // ps) - have)
     ROOM.update(lent=can, lent_at=lent)
     ROOM["notes"] += 1

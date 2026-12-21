@@ -75,9 +75,6 @@ import time
 
 import torch
 
-_SAID = set()
-
-
 from yuzuri.tree.srt.layers.moe._kt_common import say_once as _say_once
 
 
@@ -540,23 +537,26 @@ def _decoder_layers(model):
 
 def _place(dspan, item):
     if item[0] == "param":
-        _, name, shape, dtype, off, nb = item
-        return dspan[off : off + nb].view(dtype).view(shape)
-    _, mod, attr, shape, dtype, off, nb, inner = item
+        _, _, shape, dtype, off, nb = item
+    else:
+        _, _, _, shape, dtype, off, nb, _ = item
     return dspan[off : off + nb].view(dtype).view(shape)
 
 
-def _point(layer, dspan, layout, limit=None) -> None:
-    """Point the layer's lent tensors at dspan (its device span or a slot);
-    with a limit, only those placed before it."""
+@contextlib.contextmanager
+def _quiet_reads():
+    """Prevent reads during rebinding or entry from recursively entering the layer."""
     STATE["pf_quiet"] = STATE.get("pf_quiet", 0) + 1
     try:
-        _point_items(layer, dspan, layout, limit)
+        yield
     finally:
         STATE["pf_quiet"] -= 1
 
 
-def _point_items(layer, dspan, layout, limit) -> None:
+@_quiet_reads()
+def _point(layer, dspan, layout, limit=None) -> None:
+    """Point the layer's lent tensors at dspan (its device span or a slot);
+    with a limit, only those placed before it."""
     for item in layout:
         if limit is not None and (item[4] if item[0] == "param" else item[5]) >= limit:
             continue
@@ -571,17 +571,14 @@ def _point_items(layer, dspan, layout, limit) -> None:
                 )
 
 
+@_quiet_reads()
 def _pfonly_empty(layer, layout, dec) -> None:
     """The layer's prefill-only weights (placed at or after dec) point at empty tensors."""
-    STATE["pf_quiet"] = STATE.get("pf_quiet", 0) + 1
-    try:
-        for item in layout:
-            if item[0] == "param" and item[4] >= dec:
-                layer.get_parameter(item[1]).data = torch.empty(
-                    0, dtype=item[3], device=STATE["device"]
-                )
-    finally:
-        STATE["pf_quiet"] -= 1
+    for item in layout:
+        if item[0] == "param" and item[4] >= dec:
+            layer.get_parameter(item[1]).data = torch.empty(
+                0, dtype=item[3], device=STATE["device"]
+            )
 
 
 def _point_back(i: int) -> None:
@@ -604,11 +601,9 @@ def bind_model(model) -> None:
     for layer in layers:
         lay, off, slack = [], 0, 0
         for name, p in layer.named_parameters():
-            if isinstance(p, torch.nn.parameter.UninitializedParameter):
+            if not _ready(p):
                 if not os.environ.get("KT_GGUF_V41_DENSE"):
-                    slack += _align(
-                        _nbytes(p)
-                    )  # GGUF qweight: made by the load, taken in after it
+                    slack += _align(_nbytes(p))  # GGUF qweight materializes during load
                 continue
             if (
                 p.device.type != "cuda"
@@ -616,13 +611,14 @@ def bind_model(model) -> None:
                 or any(w in name for w in SKIP + PFONLY + RESIDENT)
             ):
                 continue
-            if _nbytes(p) < MIN_BYTES:
+            size = _nbytes(p)
+            if size < MIN_BYTES:
                 # room for it in case the loading stacks it into a fused
                 # owner with lent parameters (Flash-Next's in_proj_ba)
-                slack += _align(_nbytes(p))
+                slack += _align(size)
                 continue
-            lay.append(("param", name, tuple(p.shape), p.dtype, off, _nbytes(p)))
-            off = _align(off + _nbytes(p))
+            lay.append(("param", name, tuple(p.shape), p.dtype, off, size))
+            off = _align(off + size)
         if lay:
             entries.append((layer, lay, _align(off) + slack))
     if not entries:
@@ -768,13 +764,10 @@ def _guarded(cls, attrs):
     return g
 
 
+@_quiet_reads()
 def _enter_quiet(idx: int) -> None:
     """_enter from a read: what entering the layer reads itself does not enter it again."""
-    STATE["pf_quiet"] = STATE.get("pf_quiet", 0) + 1
-    try:
-        _enter(idx)
-    finally:
-        STATE["pf_quiet"] -= 1
+    _enter(idx)
 
 
 def _arm_reads() -> None:
@@ -867,6 +860,10 @@ def _owners_after_load(layer, lay):
     return found
 
 
+def _inner_record(name, param, delta):
+    return name, tuple(param.shape), param.dtype, delta, _nbytes(param)
+
+
 def _relayout(i: int, counts) -> None:
     """Lay layer i out again from what the loading left: fused owners
     first, then the lent parameters as they are now, through pinned host
@@ -880,20 +877,10 @@ def _relayout(i: int, counts) -> None:
     inner_names = {n for _, _, _, inner in found for n, _ in inner}
     new, off = [], 0
     for mod, attr, val, inner in found:
-        recs = [
-            (
-                n,
-                tuple(layer.get_parameter(n).shape),
-                layer.get_parameter(n).dtype,
-                d,
-                _nbytes(layer.get_parameter(n)),
-            )
-            for n, d in inner
-        ]
-        new.append(
-            ("owner", mod, attr, tuple(val.shape), val.dtype, off, _nbytes(val), recs)
-        )
-        off = _align(off + _nbytes(val))
+        recs = [_inner_record(n, layer.get_parameter(n), d) for n, d in inner]
+        size = _nbytes(val)
+        new.append(("owner", mod, attr, tuple(val.shape), val.dtype, off, size, recs))
+        off = _align(off + size)
         counts["owners"] += 1
     mod = val = inner = None  # the owners' originals go when the layer is pointed away
     params = dict(layer.named_parameters())
@@ -955,8 +942,9 @@ def _relayout(i: int, counts) -> None:
         tail = _tail(q)
         if tail:
             tails[name] = tail
-        new.append(("param", name, tuple(q.shape), q.dtype, off, _nbytes(q)))
-        off = _align(off + _nbytes(q) + tail)
+        size = _nbytes(q)
+        new.append(("param", name, tuple(q.shape), q.dtype, off, size))
+        off = _align(off + size + tail)
     params = q = None
     span = _align(off)
     STATE.setdefault("active", {})[i] = span if active is None else active
@@ -1001,15 +989,13 @@ def _relayout(i: int, counts) -> None:
     STATE.get("plain", set()).discard(i)
     if in_place:
         dspan = full[:dec]
-        # the originals dropped above go back to the driver here too: left in torch's cache, the next lasting
-        # allocation of the load is cut from one and keeps its whole segment
-        torch.cuda.synchronize(device)
-        torch.cuda.empty_cache()
     else:
         STATE["dev_full"][i] = None
         del full
-        torch.cuda.synchronize(device)
-        torch.cuda.empty_cache()
+    # Return dropped originals before a lasting allocation can pin their segment.
+    torch.cuda.synchronize(device)
+    torch.cuda.empty_cache()
+    if not in_place:
         with _tms().region(tag=TAG_WEIGHTS):
             dspan = torch.empty(dec, dtype=torch.uint8, device=device)
         STATE["dev_full"][i] = dspan
@@ -1021,7 +1007,6 @@ def _relayout(i: int, counts) -> None:
         was, now = _sizes(lay), _sizes(new)
         _log(f"relayout layer {i}: in {[(k, v) for k, v in now.items() if was.get(k) != v]}, "
              f"before {[(k, v) for k, v in was.items() if now.get(k) != v]}")
-    if DEBUG:
         _log(
             f"relayout layer {i} on {device}: span {STATE['spans'][i]} -> {span} bytes (decode {dec}, "
             f"held {held}, prefill-only in it {pf_held}) "
