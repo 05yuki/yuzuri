@@ -56,6 +56,7 @@ placement's 21 a layer catch 3-6% of the routes of code, JSON or math, 10-21):
 - a new lend loads what was held before the window, from the arenas.
 """
 import copy
+import heapq
 import os
 import time
 from typing import List
@@ -3362,21 +3363,29 @@ def owed_bytes() -> int:
     return int(STATE.get("owed", 0) or 0) if STATE.get("stood") else 0
 
 
+def _shrink_plan(ks, need, slots=None):
+    """Reduce a private slot count list in place. Break ties by higher layer index."""
+    heap = [(-k, -i) for i, k in enumerate(ks) if k]
+    heapq.heapify(heap)
+    freed = removed = 0
+    while heap and (removed < slots if slots is not None else freed < need):
+        neg_k, neg_i = heapq.heappop(heap)
+        k, i = -neg_k, -neg_i
+        freed += _cost(LAYERS[i], k) - _cost(LAYERS[i], k - 1)
+        ks[i] -= 1
+        removed += 1
+        if ks[i]:
+            heapq.heappush(heap, (1 - k, neg_i))
+    return removed, freed
+
+
 def slots_for(need: int) -> int:
     """How many slots go (shrink's order: one at a time from the layer with the most) before their chunks free need
     bytes; every lent slot when all of them free less. The take-back's unit: a slot is the same size all through a
     model, and the ranks agree on one count where bytes measured on each card differed."""
     if not LAYERS or need <= 0:
         return 0
-    ks, freed, n = [L.k for L in LAYERS], 0, 0
-    while freed < need:
-        i = max(range(len(ks)), key=lambda q: (ks[q], q))
-        if ks[i] == 0:
-            break
-        freed += _cost(LAYERS[i], ks[i]) - _cost(LAYERS[i], ks[i] - 1)
-        ks[i] -= 1
-        n += 1
-    return n
+    return _shrink_plan([L.k for L in LAYERS], need)[0]
 
 
 def shrink(need: int, why: str, exact: bool = False, slots=None, keep: bool = False) -> int:
@@ -3409,7 +3418,7 @@ def shrink(need: int, why: str, exact: bool = False, slots=None, keep: bool = Fa
     t0 = time.perf_counter()
     dev = LAYERS[0].slots[LAYERS[0].names[0][1]].device
     old = [L.k for L in LAYERS]
-    ks, freed = list(old), 0
+    ks = list(old)
     want = 0 if exact else need
     if SPARE_FLOOR_MB >= 0 and not exact:
         # the chunks map into what the driver has free past the floor first; the slots give only the rest (the
@@ -3427,13 +3436,8 @@ def shrink(need: int, why: str, exact: bool = False, slots=None, keep: bool = Fa
                 _log(f"take-back {STATE['shrinks_spared']} with no slot out ({why}): {want / 2**20:.0f} MiB of K/V "
                      f"map into the {room / 2**20:.0f} MiB the driver has free past the floor")
             return 0
-    while (sum(old) - sum(ks) < slots) if slots is not None else (freed < need):
-        i = max(range(len(ks)), key=lambda q: (ks[q], q))
-        if ks[i] == 0:
-            break
-        freed += _cost(LAYERS[i], ks[i]) - _cost(LAYERS[i], ks[i] - 1)
-        ks[i] -= 1
-    if sum(old) > sum(ks):
+    removed, freed = _shrink_plan(ks, need, slots)
+    if removed:
         if DYNAMIC and DYN["on"]:
             _dyn_settle(dev)
             tbl, sc = STATE["tbl"], DYN["scores"]
@@ -3492,10 +3496,10 @@ def shrink(need: int, why: str, exact: bool = False, slots=None, keep: bool = Fa
     STATE["spare_held"] = max(0, sum(_cost(L, k) for L, k in zip(LAYERS, ks)) - max(0, int(m.STATE["bytes"]) - want))
     if keep:
         STATE["owed"] = int(STATE.get("owed", 0) or 0) + freed
-    if sum(old) > sum(ks):
+    if removed:
         STATE["shrinks"] = STATE.get("shrinks", 0) + 1
         if STATE["shrinks"] in (1, 2, 3, 10, 100, 1000, 10000) or CHECK or PHASES:
-            _log(f"shrink {STATE['shrinks']} ({why}): {sum(old) - sum(ks)} of {sum(old)} slots out for "
+            _log(f"shrink {STATE['shrinks']} ({why}): {removed} of {sum(old)} slots out for "
                  + ("the rows the card is short of" if slots is not None else
                     f"the {need / 2**20:.0f} MiB the card is short" if exact else f"{want / 2**20:.0f} MiB of K/V")
                  + f" ({freed / 2**20:.0f} MiB freed) in {(time.perf_counter() - t0) * 1e3:.1f} ms")

@@ -81,6 +81,20 @@ def _sglang_stubs(fake_prefill):
 
 
 class TestHotLendRankAgreement(unittest.TestCase):
+    def test_shrink_plan_matches_slot_estimate_across_chunk_boundaries(self):
+        hot = _load_hot()
+        hot.LAYERS[:] = [_FakeLayer(k) for k in (2, 0, 3, 3)]
+        hot._cost = lambda layer, k: ((k + 1) // 2) * 16
+        for need, count, expected in [
+            (1, 1, [2, 0, 3, 2]), (32, 2, [2, 0, 2, 2]),
+            (33, 6, [1, 0, 1, 0]), (100, 8, [0, 0, 0, 0]),
+        ]:
+            self.assertEqual(hot.slots_for(need), count)
+            ks = [layer.k for layer in hot.LAYERS]
+            removed, freed = hot._shrink_plan(ks, 0, count)
+            self.assertEqual((removed, ks), (count, expected))
+            self.assertEqual(freed, min(80, ((need + 15) // 16) * 16))
+
     def test_shrink_zero_slot_rank_stays_on_collective_path(self):
         hot = _load_hot()
         hot.LAYERS[:] = [_FakeLayer(k=0)]
