@@ -299,6 +299,20 @@ def build(config_dir, experts_dir=None, gguf=None, tp=2):
         cmd += ["--max-mamba-cache-size", "{mamba_slots}"]
     env = dict(COMMON_ENV)
     env.update(FORMAT_ENV.get(method, {}))
+    if method == "LLAMAFILE" and gguf:
+        import glob as _glob
+        import modelprobe as _mp
+        # GGML types compiled into kt_gguf_moe_mmq: Q8_0(8), Q5_K(13), IQ2_XXS(16), IQ2_XS(17), IQ1_S(19), IQ1_M(29), MXFP4(39), Q2_0(42)
+        mmq_ok_ids = {8, 13, 16, 17, 19, 29, 39, 42}
+        exp_type_ids = set()
+        _gfiles = sorted(_glob.glob(os.path.join(gguf, "*.gguf"))) if os.path.isdir(gguf) else [gguf]
+        for _gf in _gfiles:
+            for _gname, _gn, _gt in _mp.gguf_tensors(_gf):
+                if "exps" in _gname or "experts" in _gname:
+                    exp_type_ids.add(int(_gt))
+        bad_mmq = sorted(t for t in exp_type_ids if t not in mmq_ok_ids)
+        if bad_mmq:
+            env["KT_GGUF_STREAM_MMQ"] = "0"
     if method == "LLAMAFILE" and tp > 1:
         # Under TP>1, source=bank pins a full copy of the GGUF per rank (2x RAM) and stalls
         # kt-lend on NUMA node 0; buffered nvme reads share the OS page cache across ranks.

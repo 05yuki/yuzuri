@@ -35,6 +35,8 @@ _LOCK = threading.Lock()
 def cpu_expert_key(name: str) -> bool:
     """True for a checkpoint key the MoE weight_loader would drop unread: a routed expert whose every physical slot
     is a KT CPU expert (the test FusedMoE's weight_loader makes, asked before the read)."""
+    if os.environ.get("KT_PLE_NVME_DIRECT", "0") == "1" and ".ngram_embedding.shard_" in name:
+        return True
     if not _SKIP:
         return False
     mt = _SKIP_RE.search(name)

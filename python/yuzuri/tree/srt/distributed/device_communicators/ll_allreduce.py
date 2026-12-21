@@ -29,26 +29,54 @@ __device__ __forceinline__ void st_sys(unsigned long long* p, unsigned long long
   asm volatile("st.relaxed.sys.global.u64 [%0], %1;" :: "l"(p), "l"(v) : "memory");
 }
 
-// Every 8-byte word is (seq << 32 | two bf16): the reader needs no separate
-// flag, which over PCIe arrived ahead of the data it guarded. Slots are
-// [rank][seq parity]; the peer can be at most one call ahead, and its next
-// call writes the other parity.
+__device__ __forceinline__ ulonglong2 ld_sys128(const ulonglong2* p) {
+  ulonglong2 v;
+  asm volatile("ld.relaxed.sys.global.v2.u64 {%0, %1}, [%2];" : "=l"(v.x), "=l"(v.y) : "l"(p) : "memory");
+  return v;
+}
+__device__ __forceinline__ void st_sys128(ulonglong2* p, ulonglong2 v) {
+  asm volatile("st.relaxed.sys.global.v2.u64 [%0], {%1, %2};" :: "l"(p), "l"(v.x), "l"(v.y) : "memory");
+}
+
+// LL128: every 16-byte aligned word carries 3x u32 (6 bf16 = 12 bytes) + 4-byte seq in high 32b of y.
+// 1.5x less PCIe traffic and 3x fewer spin iterations than 8-byte LL64.
 __global__ void ll_ar_kernel(const unsigned* in, unsigned* out, int nw, char* base, int rank,
                              long long slot_bytes, unsigned* counter) {
   __shared__ unsigned seq;
   if (threadIdx.x == 0) seq = *counter + 1;
   __syncthreads();
   const unsigned s = seq;
-  unsigned long long* mine = (unsigned long long*)(base + 4096 + (rank * 2 + (s & 1)) * slot_bytes);
-  const unsigned long long* theirs =
-      (const unsigned long long*)(base + 4096 + ((1 - rank) * 2 + (s & 1)) * slot_bytes);
-  for (int i = threadIdx.x; i < nw; i += blockDim.x) st_sys(&mine[i], ((unsigned long long)s << 32) | in[i]);
-  for (int i = threadIdx.x; i < nw; i += blockDim.x) {
-    unsigned long long v;
-    do { v = ld_sys(&theirs[i]); } while ((int)((unsigned)(v >> 32) - s) < 0);
-    unsigned a = in[i], b = (unsigned)v;
-    __nv_bfloat162 r = __hadd2(*(__nv_bfloat162*)&a, *(__nv_bfloat162*)&b);
-    out[i] = *(unsigned*)&r;
+  const int n3 = (nw + 2) / 3;
+  ulonglong2* mine = (ulonglong2*)(base + 4096 + (rank * 2 + (s & 1)) * slot_bytes);
+  const ulonglong2* theirs =
+      (const ulonglong2*)(base + 4096 + ((1 - rank) * 2 + (s & 1)) * slot_bytes);
+  for (int i = threadIdx.x; i < n3; i += blockDim.x) {
+    const int j = i * 3;
+    const unsigned w0 = in[j];
+    const unsigned w1 = (j + 1 < nw) ? in[j + 1] : 0u;
+    const unsigned w2 = (j + 2 < nw) ? in[j + 2] : 0u;
+    ulonglong2 pkt;
+    pkt.x = ((unsigned long long)w1 << 32) | w0;
+    pkt.y = ((unsigned long long)s << 32) | w2;
+    st_sys128(&mine[i], pkt);
+  }
+  for (int i = threadIdx.x; i < n3; i += blockDim.x) {
+    ulonglong2 v;
+    do { v = ld_sys128(&theirs[i]); } while ((int)((unsigned)(v.y >> 32) - s) < 0);
+    const int j = i * 3;
+    const unsigned a0 = in[j], b0 = (unsigned)v.x;
+    __nv_bfloat162 r0 = __hadd2(*(__nv_bfloat162*)&a0, *(__nv_bfloat162*)&b0);
+    out[j] = *(unsigned*)&r0;
+    if (j + 1 < nw) {
+      const unsigned a1 = in[j + 1], b1 = (unsigned)(v.x >> 32);
+      __nv_bfloat162 r1 = __hadd2(*(__nv_bfloat162*)&a1, *(__nv_bfloat162*)&b1);
+      out[j + 1] = *(unsigned*)&r1;
+    }
+    if (j + 2 < nw) {
+      const unsigned a2 = in[j + 2], b2 = (unsigned)v.y;
+      __nv_bfloat162 r2 = __hadd2(*(__nv_bfloat162*)&a2, *(__nv_bfloat162*)&b2);
+      out[j + 2] = *(unsigned*)&r2;
+    }
   }
   __syncthreads();
   if (threadIdx.x == 0) *counter = s;

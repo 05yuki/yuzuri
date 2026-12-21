@@ -27,7 +27,31 @@ _STATS = {
     "logged": False,
 }
 _MODEL = [None]  # the model while the loader processes its weights
-_DIRECT_WEIGHT_CACHE = {}  # module class -> {child attr name: "Class.method"} for runtime direct .weight reads
+_DIRECT_WEIGHT_CACHE = {}
+_HC_CUDA_LIB = [None]
+_HC_CUDA_TPART = {}
+
+
+def _get_hc_cuda_lib():
+    if _HC_CUDA_LIB[0] is not None:
+        return _HC_CUDA_LIB[0] or None
+    import ctypes
+    so = os.path.join(os.path.dirname(os.path.abspath(__file__)), "libyuzuri_hc_mix_p12.so")
+    if not os.path.isfile(so):
+        _HC_CUDA_LIB[0] = False
+        return None
+    try:
+        lib = ctypes.CDLL(so)
+        lib.launch_v4.argtypes = (
+            [ctypes.c_void_p] * 6 + [ctypes.c_uint32]
+            + [ctypes.c_void_p] * 5 + [ctypes.c_uint32]
+            + [ctypes.c_void_p] * 2 + [ctypes.c_int] * 3 + [ctypes.c_void_p]
+        )
+        _HC_CUDA_LIB[0] = lib
+        return lib
+    except Exception:
+        _HC_CUDA_LIB[0] = False
+        return None  # module class -> {child attr name: "Class.method"} for runtime direct .weight reads
 _HC_GATE_KERNEL = [None]
 _HC_FUSED_KERNELS = [None]
 _HC_TBUFS = {}
@@ -403,11 +427,20 @@ def _pack_one_gated_residual(mod) -> bool:
 
     from yuzuri.tree.srt.layers.quantization import p12_runtime
 
-    for lin, w in ((wd_lin, wd), (wu_lin, wu)):
+    use_hc_cuda = _get_hc_cuda_lib() is not None
+    hc_cnt = int(getattr(mod, "hc_count", None) or getattr(mod, "hc", 4) or 4)
+    for is_up, (lin, w) in enumerate(((wd_lin, wd), (wu_lin, wu))):
         rows, cols = w.shape
         dev = w.device
         orig_dtype = w.dtype
-        sm, ex, rowptr, ecol, ev, base, n_esc = p12_runtime.pack_linear_bf16_gpu(w.data)
+        w_src = w.data
+        contig_up = False
+        if is_up == 1 and use_hc_cuda and hc_cnt == 4 and rows % hc_cnt == 0 and cols % 16 == 0:
+            hs_dim = rows // hc_cnt
+            w_src = w_src.view(hc_cnt, hs_dim, cols).transpose(0, 1).contiguous().view(rows, cols)
+            contig_up = True
+        sm, ex, rowptr, ecol, ev, base, n_esc = p12_runtime.pack_linear_bf16_gpu(w_src)
+        lin._p12_hc_contig = contig_up
         lin.register_parameter("p12_sm", nn.Parameter(sm, requires_grad=False))
         lin.register_parameter("p12_ex", nn.Parameter(ex, requires_grad=False))
         lin.register_buffer("p12_rowptr", rowptr, persistent=False)
@@ -456,7 +489,7 @@ def _pack_extra_modules(model) -> None:
             has_spec = bool(sa is not None and getattr(sa, "speculative_algorithm", None))
         except Exception:
             has_spec = False
-        skip_hc = not has_spec
+        skip_hc = (not has_spec) and (_get_hc_cuda_lib() is None)
     if skip_gdn and skip_hc:
         return
 
@@ -842,9 +875,40 @@ def _p12_hc_mix_forward(hyper_input_normed, wd_mod, wu_mod, hc, hs):
     r_d, c_d = wd_mod._p12_shape
     r_u, c_u = wu_mod._p12_shape
 
+    # Fast-path M=1 decode (BF16, hc=4): fused contiguous CUDA C++ P12 hc_mix (15.7 us vs 19.2 us BF16 Triton, -315 MiB VRAM)
+    if (
+        rows == 1
+        and hc == 4
+        and getattr(wu_mod, "_p12_hc_contig", False)
+        and hyper_input_normed.dtype == torch.bfloat16
+        and hyper_input_normed.is_cuda
+        and c_d == hc * hs
+        and r_d % 16 == 0
+    ):
+        lib = _get_hc_cuda_lib()
+        if lib is not None:
+            x_c = hyper_input_normed if hyper_input_normed.is_contiguous() else hyper_input_normed.contiguous()
+            dev = x_c.device
+            tp_key = (dev, r_d)
+            t_part = _HC_CUDA_TPART.get(tp_key)
+            if t_part is None:
+                t_part = _HC_CUDA_TPART[tp_key] = torch.empty((4, r_d), dtype=torch.float32, device=dev)
+            out = torch.empty((1, hs), dtype=x_c.dtype, device=dev)
+            st = torch.cuda.current_stream(dev).cuda_stream
+            lib.launch_v4(
+                x_c.data_ptr(),
+                wd_mod.p12_sm.data_ptr(), wd_mod.p12_ex.data_ptr(),
+                wd_mod.p12_rowptr.data_ptr(), wd_mod.p12_ecol.data_ptr(), wd_mod.p12_ev.data_ptr(), int(wd_mod._p12_base),
+                wu_mod.p12_sm.data_ptr(), wu_mod.p12_ex.data_ptr(),
+                wu_mod.p12_rowptr.data_ptr(), wu_mod.p12_ecol.data_ptr(), wu_mod.p12_ev.data_ptr(), int(wu_mod._p12_base),
+                t_part.data_ptr(), out.data_ptr(), int(hs), int(r_d), int(hc), st,
+            )
+            return out
+
     # Fast-path decode & MTP verify (M in 1..4, BF16): single weight read across all M tokens via Split-K Triton
     if (
         1 <= rows <= 4
+        and not getattr(wu_mod, "_p12_hc_contig", False)
         and hyper_input_normed.dtype == torch.bfloat16
         and hyper_input_normed.is_cuda
         and r_d <= 1024
@@ -900,6 +964,8 @@ def _p12_hc_mix_forward(hyper_input_normed, wd_mod, wu_mod, hc, hs):
             wu_mod.p12_ecol, wu_mod.p12_ev, wu_mod._p12_base,
             r_u, c_u, t, bias=None,
         )
+        if getattr(wu_mod, "_p12_hc_contig", False):
+            g = g.view(rows, hs, hc).transpose(1, 2).contiguous().view(rows, hc * hs)
         return _hc_gate_mean_run(hyper_input_normed, g, hc, hs)
 
     # Long prefill (rows > 4096): unpack both weights once into bounded scratch, then chunk rows to cap g <= 80 MiB.
@@ -931,6 +997,8 @@ def _p12_hc_mix_forward(hyper_input_normed, wd_mod, wu_mod, hc, hs):
         xc = hyper_input_normed[i:j].contiguous()
         t = F.silu(F.linear(xc, wd_buf) * inv_hc)
         g = F.linear(t, wu_buf)
+        if getattr(wu_mod, "_p12_hc_contig", False):
+            g = g.view(j - i, hs, hc).transpose(1, 2).contiguous().view(j - i, hc * hs)
         _hc_gate_mean_run(xc, g, hc, hs, out=out[i:j])
     return out
 

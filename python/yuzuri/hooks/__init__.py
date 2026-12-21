@@ -30,6 +30,7 @@ from yuzuri.hooks import (  # noqa: F401
     marlin_fp32_glue,
     mhc_decode,
     p12_linear,
+    ple_nvme_direct,
     loader_seams,
     mm_encoder_on_demand,
     mm_processor_device,

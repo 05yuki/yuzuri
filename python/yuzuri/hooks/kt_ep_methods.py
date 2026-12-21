@@ -141,3 +141,67 @@ def _install_nemotron_shared_overlap(m):
 
 
 after_import("sglang.srt.models.nemotron_shortcut", _install_nemotron_shared_overlap)
+
+
+def _install_qwen2_moe_shared_overlap(m):
+    cls = getattr(m, "Qwen2MoeSparseMoeBlock", None)
+    if cls is None or getattr(cls, "_yuzuri_shared_overlap", False):
+        return
+    orig_fwd = cls.forward
+
+    def _forward_overlap(self, hidden_states, forward_batch=None, defer_finalize=False):
+        qm = getattr(self.experts, "quant_method", None)
+        if (
+            not defer_finalize
+            and self.shared_expert is not None
+            and not self._use_mega_moe
+            and hidden_states.shape[0] > 0
+            and qm is not None
+            and hasattr(qm, "submit")
+            and hasattr(qm, "sync")
+            and not (
+                m.get_moe_a2a_backend().is_deepep()
+                or m.get_moe_a2a_backend().is_ascend_ops()
+                or m.get_moe_a2a_backend().is_deepep_v2()
+                or m.get_moe_a2a_backend().is_mori()
+                or m.get_moe_a2a_backend().is_ascend_fuseep()
+            )
+        ):
+            num_tokens, hidden_dim = hidden_states.shape
+            hs = hidden_states.view(-1, hidden_dim)
+            use_fused_gate = (
+                self.shared_expert_gate is not None
+                and not m.use_intel_amx_backend(self.shared_expert_gate)
+                and not m.is_npu()
+            )
+            qm._overlap_shared = (
+                lambda x, _s=self, _ag=(not use_fused_gate): _s._forward_shared_experts(x, apply_gate=_ag),
+                hs,
+            )
+            qm._overlap_shared_out = None
+            final_hidden_states = self._forward_router_experts(hs, defer_finalize=False)
+            shared_output = getattr(qm, "_overlap_shared_out", None)
+            qm._overlap_shared = None
+            qm._overlap_shared_out = None
+            if shared_output is None:
+                shared_output = self._forward_shared_experts(hs, apply_gate=not use_fused_gate)
+            if shared_output is not None:
+                if use_fused_gate:
+                    m.fused_gate_sigmoid_mul_add(
+                        hs,
+                        self.shared_expert_gate.weight.squeeze(),
+                        shared_output,
+                        final_hidden_states,
+                    )
+                else:
+                    final_hidden_states += shared_output
+            if self.reduce_results:
+                final_hidden_states = m.reduce_moe_output(final_hidden_states)
+            return final_hidden_states.view(num_tokens, hidden_dim)
+        return orig_fwd(self, hidden_states, forward_batch=forward_batch, defer_finalize=defer_finalize)
+
+    cls.forward = _forward_overlap
+    cls._yuzuri_shared_overlap = True
+
+
+after_import("sglang.srt.models.qwen2_moe", _install_qwen2_moe_shared_overlap)

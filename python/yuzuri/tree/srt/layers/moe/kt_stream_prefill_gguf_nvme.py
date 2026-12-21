@@ -346,7 +346,7 @@ class KTStreamPrefillGGUFBank(_MmqGroup, _SglDequant, P.KTStreamPrefillGGUF):
     """The pinned-bank edition (experts in RAM) with MMQ (KT_GGUF_STREAM_MMQ=1) or sgl_kernel dequant."""
 
     def __init__(self, method, layer):
-        super().__init__(method, layer)
+        P.KTStreamPrefillGGUF.__init__(self, method, layer)
         self._tl = {}
         if MMQ_ON:
             _MmqGroup._mmq_init(self, layer)
@@ -378,14 +378,14 @@ class KTStreamPrefillGGUFBank(_MmqGroup, _SglDequant, P.KTStreamPrefillGGUF):
     def run(self, method, layer, dispatch_output, physical_ids: torch.Tensor, into=None) -> torch.Tensor:
         self._into = into if self.accumulates_into else None
         try:
-            return super().run(method, layer, dispatch_output, physical_ids)
+            return P.KTStreamPrefillGGUF.run(self, method, layer, dispatch_output, physical_ids)
         finally:
             self._into = None
 
 
 class KTStreamPrefillGGUFNVMe(_MmqGroup, _SglDequant, P.KTStreamPrefillGGUF):
     def __init__(self, method, layer):
-        super().__init__(method, layer)
+        P.KTStreamPrefillGGUF.__init__(self, method, layer)
         if MMQ_ON:
             _MmqGroup._mmq_init(self, layer)
         self._tl = {}
@@ -580,7 +580,7 @@ class KTStreamPrefillGGUFNVMe(_MmqGroup, _SglDequant, P.KTStreamPrefillGGUF):
     def _graph_inputs(self, T: int, x, physical_ids, topk_weights):
         if MMQ_ON:
             return self._mmq_graph_inputs(T, x, physical_ids, topk_weights)
-        return super()._graph_inputs(T, x, physical_ids, topk_weights)
+        return P.KTStreamPrefillGGUF._graph_inputs(self, T, x, physical_ids, topk_weights)
 
     def _graph_for(self, layer, layer_idx: int, T: int, gi: int, base: int, n: int, g):
         if MMQ_ON:
@@ -593,7 +593,7 @@ class KTStreamPrefillGGUFNVMe(_MmqGroup, _SglDequant, P.KTStreamPrefillGGUF):
                     self._tl.setdefault(gi, {})["body"] = (a, b)
                 return _Eager(body)
             return _Eager(lambda: self._mmq_group_body(layer, layer_idx, gi, base, n, g))
-        return super()._graph_for(layer, layer_idx, T, gi, base, n, g)
+        return P.KTStreamPrefillGGUF._graph_for(self, layer, layer_idx, T, gi, base, n, g)
 
     def _reference_check(self, method, layer_idx, x, ids, w, acc):
         """KT_GPU_STREAM_SELFTEST=2 without banks: the used experts' bytes read from the GGUF, dequantized on the
@@ -737,7 +737,7 @@ class KTStreamPrefillGGUFNVMe(_MmqGroup, _SglDequant, P.KTStreamPrefillGGUF):
         self._t_call = t0
         b0, r0, c0 = self._bytes, self._t_read, self._cache_bytes
         try:
-            acc = super().run(method, layer, dispatch_output, physical_ids)
+            acc = P.KTStreamPrefillGGUF.run(self, method, layer, dispatch_output, physical_ids)
         finally:
             self._into = None
             self._flush_staged()

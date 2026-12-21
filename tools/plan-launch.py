@@ -136,9 +136,21 @@ def plan(host, model, a):
     # GGUF and non-gated MXFP4 (kt_stream_prefill_mxfp4_ng) both keep pinned host expert banks beside kt-kernel arenas
     held_times = 2 if (a.gguf or c.get("non_gated_moe")) else 1
     gguf_nvme_prefill = False
+    # BF16 CPU experts with KT_BF16_P12_ARENA=1 (default in FORMAT_ENV["BF16"]) pack into 12-bit P12B arenas
+    # (~0.76x raw BF16 bytes plus small escape headers; 0.76x conservative).
+    exp_types = (b.get("experts") or {}).get("types") or {}
+    bf16_bytes = float(exp_types.get("BF16", 0))
+    bf16_p12_arena = (
+        bool(e)
+        and not a.gguf
+        and bf16_bytes > 0
+        and bf16_bytes >= e["bytes_total"] * 0.99
+        and os.environ.get("KT_BF16_P12_ARENA", "1") != "0"
+    )
     # a per-layer token table the launch reads from a file is page cache, which the kernel takes back: not RAM held
     table = 0 if a.table_in_file else model["ple_bytes"]
-    expert_ram = (held_times * e["bytes_total"] + iq1m_extra) if e else 0.0
+    expert_bytes_eff = e["bytes_total"] * 0.76 if bf16_p12_arena else (e["bytes_total"] if e else 0.0)
+    expert_ram = (held_times * expert_bytes_eff + iq1m_extra) if e else 0.0
     ram_need = expert_ram + table
     # the experts' arenas are bound to their pools' nodes: when the ranks' nodes hold less RAM than the experts take
     # (one card on a two-socket machine, 269 GiB of experts against a 251 GiB node: the kernel killed the rank at
@@ -194,6 +206,23 @@ def plan(host, model, a):
     def short(ps):
         need = node_need(ps)
         return {n: v - node_room(by_node[n]) for n, v in need.items() if n in by_node and v > node_room(by_node[n])}
+
+    # If experts + RAM-resident PLE table exceed the serving node(s), spill the PLE table to a
+    # direct safetensors NVMe pread (KT_PLE_NVME_DIRECT=1) when experts alone fit in RAM.
+    auto_ple_file = False
+    if table > 0 and e and short(pools):
+        saved_table = table
+        table = 0
+        ram_need = expert_ram
+        if not short(pools):
+            auto_ple_file = True
+            notes.append(
+                f"PLE table ({saved_table / GiB:.0f} GiB) spilled to file-backed NVMe mmap "
+                f"(--ple-offload-backend file) so experts ({expert_ram / GiB:.0f} GiB) fit in node RAM"
+            )
+        else:
+            table = saved_table
+            ram_need = expert_ram + table
 
     # If 2-copy GGUF RAM does not fit on the serving node(s), drop to 1-copy RAM + NVMe streamed prefill
     # before spilling to other nodes or falling back to KtExpertCache (4 KiB slabs + cold SSD decode misses).
@@ -333,7 +362,7 @@ def plan(host, model, a):
             # without the package's pool (kv-vmm, host KV off): the tokens of KV the card itself holds, and SGLang's
             # static share of the card that leaves the graphs and the decode's free memory
             "card_context": max(4096, min(a.context, fit)), "card_fraction": round(budget / vram, 3), "kv_bytes_per_token": kv_tok, "kv_dtype": a.kv_dtype, "mamba_slots": a.mamba_slots, "chunk": chunk,
-            "cpu_pools": pools, "node_need": {str(n): int(v) for n, v in sorted(node_need(pools).items())}, "threads": threads, "expert_cache_bytes": cache, "expert_cache_iq1m_copy": repack, "expert_cache_post_load_bytes": int(post_load_bytes), "gguf_nvme_prefill": gguf_nvme_prefill, "gguf_iq1m_repack": bool(iq1m_extra and not cache), "ram_usable": ram_usable, "ram_held_now": held_now, "ram_need_experts_ple": ram_need, "vision_bytes": int(vision_bytes), "ram_park_host": park_host, "table_in_file": bool(a.table_in_file), "stop": stop, "notes": notes}
+            "cpu_pools": pools, "node_need": {str(n): int(v) for n, v in sorted(node_need(pools).items())}, "threads": threads, "expert_cache_bytes": cache, "expert_cache_iq1m_copy": repack, "expert_cache_post_load_bytes": int(post_load_bytes), "gguf_nvme_prefill": gguf_nvme_prefill, "gguf_iq1m_repack": bool(iq1m_extra and not cache), "ram_usable": ram_usable, "ram_held_now": held_now, "ram_need_experts_ple": ram_need, "vision_bytes": int(vision_bytes), "ram_park_host": park_host, "table_in_file": bool(a.table_in_file or auto_ple_file), "auto_ple_file": bool(auto_ple_file), "stop": stop, "notes": notes}
 
 
 def table(p):

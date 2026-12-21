@@ -941,6 +941,11 @@ def main():
         cmd += fill(prof["command_with_placement"], vals)
     if a.draft_dir and "command_with_draft" in prof:
         cmd += fill(prof["command_with_draft"], vals)
+    if plan.get("auto_ple_file") and not any(
+        w == "--ple-offload-backend" or w.startswith("--ple-offload-backend=")
+        for w in cmd + [w for x in a.server_arg for w in shlex.split(x)]
+    ):
+        env.setdefault("KT_PLE_NVME_DIRECT", "1")
     if warm and "--warmups" not in cmd:
         # two fresh prompts before ready: one of the plan's first chunk, and one of three chunks and eight rows (a row
         # count 16 does not divide selects other kernel variants than one it divides, and a longer one other tiles).
