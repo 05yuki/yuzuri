@@ -82,8 +82,9 @@ def held_bytes() -> int:
     return int(HELD["bytes"]) if HELD["pages"] is not None else 0
 
 
-def _log(msg: str) -> None:
-    print(f"[kt-kv-pf-lend {time.strftime('%H:%M:%S')}] {msg}", flush=True)
+from yuzuri.tree.srt.layers.moe._kt_common import make_logger as _make_logger
+
+_log = _make_logger("kt-kv-pf-lend", timestamp=True)
 
 
 def note_request(rid: str, prompt_tokens: int) -> None:

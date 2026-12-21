@@ -6,7 +6,7 @@ The launcher sets what a run needs. A variable here is a switch for a measuremen
 
 Default is the value the code falls back to. A dash means the code only checks whether it is set, or takes the default from elsewhere.
 
-351 names.
+354 names.
 
 ## KT_
 
@@ -18,6 +18,7 @@ Default is the value the code falls back to. A dash means the code only checks w
 | `KT_BF16_HYBRID_PREFILL` | `"0"` | kt_ep_methods.py |
 | `KT_BF16_HYBRID_ROW_W` | `"0.034"` | kt_ep_methods.py |
 | `KT_BF16_HYBRID_TAU` | `"0"` | kt_ep_methods.py |
+| `KT_BF16_P12_ARENA` | `"1"` | plan-launch.py |
 | `KT_CPU_A4` | `"1"` | kt_cutile_nvfp4.py |
 | `KT_CUDA_DOORBELL_SO` | `_SO_PATH` | sm120_decode.py |
 | `KT_CUTILE_NVFP4` | `"1"` | kt_cutile_nvfp4.py |
@@ -71,7 +72,7 @@ Default is the value the code falls back to. A dash means the code only checks w
 | `KT_GPU_ONE_CALL` | `"1"` | kt_ep_methods.py |
 | `KT_GPU_STREAM_COLLAPSE` | `"0"` | kt_stream_prefill.py |
 | `KT_GPU_STREAM_CPUCHECK` | `"1"` | kt_stream_prefill.py |
-| `KT_GPU_STREAM_DEBUG` | `"0"` | kt_stream_prefill.py, kt_stream_prefill_bf16.py, kt_stream_prefill_nvfp4.py |
+| `KT_GPU_STREAM_DEBUG` | `"0"` | _kt_common.py |
 | `KT_GPU_STREAM_DROP_CACHE` | `""` | kt_ep_methods.py, kt_kv_vmm.py, kt_stream_prefill.py |
 | `KT_GPU_STREAM_EARLY_INIT` | `"0"` | kt_stream_prefill.py, kt_stream_prefill_gguf.py, kt_stream_prefill_nvfp4.py |
 | `KT_GPU_STREAM_EVERY` | `"4"` | kt_stream_threshold.py |
@@ -139,8 +140,8 @@ Default is the value the code falls back to. A dash means the code only checks w
 | `KT_IDX_LIVE_TOPK_FULLKEY` | `"0"` | live_topk.py |
 | `KT_IDX_LIVE_TOPK_SPLIT` | `"8192"` | live_topk.py |
 | `KT_IDX_LIVE_TOPK_SPLIT_BLOCKS` | `"4096"` | live_topk.py |
-| `KT_IDX_TOPK_ORDER` | `"1"` | indexer_topk_order.py |
-| `KT_INDEXER_LOGITS_MB` | `"0"` | indexer_small_cards.py |
+| `KT_IDX_TOPK_ORDER` | `"1"` | indexer.py |
+| `KT_INDEXER_LOGITS_MB` | `"0"` | indexer.py |
 | `KT_IO_CPUS` | `""` | kt_stream_prefill_gguf_nvme.py |
 | `KT_KV_HOT_BANK_DYN` | `"0"` | kt_kv_hot_lend.py |
 | `KT_KV_HOT_CHECK` | `"0"` | kt_kv_hot_lend.py |
@@ -227,6 +228,8 @@ Default is the value the code falls back to. A dash means the code only checks w
 | `KT_P12_LORA` | `"1"` | lora_kt.py |
 | `KT_PCIE_HYBRID` | `"1"` | kt_ep_methods.py, kt_gguf_hot.py |
 | `KT_PLAN_NODE_NEED` | `""` | kt_lend.py, kt_prefill_plan.py |
+| `KT_PLE_NVME_CACHE_MB` | `"512"` | ple_nvme_direct.py |
+| `KT_PLE_NVME_DIRECT` | `"0"` | load_skip_cpu_experts.py, ple_nvme_direct.py |
 | `KT_PREFILL_KV_LEND` | `"0"` | kt_kv_prefill_lend.py |
 | `KT_PREFILL_KV_LEND_CHECK` | `"0"` | kt_kv_prefill_lend.py |
 | `KT_PREFILL_KV_LEND_FORCE` | `"0"` | kt_prefill_plan.py |

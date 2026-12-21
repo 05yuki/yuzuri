@@ -122,18 +122,11 @@ ROW_BLOCK = int(os.environ.get("KT_GPU_STREAM_ROW_BLOCK", "0") or 0)
 _PEER_SAID = {}
 
 
-def peer_gone(t0: float, what: str = "another rank") -> bool:
-    """While a rank waits for another rank's part of the hand-over: False for as long as the server lives. A load
-    that takes long is not a failure (a 96 GiB table written to its file kept one rank loading for twelve minutes
-    while the other gave up after ten, 11-22); SGLang ends every rank when one dies, and a rank whose parent is gone
-    stops here."""
-    if os.getppid() == 1:
-        return True
-    minute = int((time.time() - t0) // 60)
-    if minute >= 2 and _PEER_SAID.get(what) != minute:
-        _PEER_SAID[what] = minute
-        print(f"[kt-stream] still waiting for {what} after {minute} min: it is loading", flush=True)
-    return False
+from yuzuri.tree.srt.layers.moe._kt_common import (
+    make_logger as _make_logger,
+    peer_gone,
+    start_stack_dumper as _start_stack_dumper_impl,
+)
 
 def _block_rows(T: int) -> int:
     return min(T, ROW_BLOCK) if ROW_BLOCK > 0 else T
@@ -202,8 +195,7 @@ PIN_SERIAL = os.environ.get("KT_GPU_STREAM_PIN_SERIAL", "0") == "1"
 _HOST_NAMES = ("w13_weight", "w13_weight_scale", "w2_weight", "w2_weight_scale")
 
 
-def _log(msg: str):
-    print(f"[kt-stream] {msg}", flush=True)
+_log = _make_logger("kt-stream")
 
 
 def _collapse_arenas(arenas) -> None:
@@ -2417,26 +2409,7 @@ _failed = False
 
 
 def _start_stack_dumper():
-    """KT_GPU_STREAM_DEBUG=<seconds>: print the main thread's stack every
-    <seconds> (ptrace is off on this host, so py-spy cannot)."""
-    period = float(os.environ.get("KT_GPU_STREAM_DEBUG", "0") or 0)
-    if period <= 0:
-        return
-    import sys
-    import threading
-
-    main_id = threading.main_thread().ident
-    rank = get_parallel().tp_rank
-
-    def loop():
-        while True:
-            time.sleep(period)
-            fr = sys._current_frames().get(main_id)
-            if fr is None:
-                continue
-            _log(f"rank{rank} main thread stack:" + chr(10) + "".join(traceback.format_stack(fr)[-12:]))
-
-    threading.Thread(target=loop, daemon=True, name="kt-stream-stackdump").start()
+    _start_stack_dumper_impl(_log, lambda: get_parallel().tp_rank)
 
 
 _ckpt_cache = {}

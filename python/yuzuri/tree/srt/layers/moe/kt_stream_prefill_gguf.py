@@ -83,12 +83,9 @@ def _scratch_region():
         return contextlib.nullcontext()
 
 
-def _log(msg: str):
-    print(f"[kt-stream-gguf {time.strftime('%H:%M:%S')}] {msg}", flush=True)
+from yuzuri.tree.srt.layers.moe._kt_common import align64 as _align64, make_logger as _make_logger
 
-
-def _align64(n: int) -> int:
-    return (n + 63) & ~63
+_log = _make_logger("kt-stream-gguf", timestamp=True)
 
 
 class _Slot:

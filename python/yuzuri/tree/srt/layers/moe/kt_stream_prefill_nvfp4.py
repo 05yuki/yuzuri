@@ -45,10 +45,12 @@ from sglang.srt.runtime_context import get_parallel
 
 
 
-def _peer_gone(t0: float) -> bool:
-    from sglang.srt.layers.moe import kt_stream_prefill
-
-    return kt_stream_prefill.peer_gone(t0)
+from yuzuri.tree.srt.layers.moe._kt_common import (
+    align64 as _align64,
+    make_logger as _make_logger,
+    peer_gone as _peer_gone,
+    start_stack_dumper as _start_stack_dumper_impl,
+)
 
 def get_tensor_model_parallel_rank() -> int:
     return get_parallel().tp_rank
@@ -91,8 +93,7 @@ SCALE_BYTES = os.environ.get("KT_GPU_STREAM_SCALE_BYTES", "0") == "1"
 SCALE_BYTES_VERIFY = os.environ.get("KT_GPU_STREAM_SCALE_BYTES_VERIFY", "0") == "1"
 
 
-def _log(msg: str):
-    print(f"[kt-stream] {msg}", flush=True)
+_log = _make_logger("kt-stream")
 
 
 def _swizzle(s: torch.Tensor) -> torch.Tensor:
@@ -124,8 +125,6 @@ def _physical_to_logical(layer_idx: int, n: int) -> List[int]:
     return [int(v) for v in meta.physical_to_logical_map_cpu[layer_idx][:n].tolist()]
 
 
-def _align64(n: int) -> int:
-    return (n + 63) & ~63
 
 
 # KT_SCALE_ARENA_CODES=1 (kt-kernel): a scale arena block is a one-byte code per 16 elements
@@ -1355,23 +1354,7 @@ _failed = False
 
 
 def _start_stack_dumper():
-    period = float(os.environ.get("KT_GPU_STREAM_DEBUG", "0") or 0)
-    if period <= 0:
-        return
-    import sys
-    import threading
-
-    main_id = threading.main_thread().ident
-    rank = get_tensor_model_parallel_rank()
-
-    def loop():
-        while True:
-            time.sleep(period)
-            fr = sys._current_frames().get(main_id)
-            if fr is not None:
-                _log(f"rank{rank} main thread stack:" + chr(10) + "".join(traceback.format_stack(fr)[-12:]))
-
-    threading.Thread(target=loop, daemon=True, name="kt-stream-stackdump").start()
+    _start_stack_dumper_impl(_log, get_tensor_model_parallel_rank)
 
 
 # KT_GPU_STREAM_EARLY_INIT=1: build the streamer and cudaHostRegister every

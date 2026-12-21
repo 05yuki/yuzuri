@@ -37,13 +37,7 @@ import os
 _SAID = set()
 
 
-def _say_once(where, exc):
-    """One line the first time a guarded step fails for a reason other than its module being off, so an SGLang that
-    changed under it shows in the log."""
-    if isinstance(exc, ImportError) or where in _SAID:
-        return
-    _SAID.add(where)
-    print(f"[yuzuri] {where}: {type(exc).__name__}: {exc} (said once)", flush=True)
+from yuzuri.tree.srt.layers.moe._kt_common import say_once as _say_once
 
 
 ENABLED = os.environ.get("KT_PREFILL_PLAN", "0") == "1"

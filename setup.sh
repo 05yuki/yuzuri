@@ -108,7 +108,7 @@ for name in sorted(_patched.MODULES):
     fi
   fi
   # libyuzuri_sm120_decode.so: CUDA GDP decode/prefill/verify, MXFP8 GEMV, non-gated MXFP4 MoE, fused doorbell
-  sm120_src="$here/csrc/sm120_decode.cu"
+  sm120_src="$here/python/yuzuri/csrc/sm120_decode.cu"
   sm120_lib="$here/python/yuzuri/hooks/libyuzuri_sm120_decode.so"
   if [[ -f "$sm120_src" ]] && [[ ! -f "$sm120_lib" || "$sm120_src" -nt "$sm120_lib" ]]; then
     nvcc_bin=""

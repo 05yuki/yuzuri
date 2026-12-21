@@ -222,8 +222,9 @@ STATE = {"k": None, "want": True, "since": 0, "lent_slots": 0, "any_lent": False
          "hooked": False, "calls": 0, "checks": 0}
 
 
-def _log(msg: str) -> None:
-    print(f"[kt-kv-hot {time.strftime('%H:%M:%S')}] {msg}", flush=True)
+from yuzuri.tree.srt.layers.moe._kt_common import make_logger as _make_logger
+
+_log = _make_logger("kt-kv-hot", timestamp=True)
 
 
 def load_count(n: int) -> int:

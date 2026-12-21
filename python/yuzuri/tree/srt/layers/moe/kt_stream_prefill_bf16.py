@@ -57,18 +57,18 @@ ROW_BLOCK = int(os.environ.get("KT_GPU_STREAM_ROW_BLOCK", "0") or 0)
 
 
 
-def _peer_gone(t0: float) -> bool:
-    from sglang.srt.layers.moe import kt_stream_prefill
-
-    return kt_stream_prefill.peer_gone(t0)
+from yuzuri.tree.srt.layers.moe._kt_common import (
+    make_logger as _make_logger,
+    peer_gone as _peer_gone,
+    start_stack_dumper as _start_stack_dumper_impl,
+)
 
 def _rows(T: int) -> int:
     """Rows a kernel call takes for a chunk of T rows."""
     return min(T, ROW_BLOCK) if ROW_BLOCK > 0 else T
 
 
-def _log(msg: str):
-    print(f"[kt-stream] {msg}", flush=True)
+_log = _make_logger("kt-stream")
 
 
 class _DeviceSlot:
@@ -839,23 +839,7 @@ _failed = False
 
 
 def _start_stack_dumper():
-    period = float(os.environ.get("KT_GPU_STREAM_DEBUG", "0") or 0)
-    if period <= 0:
-        return
-    import sys
-    import threading
-
-    main_id = threading.main_thread().ident
-    rank = get_parallel().tp_rank
-
-    def loop():
-        while True:
-            time.sleep(period)
-            fr = sys._current_frames().get(main_id)
-            if fr is not None:
-                _log(f"rank{rank} main thread stack:" + chr(10) + "".join(traceback.format_stack(fr)[-12:]))
-
-    threading.Thread(target=loop, daemon=True, name="kt-stream-stackdump").start()
+    _start_stack_dumper_impl(_log, lambda: get_parallel().tp_rank)
 
 
 def stream_prefill_for(method, layer, num_tokens: int) -> Optional[KTStreamPrefill]:

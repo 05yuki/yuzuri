@@ -1,17 +1,42 @@
-"""SWA eviction between a prefill's chunks under the overlap scheduler: SGLang keeps the launch chunk
-(chunked_prefill_size) behind the prefix; the chunk in flight is the one the plan gave this request
-(kt_prefill_plan.chunk_in_flight). With the launch chunk a 35K request held every chunk's SWA until it ended."""
+"""Sliding-window attention pool guard and in-flight chunk eviction hooks.
+
+  - `pool_configurator.py`: stop launch if the SWA pool cannot seat one prefill chunk + one page.
+  - `schedule_batch.py`: use `kt_prefill_plan.chunk_in_flight` instead of launch chunk for SWA eviction
+    under the overlap scheduler.
+"""
 import threading
 
 from yuzuri._finder import after_import
 from yuzuri.hooks._seam import wrap
 
-REPLACES = ["srt/managers/schedule_batch.py"]
+REPLACES = [
+    "srt/model_executor/pool_configurator.py",
+    "srt/managers/schedule_batch.py",
+]
 
 _IN = threading.local()
 
 
-def _install(m):
+def _install_pool_guard(m):
+    def make(orig):
+        def _compute_dsv4_sizes(self, full_token, page_size):
+            got = orig(self, full_token, page_size)
+            chunk = m.get_schedule().chunked_prefill_size
+            swa = got.swa_max_total_num_tokens
+            if chunk and chunk > 0 and swa < chunk + page_size:
+                raise ValueError(
+                    f"SWA pool ({swa} tokens) is smaller than one prefill chunk ({chunk}) plus a page ({page_size}), "
+                    f"so no request can be admitted. The pool is full_tokens ({got.full_max_total_num_tokens}) * "
+                    f"swa_full_tokens_ratio ({getattr(self, 'swa_ratio', '?')}); raise --swa-full-tokens-ratio or "
+                    f"--max-total-tokens, or lower --chunked-prefill-size.")
+            return got
+
+        return _compute_dsv4_sizes
+
+    wrap(m.DSV4PoolConfigurator, "_compute_dsv4_sizes", ["self", "full_token", "page_size"], make)
+
+
+def _install_chunk_in_flight(m):
     def _overlap(batch):
         # the batch's own switch up to SGLang #54508; after it, the schedule's launches_before_result
         flag = getattr(batch, "enable_overlap", None)
@@ -46,4 +71,5 @@ def _install(m):
     wrap(m.ScheduleBatch, "_evict_swa", ["self", "req", "pre_len", "..."], make_inner)
 
 
-after_import("sglang.srt.managers.schedule_batch", _install)
+after_import("sglang.srt.model_executor.pool_configurator", _install_pool_guard)
+after_import("sglang.srt.managers.schedule_batch", _install_chunk_in_flight)
