@@ -124,6 +124,8 @@ _PEER_SAID = {}
 
 from yuzuri.tree.srt.layers.moe._kt_common import (
     make_logger as _make_logger,
+    next_power_of_2,
+    stream_group_graph,
     peer_gone,
     start_stack_dumper as _start_stack_dumper_impl,
 )
@@ -1816,11 +1818,12 @@ class KTStreamPrefill:
                 add_routes(acc, t, down, bl, base, n, r0, r1)
             stats["moe_enq"] += time.perf_counter() - t0
 
-    def _group_body(self, layer, gi: int, base: int, n: int, xq, sf, topk_weights, ids32, acc, out):
+    def _group_body(self, layer, gi: int, base: int, n: int, g):
         """Scale prep + MoE + accumulate for one group, on the current stream.
         Captured into a graph in graph mode; run eagerly otherwise."""
         from flashinfer import block_scale_interleave
 
+        xq, sf, topk_weights, ids32, acc, out = g["xq"], g["sf"], g["w"], g["ids"], g["acc"], g["out"]
         slot = self.slots[gi % 2]
         N, K = self.N, self.K
         if ZEROCOPY and W16:
@@ -2155,59 +2158,16 @@ class KTStreamPrefill:
             self._gin_base[name] = base
         return base[:need].view(dtype).view(shape)
 
-    def _trim_graphs(self):
-        """Drop the graphs of the least recently used row counts beyond
-        GRAPH_KEEP, never those of the largest (the full chunk)."""
-        top = max(self._graph_use)
-        old = [t for t in self._graph_use if t != top]
-        if len(old) <= GRAPH_KEEP:
-            return
-        drop = set(old[: len(old) - GRAPH_KEEP])
-        torch.cuda.synchronize(self.device)
-        for k in [k for k in self._graphs if k[0] in drop]:
-            del self._graphs[k]
-        for t in drop:
-            del self._graph_use[t]
-
     def _graph_for(self, layer, T: int, gi: int, base: int, n: int, g):
-        key = (T, gi)
-        graph = self._graphs.get(key)
-        self._graph_use.pop(T, None)
-        self._graph_use[T] = None
-        if graph is None:
-            t0 = time.perf_counter()
-            # Warm up once eagerly on the capture stream (lazy inits, autotuner
-            # cache), then capture. The slot may hold anything at this point;
-            # only the launch structure matters.
-            cs = self._capture_stream
-            cs.wait_stream(torch.cuda.current_stream(self.device))
-            # The eager warm-up must not touch the real accumulator: it ran
-            # acc.add_ once more than the replay, so the first request per
-            # chunk size carried the streamed experts twice (09-14, found on
-            # the Qwen3.5-35B bf16 edition with a torch reference check).
-            scratch = torch.zeros_like(g["acc"])
-            with torch.cuda.stream(cs):
-                self._group_body(layer, gi, base, n, g["xq"], g["sf"], g["w"], g["ids"], scratch, g["out"])
-            cs.synchronize()
-            del scratch
-            graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph, pool=self._graph_pool, stream=cs):
-                self._group_body(layer, gi, base, n, g["xq"], g["sf"], g["w"], g["ids"], g["acc"], g["out"])
-            torch.cuda.current_stream(self.device).wait_stream(cs)
-            self._graphs[key] = graph
-            self._trim_graphs()
-            if TIMING:
-                _log(f"rank{self.rank} captured group graph T={T} gi={gi} n={n} in {(time.perf_counter()-t0)*1e3:.0f} ms")
-        return graph
+        return stream_group_graph(
+            self, (T, gi), (layer, gi, base, n), g, GRAPH_KEEP, _log if TIMING else None,
+        )
 
     # -- one layer ----------------------------------------------------------
 
     def run(self, method, layer, dispatch_output, physical_ids: torch.Tensor) -> torch.Tensor:
         """Sum of the streamed experts' outputs for this layer, [tokens, hidden]."""
         from flashinfer import mxfp8_quantize
-        def next_power_of_2(n: int) -> int:
-            return 1 << (n - 1).bit_length() if n > 0 else 1
-
         x = dispatch_output.hidden_states
         T = x.shape[0]
         acc = torch.zeros((T, self.K), dtype=torch.bfloat16, device=x.device)

@@ -48,6 +48,8 @@ from sglang.srt.runtime_context import get_parallel
 from yuzuri.tree.srt.layers.moe._kt_common import (
     align64 as _align64,
     make_logger as _make_logger,
+    next_power_of_2,
+    stream_group_graph,
     peer_gone as _peer_gone,
     start_stack_dumper as _start_stack_dumper_impl,
 )
@@ -1166,20 +1168,6 @@ class KTStreamPrefill:
         g["g1"][:n].copy_(g1[base:base + n])
         g["g2"][:n].copy_(g2[base:base + n])
 
-    def _trim_graphs(self):
-        """Drop the graphs of the least recently used row counts beyond
-        GRAPH_KEEP, never those of the largest (the full chunk)."""
-        top = max(self._graph_use)
-        old = [t for t in self._graph_use if t != top]
-        if len(old) <= GRAPH_KEEP:
-            return
-        drop = set(old[: len(old) - GRAPH_KEEP])
-        torch.cuda.synchronize(self.device)
-        for k in [k for k in self._graphs if k[0] in drop]:
-            del self._graphs[k]
-        for t in drop:
-            del self._graph_use[t]
-
     def _cutile_rows(self, T: int) -> None:
         """The cuTile path holds one row count's graphs, graph inputs and runner workspaces at a time: FlashInfer's
         runner keeps a workspace per token bucket, and those of earlier windows stayed while a larger one was made (a
@@ -1203,41 +1191,14 @@ class KTStreamPrefill:
         self._ct_T = T
 
     def _graph_for(self, layer, T: int, gi: int, base: int, n: int, g):
-        key = (T, gi)
-        graph = self._graphs.get(key)
-        self._graph_use.pop(T, None)
-        self._graph_use[T] = None
-        if graph is None:
-            t0 = time.perf_counter()
-            cs = self._capture_stream
-            cs.wait_stream(torch.cuda.current_stream(self.device))
-            # The eager warm-up (lazy inits, kernel selection) must not touch
-            # the real accumulator: it ran acc.add_ once more than the replay
-            # and the first request per chunk size carried the streamed
-            # experts twice (09-14 refcheck).
-            gw = dict(g)
-            gw["acc"] = torch.zeros_like(g["acc"])
-            with torch.cuda.stream(cs):
-                self._group_body(layer, gi, base, n, gw)
-            cs.synchronize()
-            del gw
-            graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph, pool=self._graph_pool, stream=cs):
-                self._group_body(layer, gi, base, n, g)
-            torch.cuda.current_stream(self.device).wait_stream(cs)
-            self._graphs[key] = graph
-            self._trim_graphs()
-            if TIMING and gi == 0:
-                _log(f"rank{self.rank} captured group graph T={T} gi={gi} n={n} in {(time.perf_counter()-t0)*1e3:.0f} ms")
-        return graph
+        return stream_group_graph(
+            self, (T, gi), (layer, gi, base, n), g, GRAPH_KEEP, _log if TIMING and gi == 0 else None,
+        )
 
     # -- one layer ----------------------------------------------------------
 
     def run(self, method, layer, dispatch_output, physical_ids: torch.Tensor) -> torch.Tensor:
         """Sum of the streamed experts' outputs for this layer, [tokens, hidden]."""
-        def next_power_of_2(n: int) -> int:
-            return 1 << (n - 1).bit_length() if n > 0 else 1
-
         x = dispatch_output.hidden_states
         rows = x.shape[0]
         T = rows

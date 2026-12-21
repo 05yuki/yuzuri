@@ -83,7 +83,12 @@ def _scratch_region():
         return contextlib.nullcontext()
 
 
-from yuzuri.tree.srt.layers.moe._kt_common import align64 as _align64, make_logger as _make_logger
+from yuzuri.tree.srt.layers.moe._kt_common import (
+    align64 as _align64,
+    make_logger as _make_logger,
+    next_power_of_2,
+    stream_group_graph,
+)
 
 _log = _make_logger("kt-stream-gguf", timestamp=True)
 
@@ -473,51 +478,17 @@ class KTStreamPrefillGGUF:
         g["acc"].zero_()
         return g
 
-    def _trim_graphs(self):
-        top = max(self._graph_use)
-        old = [t for t in self._graph_use if t != top]
-        if len(old) <= GRAPH_KEEP:
-            return
-        drop = set(old[: len(old) - GRAPH_KEEP])
-        torch.cuda.synchronize(self.device)
-        for k in [k for k in self._graphs if k[0] in drop]:
-            del self._graphs[k]
-        for t in drop:
-            del self._graph_use[t]
-            self._gin.pop(t, None)
-
     def _graph_for(self, layer, layer_idx: int, T: int, gi: int, base: int, n: int, g):
         key = (T, gi, n, self._layer_types[layer_idx])
-        graph = self._graphs.get(key)
-        self._graph_use.pop(T, None)
-        self._graph_use[T] = None
-        if graph is None:
-            t0 = time.perf_counter()
-            cs = self._capture_stream
-            cs.wait_stream(torch.cuda.current_stream(self.device))
-            gw = dict(g)
-            gw["acc"] = torch.zeros_like(g["acc"])
-            with torch.cuda.stream(cs):
-                self._group_body(layer, layer_idx, gi, base, n, gw)
-            cs.synchronize()
-            del gw
-            graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph, pool=self._graph_pool, stream=cs):
-                self._group_body(layer, layer_idx, gi, base, n, g)
-            torch.cuda.current_stream(self.device).wait_stream(cs)
-            self._graphs[key] = graph
-            self._trim_graphs()
-            if TIMING and gi == 0:
-                _log(f"rank{self.rank} captured group graph T={T} gi={gi} n={n} types={key[3]} in {(time.perf_counter()-t0)*1e3:.0f} ms")
-        return graph
+        return stream_group_graph(
+            self, key, (layer, layer_idx, gi, base, n), g, GRAPH_KEEP,
+            _log if TIMING and gi == 0 else None, row_inputs=self._gin,
+        )
 
     # -- one layer ----------------------------------------------------------
 
     def run(self, method, layer, dispatch_output, physical_ids: torch.Tensor) -> torch.Tensor:
         """Sum of the streamed experts' outputs for this layer, [tokens, hidden]."""
-        def next_power_of_2(n: int) -> int:
-            return 1 << (n - 1).bit_length() if n > 0 else 1
-
         x = dispatch_output.hidden_states
         rows = x.shape[0]
         T = rows

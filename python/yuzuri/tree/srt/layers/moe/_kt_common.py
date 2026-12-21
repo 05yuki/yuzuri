@@ -64,3 +64,55 @@ def start_stack_dumper(log_fn: Callable[[str], None], get_rank: Callable[[], int
             log_fn(f"rank{rank} main thread stack:\n" + "".join(traceback.format_stack(fr)[-12:]))
 
     threading.Thread(target=loop, daemon=True, name="kt-stream-stackdump").start()
+
+
+def next_power_of_2(n: int) -> int:
+    return 1 << (n - 1).bit_length() if n > 0 else 1
+
+
+def stream_group_graph(owner, key, args, inputs, keep, log=None, *, row_inputs=None):
+    """Cache a group capture by (rows, group, *layout), keeping the largest row count."""
+    rows, group = key[:2]
+    use = owner._graph_use
+    use.pop(rows, None)
+    use[rows] = None
+    graph = owner._graphs.get(key)
+    if graph is not None:
+        return graph
+
+    import torch
+
+    start = time.perf_counter()
+    stream = owner._capture_stream
+    # Warm-up must never add streamed experts to the real accumulator twice.
+    # Queue the scratch initialization before the capture stream waits for it.
+    warm = dict(inputs)
+    warm["acc"] = torch.zeros_like(inputs["acc"])
+    stream.wait_stream(torch.cuda.current_stream(owner.device))
+    with torch.cuda.stream(stream):
+        owner._group_body(*args, warm)
+    stream.synchronize()
+    del warm
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, pool=owner._graph_pool, stream=stream):
+        owner._group_body(*args, inputs)
+    torch.cuda.current_stream(owner.device).wait_stream(stream)
+    owner._graphs[key] = graph
+
+    largest = max(use)
+    old = [t for t in use if t != largest]
+    if len(old) > keep:
+        drop = set(old[:len(old) - keep])
+        torch.cuda.synchronize(owner.device)
+        for k in [k for k in owner._graphs if k[0] in drop]:
+            del owner._graphs[k]
+        for t in drop:
+            del use[t]
+            if row_inputs is not None:
+                row_inputs.pop(t, None)
+
+    if log:
+        layout = f" types={key[3]}" if len(key) == 4 else ""
+        log(f"rank{owner.rank} captured group graph T={rows} gi={group} n={args[-1]}{layout} "
+            f"in {(time.perf_counter()-start)*1e3:.0f} ms")
+    return graph
