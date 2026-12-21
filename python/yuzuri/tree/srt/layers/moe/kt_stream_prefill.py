@@ -119,10 +119,8 @@ ROW_BLOCK = int(os.environ.get("KT_GPU_STREAM_ROW_BLOCK", "0") or 0)
 
 
 
-_PEER_SAID = {}
-
-
 from yuzuri.tree.srt.layers.moe import _kt_stream_arenas as _arena_io
+from yuzuri.tree.srt.layers.moe import _kt_stream_engine as engine
 from yuzuri.tree.srt.layers.moe._kt_common import (
     make_logger as _make_logger,
     next_power_of_2,
@@ -1632,95 +1630,64 @@ class KTStreamPrefill:
         b32 = bounds.to(torch.int32)
         bl = bounds.tolist()
         lim = self.swiglu_limit_value if SWIGLU_CLAMP else None
-        if not self._use_ring:
-            self._stage_zc(layer_idx, 0, groups[0], stats)
+        if self._use_ring:
+            # Ring-buffered zero-copy MMQ with optional inter-layer expert prefetch.
+            staged = {}
             for gi, experts in enumerate(groups):
-                base, n = experts[0], len(experts)
-                slot = self.slots[gi % 2]
-                lo, hi = bl[base], bl[base + n]
-                t0 = time.perf_counter()
-                if hi > lo:
-                    cur.wait_event(slot.dma_done)
-                    self._mmq_regroup(slot, n)
-                slot.compute_done.record(cur)
-                slot.compute_used = True
-                pending = None
-                if gi + 1 < len(groups):
-                    if self._mxc is not None and ZEROCOPY:
-                        pending = self._stage_cache_begin(layer_idx, gi + 1, groups[gi + 1], stats)
-                    else:
-                        self._stage_zc(layer_idx, gi + 1, groups[gi + 1], stats)
-                step = MMQ_ROUTES if MMQ_ROUTES > 0 else max(1, hi - lo)
-                for r0 in range(lo, hi, step):
-                    r1 = min(hi, r0 + step)
-                    r = order[r0:r1]
-                    t = torch.div(r, topk, rounding_mode="floor")
-                    sidx = r - t * topk
-                    e1 = e_sorted[r0:r1] - base
-                    bb = (b32[base:base + n + 1] - r0).clamp_(0, r1 - r0)
-                    xc = x.index_select(0, t)
-                    gate = MMQ.moe_mmq_sorted(xc, self._mmq_blk[0][:n], e1, bb, GGML_TYPE_MXFP4, self.N).view(-1, self.N)
-                    up = MMQ.moe_mmq_sorted(xc, self._mmq_blk[1][:n], e1, bb, GGML_TYPE_MXFP4, self.N).view(-1, self.N)
-                    if lim is not None:
-                        gate.clamp_(max=lim)
-                        up.clamp_(-lim, lim)
-                    h = (torch.nn.functional.silu(gate) * up).to(torch.bfloat16)
-                    down = MMQ.moe_mmq_sorted(h, self._mmq_blk[2][:n], e1, bb, GGML_TYPE_MXFP4, self.K).view(-1, self.K)
-                    down.mul_(topk_weights[t, sidx].to(torch.float32).unsqueeze(1))
-                    add_routes(acc, t, down, bl, base, n, r0, r1)
-                stats["moe_enq"] += time.perf_counter() - t0
-                if pending is not None:
-                    self._stage_cache_end(pending, stats)
-            return
-
-        # Ring-buffered zero-copy MMQ with optional inter-layer expert prefetch.
-        staged = {}
-        for gi, experts in enumerate(groups):
-            pk = (layer_idx, experts[0], len(experts))
-            if pk in self._prefetched:
-                staged[gi] = self._prefetched.pop(pk)
-        if self._prefetched:
-            for old_idx in self._prefetched.values():
-                self._free_slots.append(old_idx)
-            self._prefetched.clear()
-        next_to_stage = 0
-        while next_to_stage < len(groups) and next_to_stage in staged:
-            next_to_stage += 1
-        if 0 not in staged:
-            staged[0] = self._alloc_stage_zc(layer_idx, groups[0][0], len(groups[0]), stats)
-            next_to_stage = 1
-            while next_to_stage < len(groups) and next_to_stage in staged:
+                pk = (layer_idx, experts[0], len(experts))
+                if pk in self._prefetched:
+                    staged[gi] = self._prefetched.pop(pk)
+            if self._prefetched:
+                for old_idx in self._prefetched.values():
+                    self._free_slots.append(old_idx)
+                self._prefetched.clear()
+            if 0 not in staged:
+                staged[0] = self._alloc_stage_zc(layer_idx, groups[0][0], len(groups[0]), stats)
+            next_to_stage = 0
+            while next_to_stage in staged:
                 next_to_stage += 1
-        next_L = self._next_layer.get(layer_idx) if INTER_PREFETCH else None
-        next_L_gi = 0
+            next_L = self._next_layer.get(layer_idx) if INTER_PREFETCH else None
+            next_L_gi = 0
+        else:
+            self._stage_zc(layer_idx, 0, groups[0], stats)
         for gi, experts in enumerate(groups):
             base, n = experts[0], len(experts)
-            slot_idx = staged.pop(gi) if gi in staged else self._alloc_stage_zc(layer_idx, base, n, stats)
+            if self._use_ring:
+                slot_idx = staged.pop(gi) if gi in staged else self._alloc_stage_zc(layer_idx, base, n, stats)
+            else:
+                slot_idx = gi % 2
             slot = self.slots[slot_idx]
             lo, hi = bl[base], bl[base + n]
             t0 = time.perf_counter()
             if hi > lo:
                 cur.wait_event(slot.dma_done)
                 self._mmq_regroup(slot, n)
-            slot.compute_done.record(cur)
-            slot.compute_used = True
-            self._free_slots.append(slot_idx)
-            # Refill lookahead queue using every free slot (reused slots wait on compute_done on transfer_stream).
-            while self._free_slots:
-                if next_to_stage < len(groups):
-                    ex = groups[next_to_stage]
-                    staged[next_to_stage] = self._alloc_stage_zc(layer_idx, ex[0], len(ex), stats)
-                    next_to_stage += 1
-                    while next_to_stage < len(groups) and next_to_stage in staged:
+            # Regroup copies the weights, so DMA can reuse this slot before the matmuls.
+            engine.complete(slot, cur)
+            pending = None
+            if self._use_ring:
+                self._free_slots.append(slot_idx)
+                # Refill lookahead queue using every free slot (reused slots wait on compute_done on transfer_stream).
+                while self._free_slots:
+                    if next_to_stage < len(groups):
+                        ex = groups[next_to_stage]
+                        staged[next_to_stage] = self._alloc_stage_zc(layer_idx, ex[0], len(ex), stats)
                         next_to_stage += 1
-                elif next_L is not None and next_L_gi < len(groups):
-                    ex = groups[next_L_gi]
-                    self._prefetched[(next_L, ex[0], len(ex))] = self._alloc_stage_zc(
-                        next_L, ex[0], len(ex), stats
-                    )
-                    next_L_gi += 1
+                        while next_to_stage < len(groups) and next_to_stage in staged:
+                            next_to_stage += 1
+                    elif next_L is not None and next_L_gi < len(groups):
+                        ex = groups[next_L_gi]
+                        self._prefetched[(next_L, ex[0], len(ex))] = self._alloc_stage_zc(
+                            next_L, ex[0], len(ex), stats
+                        )
+                        next_L_gi += 1
+                    else:
+                        break
+            elif gi + 1 < len(groups):
+                if self._mxc is not None and ZEROCOPY:
+                    pending = self._stage_cache_begin(layer_idx, gi + 1, groups[gi + 1], stats)
                 else:
-                    break
+                    self._stage_zc(layer_idx, gi + 1, groups[gi + 1], stats)
             step = MMQ_ROUTES if MMQ_ROUTES > 0 else max(1, hi - lo)
             for r0 in range(lo, hi, step):
                 r1 = min(hi, r0 + step)
@@ -1740,6 +1707,8 @@ class KTStreamPrefill:
                 down.mul_(topk_weights[t, sidx].to(torch.float32).unsqueeze(1))
                 add_routes(acc, t, down, bl, base, n, r0, r1)
             stats["moe_enq"] += time.perf_counter() - t0
+            if pending is not None:
+                self._stage_cache_end(pending, stats)
 
     def _group_body(self, layer, gi: int, base: int, n: int, g):
         """Scale prep + MoE + accumulate for one group, on the current stream.
@@ -2047,39 +2016,7 @@ class KTStreamPrefill:
         return g
 
     def _gin_view(self, name, T, shape, dtype, device):
-        """A view of the head of the shared base for `name`, grown to
-        max(T, 2048) rows' worth of bytes when this T does not fit."""
-        numel = 1
-        for d in shape:
-            numel *= int(d)
-        esize = torch.empty((), dtype=dtype).element_size()
-        need = numel * esize
-        base = self._gin_base.get(name)
-        if base is None or base.numel() < need:
-            from sglang.srt.layers.moe import kt_lend
-
-            rows = max(T, 2048)
-            if kt_lend.ENABLED:
-                # in whole steps of GIN_STEP rows, not the launch chunk: with the
-                # prefill plan that is its cap (36,864), far above any chunk the
-                # memory allows, and these buffers sit in every window's scratch
-                # (1,081 MiB at the cap; 131K planned in 4,096-row chunks for it)
-                rows = -(-rows // GIN_STEP) * GIN_STEP if GIN_STEP > 0 else max(rows, kt_lend._chunk())
-            nbytes = max(need, -(-need * rows // T))
-            nbytes = -(-nbytes // 256) * 256
-            if base is not None:
-                # views of the older base, and the graphs captured on them, keep it
-                # alive: drop them all so it goes back to the scratch
-                torch.cuda.synchronize(device)
-                self._gin.clear()
-                self._graphs.clear()
-                self._graph_use.clear()
-                del base
-                self._gin_base.pop(name, None)
-            with kt_lend.scratch_region():
-                base = torch.zeros(nbytes, dtype=torch.uint8, device=device)
-            self._gin_base[name] = base
-        return base[:need].view(dtype).view(shape)
+        return engine.input_view(self, name, T, shape, dtype, device, GIN_STEP, drop_old=True)
 
     def _graph_for(self, layer, T: int, gi: int, base: int, n: int, g):
         return stream_group_graph(
@@ -2161,9 +2098,7 @@ class KTStreamPrefill:
         topk_weights = dispatch_output.topk_output.topk_weights
         first = method.num_gpu_experts
         last = method.global_num_experts
-        groups = [
-            list(range(b, min(b + self.G, last))) for b in range(first, last, self.G)
-        ]
+        groups = engine.expert_groups(first, last, self.G)
         cpu_groups = cpu_groups_for(T)
         if cpu_groups:
             groups = groups[: max(1, len(groups) - cpu_groups)]
@@ -2187,32 +2122,24 @@ class KTStreamPrefill:
             g = self._graph_inputs(T, x, physical_ids, topk_weights)
             cur = torch.cuda.current_stream(self.device)
             layer_idx = method.kt_config.layer_idx
-            if ZEROCOPY:
-                self._stage_zc(layer_idx, 0, groups[0], stats)
-            else:
-                self._stage(method, 0, groups[0], stats)
-            if self._clamp_counts is not None:
-                self._clamp_lid.fill_(layer_idx)
-            for gi, experts in enumerate(groups):
-                slot = self.slots[gi % 2]
+
+            def stage(i, experts):
+                if ZEROCOPY:
+                    self._stage_zc(layer_idx, i, experts, stats)
+                else:
+                    self._stage(method, i, experts, stats)
+
+            for gi, experts, slot in engine.staged_groups(self.slots, groups, stage):
+                if gi == 0 and self._clamp_counts is not None:
+                    self._clamp_lid.fill_(layer_idx)
                 graph = self._graph_for(layer, T, gi, experts[0], len(experts), g)
-                t1 = time.perf_counter()
-                cur.wait_event(slot.dma_done)
-                graph.replay()
-                slot.compute_done.record(cur)
-                slot.compute_used = True
-                stats["moe_enq"] += time.perf_counter() - t1
+                engine.replay(slot, cur, graph, stats, "moe_enq")
                 if REFCHECK and layer_idx in REFCHECK_LAYERS and gi < REFCHECK_GROUPS:
                     cur.synchronize()
                     try:
                         self._reference_check(layer_idx, gi, experts[0], len(experts), x, g["ids"], g["w"], g["out"])
                     except Exception as exc:  # diagnostics must not take the server down
                         _log(f"rank{self.rank} refcheck failed: {exc!r}")
-                if gi + 1 < len(groups):
-                    if ZEROCOPY:
-                        self._stage_zc(layer_idx, gi + 1, groups[gi + 1], stats)
-                    else:
-                        self._stage(method, gi + 1, groups[gi + 1], stats)
             if REFCHECK and CPUCHECK and layer_idx in REFCHECK_LAYERS:
                 # Whole-layer check against kt-kernel's CPU experts on the same
                 # input: all-reduce the streamed partial sums (both ranks take
@@ -2263,11 +2190,12 @@ class KTStreamPrefill:
 
             prof = profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA])
             prof.__enter__()
-        self._stage(method, 0, groups[0], stats)
-        for gi, experts in enumerate(groups):
+
+        def stage_eager(i, experts):
+            self._stage(method, i, experts, stats)
+
+        for gi, experts, _ in engine.staged_groups(self.slots, groups, stage_eager):
             self._compute(layer, gi, experts[0], len(experts), xq, sf, topk_weights, ids, acc, stats)
-            if gi + 1 < len(groups):
-                self._stage(method, gi + 1, groups[gi + 1], stats)
         if prof is not None:
             prof.__exit__(None, None, None)
             table = prof.key_averages().table(sort_by="self_cpu_time_total", row_limit=30, max_name_column_width=60)

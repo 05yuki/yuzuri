@@ -46,6 +46,7 @@ from sglang.srt.runtime_context import get_parallel
 
 
 from yuzuri.tree.srt.layers.moe import _kt_stream_arenas as _arena_io
+from yuzuri.tree.srt.layers.moe import _kt_stream_engine as engine
 from yuzuri.tree.srt.layers.moe._kt_common import (
     align64 as _align64,
     make_logger as _make_logger,
@@ -986,7 +987,6 @@ class KTStreamPrefill:
         ar = self._arenas[layer_idx]
         wst, sst = ar[0][1], ar[3][1]
         first = 0 if getattr(method.gpu_method, "streams_hot_experts", False) else method.num_gpu_experts
-        s2g, s2d = self._s2.get(layer_idx, (None, None))
         e2m1 = torch.tensor([0, .5, 1, 1.5, 2, 3, 4, 6, -0, -.5, -1, -1.5, -2, -3, -4, -6], device=self.device)
 
         def deq(wb, sb, rows, cols, s2):
@@ -996,25 +996,17 @@ class KTStreamPrefill:
             sc = sb.to(self.device).view(rows, cols // 16).float().repeat_interleave(16, 1)
             return v * sc * s2
 
-        ref = torch.zeros_like(acc, dtype=torch.float32)
-        ids64 = ids.to(torch.int64)
-        xf = x.float()
-        used = 0
-        for e in range(first, self._num_experts(layer_idx)):
-            rows, cols = torch.where(ids64 == e)
-            if rows.numel() == 0:
-                continue
-            used += 1
+        def load(e):
             gs = ar[3][0][e * sst:e * sst + 4 * N * (K // 16)].view(torch.float32)
             us = ar[4][0][e * sst:e * sst + 4 * N * (K // 16)].view(torch.float32)
             ds = ar[5][0][e * sst:e * sst + 4 * K * (N // 16)].view(torch.float32)
             gate = deq(ar[0][0][e * wst:e * wst + N * K // 2], gs, N, K, 1.0)  # d already = e4m3 x scale_2
             up = deq(ar[1][0][e * wst:e * wst + N * K // 2], us, N, K, 1.0)
             down = deq(ar[2][0][e * wst:e * wst + K * N // 2], ds, K, N, 1.0)
-            h = xf[rows]
-            a = torch.nn.functional.silu(h @ gate.t()) * (h @ up.t())
-            o = (a @ down.t()) * w[rows, cols].float().unsqueeze(1)
-            ref.index_add_(0, rows, o)
+            return gate, up, down
+
+        experts = range(first, self._num_experts(layer_idx))
+        ref, used = engine.reference_sum(x, ids, w, acc, experts, load)
         d = (acc.float() - ref).abs()
         cos = torch.nn.functional.cosine_similarity(acc.float().flatten(), ref.flatten(), dim=0).item()
         _log(f"rank{self.rank} refcheck layer{layer_idx} T={x.shape[0]} experts_used={used}: cos={cos:.5f} "
@@ -1026,7 +1018,6 @@ class KTStreamPrefill:
         constants (input scales, scale_2 and alphas of the current group)
         are copied in before each replay."""
         g = self._gin.get(T)
-        n = x.shape[0]
         pre = _prealloc_gin.get(self.device.index)
         if g is None and pre is not None and pre[0] >= T:
             g = {k: (v[:T] if k in ("x", "ids", "w", "acc", "out") else v) for k, v in pre[1].items()}
@@ -1067,16 +1058,7 @@ class KTStreamPrefill:
                     g["a13"] = torch.ones((self.G, 2), dtype=f32, device=x.device)  # gate, up
                     g["a2c"] = torch.ones((self.G,), dtype=f32, device=x.device)
             self._gin[T] = g
-        g["x"][:n].copy_(x)
-        g["ids"][:n].copy_(physical_ids)
-        g["w"][:n].copy_(topk_weights)
-        if n < T:
-            # padding rows: no expert in any group, nothing added to acc
-            g["x"][n:].zero_()
-            g["ids"][n:].fill_(-1)
-            g["w"][n:].zero_()
-        g["acc"].zero_()
-        return g
+        return engine.fill_inputs(g, x, physical_ids, topk_weights)
 
     def _set_layer_inputs(self, g, layer, layer_idx: int = -1):
         if self.cutile and self._needs_inv_g1:
@@ -1156,27 +1138,20 @@ class KTStreamPrefill:
         if self._workspace is None and not self.cutile:
             # sized once for the prefill chunk (in blocks) and never replaced: the group graphs
             # bake its address in; in the lend scratch, so decode does not hold it
-            from flashinfer.fused_moe import cutlass_fused_moe_workspace_size
             from sglang.srt.layers.moe import kt_lend
 
             Tb = _block_rows(max(T, _chunk_rows()))
-            nbytes = cutlass_fused_moe_workspace_size(
-                Tb, self.K, self.N, self.G * layer.moe_ep_size, physical_ids.shape[1],
-                x_dtype=torch.bfloat16, weight_dtype=torch.bfloat16 if self.w16 else torch.int64,
-                output_dtype=torch.bfloat16,
-                activation_type=self._activation_type, tp_size=layer.moe_tp_size, tp_rank=layer.moe_tp_rank,
-                ep_size=layer.moe_ep_size, ep_rank=layer.moe_ep_rank, use_w4_group_scaling=False,
-                use_mxfp8_act_scaling=False, use_fused_finalize=self._use_fused_finalize, device=x.device)
-            with kt_lend.scratch_region():
-                self._workspace = torch.empty(nbytes, dtype=torch.uint8, device=x.device)
-            self._workspace_tokens = Tb
+            nbytes = engine.cutlass_workspace(
+                self, Tb, self.G * layer.moe_ep_size, physical_ids, x.device,
+                torch.bfloat16 if self.w16 else torch.int64, kt_lend.scratch_region,
+                use_w4_group_scaling=False, use_mxfp8_act_scaling=False)
             _log(f"rank{self.rank} cutlass workspace {nbytes/1e6:.0f} MB for {Tb} tokens x {self.G} experts"
                  + (f" (chunk {T} in blocks)" if Tb < T else ""))
         topk_weights = dispatch_output.topk_output.topk_weights
         # the resident experts too when the gpu method streams them (KT_GPU_STREAM_RESIDENTS)
         first = 0 if getattr(method.gpu_method, "streams_hot_experts", False) else method.num_gpu_experts
         last = self._num_experts(layer_idx)
-        groups = [list(range(b, min(b + self.G, last))) for b in range(first, last, self.G)]
+        groups = engine.expert_groups(first, last, self.G)
         stats = {"dma_enq": 0.0, "graph_enq": 0.0}
         t0 = time.perf_counter()
         if TIMING:
@@ -1195,12 +1170,11 @@ class KTStreamPrefill:
             self._build_scale_bytes(layer_idx)
         pref = self._prefetched.pop(layer_idx, None)
         self._prefetched.clear()
-        lead = min(self._n_slots - 1, len(groups))
-        for pre_gi in range(lead):
-            if pref is None or pre_gi not in pref:
-                self._stage(layer_idx, pre_gi, groups[pre_gi], stats)
-        for gi, experts in enumerate(groups):
-            slot = self.slots[gi % self._n_slots]
+
+        def stage(i, experts):
+            self._stage(layer_idx, i, experts, stats)
+
+        for gi, experts, slot in engine.staged_groups(self.slots, groups, stage, pref):
             graph = self._graph_for(layer, T, gi, experts[0], len(experts), g)
             t1 = time.perf_counter()
             self._set_group_inputs(g, layer, layer_idx, experts[0], len(experts))
@@ -1215,17 +1189,13 @@ class KTStreamPrefill:
                 c1 = torch.cuda.Event(enable_timing=True)
                 c1.record(cur)
                 stats.setdefault("gpu_ev", []).append((c0, c1))
-            slot.compute_done.record(cur)
-            slot.compute_used = True
+            engine.complete(slot, cur)
             stats["graph_enq"] += time.perf_counter() - t1
-            nxt_gi = gi + lead
-            if nxt_gi < len(groups):
-                self._stage(layer_idx, nxt_gi, groups[nxt_gi], stats)
         if INTER_PREFETCH:
             nxt_l = self._next_layer.get(layer_idx)
             if nxt_l is not None and nxt_l in self._arenas:
                 nxt_last = self._num_experts(nxt_l)
-                nxt_groups = [list(range(b, min(b + self.G, nxt_last))) for b in range(first, nxt_last, self.G)]
+                nxt_groups = engine.expert_groups(first, nxt_last, self.G)
                 nxt_lead = min(self._n_slots - 1, len(nxt_groups))
                 if not (SCALE_BYTES and not self.w16 and not self.cutile and nxt_l not in self._sb):
                     pstats = {"dma_enq": 0.0} if TIMING else stats

@@ -27,6 +27,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 import numpy as np
 import torch
 
+from yuzuri.tree.srt.layers.moe import _kt_stream_engine as engine
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.layers.moe import kt_stream_threshold
 
@@ -361,58 +362,51 @@ class _MmapLayerBank:
             fut.result()
 
 
-class _BounceSlot:
-    """Small pinned host staging slot for G experts, double-buffered with GPU _Slot."""
-
+class _HostStage:
     __slots__ = (
         "w1", "w1s", "w2", "w2s",
         "w1_np", "w1s_np", "w2_np", "w2s_np",
         "dma_done", "dma_in_flight",
     )
+
+    def _init_dma(self):
+        self.w1_np = self.w1.numpy()
+        self.w1s_np = self.w1s.numpy()
+        self.w2_np = self.w2.numpy()
+        self.w2s_np = self.w2s.numpy()
+        self.dma_done = torch.cuda.Event() if torch.cuda.is_available() else None
+        self.dma_in_flight = False
+
+    def wait_ready(self) -> None:
+        if self.dma_in_flight and self.dma_done is not None:
+            self.dma_done.synchronize()
+            self.dma_in_flight = False
+
+
+class _BounceSlot(_HostStage):
+    """Small pinned host staging slot for G experts, double-buffered with GPU _Slot."""
+
+    __slots__ = ()
 
     def __init__(self, G: int, N: int, H: int, pin: bool = True):
         self.w1 = _alloc_bounce_u8((G, N, H // 2), pin=pin)
         self.w1s = _alloc_bounce_u8((G, N, H // 32), pin=pin)
         self.w2 = _alloc_bounce_u8((G, H, N // 2), pin=pin)
         self.w2s = _alloc_bounce_u8((G, H, N // 32), pin=pin)
-        self.w1_np = self.w1.numpy()
-        self.w1s_np = self.w1s.numpy()
-        self.w2_np = self.w2.numpy()
-        self.w2s_np = self.w2s.numpy()
-        self.dma_done = torch.cuda.Event() if torch.cuda.is_available() else None
-        self.dma_in_flight = False
-
-    def wait_ready(self) -> None:
-        if self.dma_in_flight and self.dma_done is not None:
-            self.dma_done.synchronize()
-            self.dma_in_flight = False
+        self._init_dma()
 
 
-class _SingleExpertStage:
+class _SingleExpertStage(_HostStage):
     """Pinned 1-expert staging slot for dynamic hot-cache / KV-lend fills."""
 
-    __slots__ = (
-        "w1", "w1s", "w2", "w2s",
-        "w1_np", "w1s_np", "w2_np", "w2s_np",
-        "dma_done", "dma_in_flight",
-    )
+    __slots__ = ()
 
     def __init__(self, N: int, H: int, pin: bool = True):
         self.w1 = torch.empty((N, H // 2), dtype=torch.uint8, pin_memory=pin)
         self.w1s = torch.empty((N, H // 32), dtype=torch.uint8, pin_memory=pin)
         self.w2 = torch.empty((H, N // 2), dtype=torch.uint8, pin_memory=pin)
         self.w2s = torch.empty((H, N // 32), dtype=torch.uint8, pin_memory=pin)
-        self.w1_np = self.w1.numpy()
-        self.w1s_np = self.w1s.numpy()
-        self.w2_np = self.w2.numpy()
-        self.w2s_np = self.w2s.numpy()
-        self.dma_done = torch.cuda.Event() if torch.cuda.is_available() else None
-        self.dma_in_flight = False
-
-    def wait_ready(self) -> None:
-        if self.dma_in_flight and self.dma_done is not None:
-            self.dma_done.synchronize()
-            self.dma_in_flight = False
+        self._init_dma()
 
 
 class _Slot:
@@ -676,7 +670,7 @@ class MXFP4NonGatedStreamPrefill:
                     m[mirror_slot].copy_(src)
         return self.expert_bytes
 
-    def _enqueue_dma(self, slot: _Slot, bank: _HostLayerBank, start: int, cnt: int):
+    def _enqueue_dma(self, slot: _Slot, bank: _HostLayerBank | _BounceSlot, start: int, cnt: int):
         end = start + cnt
         with torch.cuda.stream(self.dma_stream):
             if slot.compute_used:
@@ -687,27 +681,20 @@ class MXFP4NonGatedStreamPrefill:
             slot.w2s[:cnt].copy_(bank.w2s[start:end], non_blocking=True)
             slot.dma_done.record(self.dma_stream)
 
-    def _enqueue_bounce_dma(
-        self,
-        slot: _Slot,
-        bounce: _BounceSlot,
-        bank: _MmapLayerBank,
-        indices: Sequence[int],
-    ) -> None:
-        cnt = len(indices)
-        bounce.wait_ready()
-        bank.copy_group_into(indices, bounce, self._copy_pool)
-        with torch.cuda.stream(self.dma_stream):
-            if slot.compute_used:
-                self.dma_stream.wait_event(slot.compute_done)
-            slot.w1[:cnt].copy_(bounce.w1[:cnt], non_blocking=True)
-            slot.w1s[:cnt].copy_(bounce.w1s[:cnt], non_blocking=True)
-            slot.w2[:cnt].copy_(bounce.w2[:cnt], non_blocking=True)
-            slot.w2s[:cnt].copy_(bounce.w2s[:cnt], non_blocking=True)
-            slot.dma_done.record(self.dma_stream)
-            if bounce.dma_done is not None:
-                bounce.dma_done.record(self.dma_stream)
-                bounce.dma_in_flight = True
+    def _submit_fill(self, bank, cold, count, group, index):
+        start = group * self.G
+        end = min(start + self.G, count)
+        indices = cold[start:end] if cold is not None else list(range(start, end))
+        bounce = self.bounce_slots[index % len(self.bounce_slots)]
+
+        def fill():
+            if self.device.type == "cuda":
+                torch.cuda.set_device(self.device)
+            bounce.wait_ready()
+            bank.copy_group_into(indices, bounce, self._copy_pool)
+            return bounce, len(indices)
+
+        return self._prefetch_pool.submit(fill)
 
     def run(
         self,
@@ -772,19 +759,7 @@ class MXFP4NonGatedStreamPrefill:
 
         # Overlap group-0 CPU bounce copy with GPU argsort/bincount/sorted_x setup
         use_bounce = not getattr(bank, "is_pinned", False)
-        _early_f0 = None
-        _early_g0_cnt = 0
-        if use_bounce and n_eff > 0:
-            _early_g0_cnt = min(self.G, n_eff)
-            _early_indices = dyn_cold_list[:_early_g0_cnt] if dyn_cold_list is not None else list(range(_early_g0_cnt))
-            _early_bslot = self.bounce_slots[0]
-            def _do_early_fill(_bs=_early_bslot, _idx=_early_indices, _c=_early_g0_cnt):
-                if self.device.type == "cuda":
-                    torch.cuda.set_device(self.device)
-                _bs.wait_ready()
-                bank.copy_group_into(_idx, _bs, self._copy_pool)
-                return _bs, _c
-            _early_f0 = self._prefetch_pool.submit(_do_early_fill)
+        early = self._submit_fill(bank, dyn_cold_list, n_eff, 0, 0) if use_bounce and n_eff else None
 
         order = torch.argsort(cold_eids)
         sorted_eids = cold_eids[order]
@@ -826,35 +801,14 @@ class MXFP4NonGatedStreamPrefill:
         t_setup = (time.perf_counter() - t0) * 1000.0 if TIMING else 0.0
         n_active = len(active_groups)
 
-        def _submit_cpu_fill(idx_k: int):
-            g_idx = active_groups[idx_k][0]
-            s0 = g_idx * G
-            c0 = min(G, n_eff - s0)
-            indices = dyn_cold_list[s0 : s0 + c0] if dyn_cold_list is not None else list(range(s0, s0 + c0))
-            b_slot = self.bounce_slots[idx_k & 3]
+        def _submit_cpu_fill(i):
+            return self._submit_fill(bank, dyn_cold_list, n_eff, active_groups[i][0], i)
 
-            def _do_fill():
-                if self.device.type == "cuda":
-                    torch.cuda.set_device(self.device)
-                b_slot.wait_ready()
-                bank.copy_group_into(indices, b_slot, self._copy_pool)
-                return b_slot, c0
-
-            return self._prefetch_pool.submit(_do_fill)
-
-        def _enq_dma_ready(slot_idx: int, b_slot: _BounceSlot, c0: int):
-            slot_obj = slots[slot_idx]
-            with torch.cuda.stream(self.dma_stream):
-                if slot_obj.compute_used:
-                    self.dma_stream.wait_event(slot_obj.compute_done)
-                slot_obj.w1[:c0].copy_(b_slot.w1[:c0], non_blocking=True)
-                slot_obj.w1s[:c0].copy_(b_slot.w1s[:c0], non_blocking=True)
-                slot_obj.w2[:c0].copy_(b_slot.w2[:c0], non_blocking=True)
-                slot_obj.w2s[:c0].copy_(b_slot.w2s[:c0], non_blocking=True)
-                slot_obj.dma_done.record(self.dma_stream)
-                if b_slot.dma_done is not None:
-                    b_slot.dma_done.record(self.dma_stream)
-                    b_slot.dma_in_flight = True
+        def _enq_dma_ready(i, bounce, count):
+            self._enqueue_dma(slots[i], bounce, 0, count)
+            if bounce.dma_done is not None:
+                bounce.dma_done.record(self.dma_stream)
+                bounce.dma_in_flight = True
 
         def _enq_group_full(slot_idx: int, g_idx: int):
             slot_obj = slots[slot_idx]
@@ -882,16 +836,14 @@ class MXFP4NonGatedStreamPrefill:
         pref_futs = {}
         if use_bounce:
             # Prime 3-stage pipeline: reuse early group-0 fill if active_groups[0] is group 0
-            if _early_f0 is not None and active_groups[0][0] == 0:
-                f0 = _early_f0
+            if early is not None and active_groups[0][0] == 0:
+                f0 = early
             else:
-                if _early_f0 is not None:
-                    _early_f0.result()
+                if early is not None:
+                    early.result()
                 f0 = _submit_cpu_fill(0)
-            if n_active > 1:
-                pref_futs[1] = _submit_cpu_fill(1)
-            if n_active > 2:
-                pref_futs[2] = _submit_cpu_fill(2)
+            for i in range(1, min(n_active, 3)):
+                pref_futs[i] = _submit_cpu_fill(i)
             tw0 = time.perf_counter() if TIMING else 0.0
             b0, c0 = f0.result()
             if TIMING:
@@ -958,8 +910,7 @@ class MXFP4NonGatedStreamPrefill:
                 y.mul_(sorted_w[tok_start:tok_end].unsqueeze(-1))
                 add_routes(out_fp32, sorted_tok[tok_start:tok_end], y, bounds, start, cnt, tok_start, tok_end)
 
-            slot.compute_done.record(cur_stream)
-            slot.compute_used = True
+            engine.complete(slot, cur_stream)
 
             # Fallback if idx_a + 1 CPU fill was still running when compute launched
             if use_bounce and not next_dma_enqueued and idx_a + 1 < n_active:

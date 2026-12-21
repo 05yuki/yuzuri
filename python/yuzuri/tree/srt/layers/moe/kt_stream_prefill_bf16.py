@@ -58,6 +58,7 @@ ROW_BLOCK = int(os.environ.get("KT_GPU_STREAM_ROW_BLOCK", "0") or 0)
 
 
 from yuzuri.tree.srt.layers.moe import _kt_stream_arenas as _arena_io
+from yuzuri.tree.srt.layers.moe import _kt_stream_engine as engine
 from yuzuri.tree.srt.layers.moe._kt_common import (
     make_logger as _make_logger,
     next_power_of_2,
@@ -128,6 +129,7 @@ class KTStreamPrefill:
         self._graphs = {}
         self._graph_use = {}  # row count -> None, least recently used first
         self._gin = {}
+        self._gin_base = {}
         self._capture_stream = torch.cuda.Stream(device=self.device)
         self._graph_pool = torch.cuda.graph_pool_handle()
         self._arenas = {}  # layer_idx -> the first part's arenas
@@ -545,29 +547,8 @@ class KTStreamPrefill:
         return g
 
     def _gin_view(self, name, T, shape, dtype, device):
-        """The head of the base for `name`, made for max(T, 2048) rows (the
-        whole chunk under the KT prefill lend, in its scratch) or grown when T
-        does not fit; views of an older base keep it and its graphs alive."""
-        from sglang.srt.layers.moe import kt_lend
-
-        bases = self.__dict__.setdefault("_gin_base", {})
-        esize = torch.empty((), dtype=dtype).element_size()
-        need = esize
-        for d in shape:
-            need *= int(d)
-        base = bases.get(name)
-        if base is None or base.numel() < need:
-            rows = max(T, 2048)
-            if kt_lend.ENABLED:
-                # in whole steps of KT_STREAM_GIN_STEP rows, as kt_stream_prefill's: the launch chunk is the card's
-                # ceiling, far above most chunks, and these buffers sit in every window's scratch
-                step = int(os.environ.get("KT_STREAM_GIN_STEP", "4096") or 0)
-                rows = -(-rows // step) * step if step > 0 else max(rows, kt_lend._chunk())
-            nbytes = -(-(need * rows // T) // 256) * 256
-            with kt_lend.scratch_region():
-                base = torch.zeros(max(nbytes, need), dtype=torch.uint8, device=device)
-            bases[name] = base
-        return base[:need].view(dtype).view(shape)
+        step = int(os.environ.get("KT_STREAM_GIN_STEP", "4096") or 0)
+        return engine.input_view(self, name, T, shape, dtype, device, step, drop_old=False)
 
     def _graph_for(self, layer, T: int, gi: int, base: int, n: int, g):
         return stream_group_graph(
@@ -597,20 +578,13 @@ class KTStreamPrefill:
         if self._workspace is None:
             # Sized once for the prefill chunk and never replaced: the group
             # graphs bake its address in.
-            from flashinfer.fused_moe import cutlass_fused_moe_workspace_size
             from sglang.srt.runtime_context import get_schedule
 
             Tmax = _rows(max(T, get_schedule().chunked_prefill_size or 0))
-            nbytes = cutlass_fused_moe_workspace_size(
-                Tmax, self.K, self.N, self.G * layer.moe_ep_size, physical_ids.shape[1],
-                x_dtype=torch.bfloat16, weight_dtype=torch.bfloat16, output_dtype=torch.bfloat16,
-                activation_type=self._activation_type, tp_size=layer.moe_tp_size, tp_rank=layer.moe_tp_rank,
-                ep_size=layer.moe_ep_size, ep_rank=layer.moe_ep_rank,
-                use_fused_finalize=self._use_fused_finalize, device=x.device)
             from sglang.srt.layers.moe import kt_lend
 
-            with kt_lend.scratch_region():
-                self._workspace = torch.empty(nbytes, dtype=torch.uint8, device=x.device)
+            nbytes = engine.cutlass_workspace(self, Tmax, self.G * layer.moe_ep_size, physical_ids,
+                                              x.device, torch.bfloat16, kt_lend.scratch_region)
             _log(f"rank{self.rank} cutlass workspace {nbytes/1e6:.0f} MB for {Tmax} tokens x {self.G} experts")
         topk_weights = dispatch_output.topk_output.topk_weights
         first = method.num_gpu_experts
@@ -626,15 +600,17 @@ class KTStreamPrefill:
             remap_dev = remap_cpu.to(self.device, non_blocking=True)
             stream_ids = remap_dev[physical_ids.to(torch.int64)]
         else:
-            groups = [list(range(b, min(b + self.G, last))) for b in range(first, last, self.G)]
+            groups = engine.expert_groups(first, last, self.G)
             stream_ids = physical_ids
         stats = {"dma_enq": 0.0, "graph_enq": 0.0}
         t0 = time.perf_counter()
         g = self._graph_inputs(T, x, stream_ids, topk_weights)
         cur = torch.cuda.current_stream(self.device)
-        self._stage(layer_idx, 0, groups[0], stats)
-        for gi, experts in enumerate(groups):
-            slot = self.slots[gi % 2]
+
+        def stage(i, experts):
+            self._stage(layer_idx, i, experts, stats)
+
+        for gi, experts, slot in engine.staged_groups(self.slots, groups, stage):
             t1 = time.perf_counter()
             cur.wait_event(slot.dma_done)
             has_extra = bool(self._extra_esc) and any((layer_idx, e) in self._extra_esc for e in experts)
@@ -651,11 +627,8 @@ class KTStreamPrefill:
                     extra_layer_idx=layer_idx if has_extra else None,
                     extra_experts=experts if has_extra else None,
                 )
-            slot.compute_done.record(cur)
-            slot.compute_used = True
+            engine.complete(slot, cur)
             stats["graph_enq"] += time.perf_counter() - t1
-            if gi + 1 < len(groups):
-                self._stage(layer_idx, gi + 1, groups[gi + 1], stats)
         self.calls += 1
         if TIMING:
             cur.synchronize()
@@ -673,27 +646,12 @@ class KTStreamPrefill:
         torch.cuda.current_stream(self.device).synchronize()
         if not self._seg_whole:
             raise RuntimeError(f"KT_GPU_STREAM_SELFTEST reads one whole kt-kernel part a rank; this rank reads {self._segs}")
-        N, K = self.N, self.K
-        ar = self._arenas[layer_idx]
-        wst = ar[0][1]
-        first = method.num_gpu_experts
-        ref = torch.zeros_like(acc, dtype=torch.float32)
-        ids64 = ids.to(torch.int64)
-        xf = x.float()
-        used = 0
-        for e in range(first, self._num_experts(layer_idx)):
-            rows, cols = torch.where(ids64 == e)
-            if rows.numel() == 0:
-                continue
-            used += 1
-            g_e, u_e, d_e = self._unpack_arena_expert_bf16(layer_idx, e)
-            gate = g_e.to(self.device).float()
-            up = u_e.to(self.device).float()
-            down = d_e.to(self.device).float()
-            h = xf[rows]
-            a = torch.nn.functional.silu(h @ gate.t()) * (h @ up.t())
-            o = (a @ down.t()) * w[rows, cols].float().unsqueeze(1)
-            ref.index_add_(0, rows, o)
+
+        def load(e):
+            return tuple(t.to(self.device).float() for t in self._unpack_arena_expert_bf16(layer_idx, e))
+
+        experts = range(method.num_gpu_experts, self._num_experts(layer_idx))
+        ref, used = engine.reference_sum(x, ids, w, acc, experts, load)
         d = (acc.float() - ref).abs()
         _log(f"rank{self.rank} refcheck layer{layer_idx} T={x.shape[0]} experts_used={used}: max|acc-ref|={d.max().item():.4f} "
              f"mean={d.mean().item():.5f} ref_mean|.|={ref.abs().mean().item():.5f} acc_mean|.|={acc.float().abs().mean().item():.5f} "

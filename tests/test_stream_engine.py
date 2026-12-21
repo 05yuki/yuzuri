@@ -1,0 +1,76 @@
+"""Check scheduling, padding and independently computed expert sums."""
+import contextlib
+import sys
+import unittest
+from types import SimpleNamespace as NS
+from unittest.mock import Mock, patch
+
+import torch
+
+from yuzuri.tree.srt.layers.moe import _kt_stream_engine as engine
+
+
+class EngineTests(unittest.TestCase):
+    def test_prefetched_and_short_groups(self):
+        for depth in (2, 3, 5):
+            for last in range(3, 26):
+                groups = engine.expert_groups(3, last, 4)
+                self.assertEqual(sum(groups, []), list(range(3, last)))
+                for pref in (set(), set(range(min(depth - 1, len(groups))))):
+                    slots = [NS(current=None) for _ in range(depth)]
+                    for i in pref:
+                        slots[i].current = groups[i]
+
+                    def stage(i, group):
+                        slot = slots[i % depth]
+                        self.assertIsNone(slot.current)
+                        slot.current = group
+
+                    seen = []
+                    for i, group, slot in engine.staged_groups(slots, groups, stage, pref):
+                        self.assertEqual(slot.current, group)
+                        slot.current = None
+                        seen.append(i)
+                    self.assertEqual(seen, list(range(len(groups))))
+
+    def test_replay_order(self):
+        calls = Mock()
+        slot = NS(dma_done=object(), compute_done=calls.done, compute_used=False)
+        engine.replay(slot, calls.stream, calls.graph, {"moe_enq": 0}, "moe_enq")
+        self.assertEqual([c[0] for c in calls.mock_calls], ["stream.wait_event", "graph.replay", "done.record"])
+        self.assertTrue(slot.compute_used)
+
+    def test_fill_reused_graph(self):
+        g = {key: torch.ones(6, 2) for key in ("x", "w", "acc", "ids")}
+        ids = torch.tensor([[1, 2], [0, 1]])
+        engine.fill_inputs(g, torch.ones(2, 2), ids, torch.ones(2, 2))
+        self.assertTrue(torch.equal(g["ids"][:2], ids))
+        self.assertTrue((g["ids"][2:] == -1).all())
+        for key in ("x", "w", "acc"):
+            self.assertFalse(g[key][2:].any())
+        self.assertFalse(g["acc"].any())
+
+    def test_grow_graph_inputs(self):
+        lend = NS(ENABLED=True, scratch_region=contextlib.nullcontext)
+        with patch.dict(sys.modules, {"sglang.srt.layers.moe": NS(kt_lend=lend)}), patch("torch.cuda.synchronize"):
+            for drop in (False, True):
+                owner = NS(_gin_base={}, _gin={1: True}, _graphs={1: True}, _graph_use={1: True})
+                def view(n):
+                    return engine.input_view(owner, "ids", n, (n, 2), torch.int32, "cpu", 4096, drop_old=drop)
+                old = view(100)
+                self.assertEqual(view(4096).data_ptr(), old.data_ptr())
+                self.assertNotEqual(view(4097).data_ptr(), old.data_ptr())
+                for cache in (owner._gin, owner._graphs, owner._graph_use):
+                    self.assertEqual(bool(cache), not drop)
+
+    def test_reference_clamp_and_duplicate_routes(self):
+        x = torch.tensor([[1., 2.], [-1., 3.]])
+        ids = torch.tensor([[0, 0], [1, -1]])
+        w = torch.tensor([[.25, .75], [.5, 0.]])
+        load = Mock(return_value=(torch.eye(2),) * 3)
+        ref, used = engine.reference_sum(x, ids, w, x, range(4), load, 1.)
+        expected = torch.nn.functional.silu(x.clamp(max=1)) * x.clamp(-1, 1)
+        expected[1] *= .5
+        torch.testing.assert_close(ref, expected)
+        self.assertEqual(used, 2)
+        self.assertEqual(load.call_count, 2)

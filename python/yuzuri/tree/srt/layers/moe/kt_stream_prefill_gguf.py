@@ -83,6 +83,7 @@ def _scratch_region():
         return contextlib.nullcontext()
 
 
+from yuzuri.tree.srt.layers.moe import _kt_stream_engine as engine
 from yuzuri.tree.srt.layers.moe._kt_common import (
     align64 as _align64,
     make_logger as _make_logger,
@@ -407,26 +408,19 @@ class KTStreamPrefillGGUF:
         types, part_bytes = self._layer_types[layer_idx], self._part_bytes[layer_idx]
         N, K = self.N, self.K
         first = 0 if getattr(method.gpu_method, "streams_hot_experts", False) else method.num_gpu_experts
-        ref = torch.zeros_like(acc, dtype=torch.float32)
-        ids64 = ids.to(torch.int64)
-        xf = x.float()
-        used = 0
         w_g = torch.empty((1, N, K), dtype=torch.bfloat16, device=self.device)
         w_u = torch.empty((1, N, K), dtype=torch.bfloat16, device=self.device)
         w_d = torch.empty((1, K, N), dtype=torch.bfloat16, device=self.device)
         lo, hi = getattr(self, "_bank_range", (0, self.E))
-        for e in range(max(first, lo), hi):
-            rows, cols = torch.where(ids64 == e)
-            if rows.numel() == 0:
-                continue
-            used += 1
+
+        def load(e):
             for pi, (dst, r_, c_) in enumerate(((w_g, N, K), (w_u, N, K), (w_d, K, N))):
                 raw = banks[pi][e - lo:e - lo + 1].to(self.device)
                 DQ.dequant_experts(raw, part_bytes[pi], types[pi], 1, r_, c_, dst)
-            h = xf[rows]
-            a = torch.nn.functional.silu(h @ w_g[0].float().t()) * (h @ w_u[0].float().t())
-            o = (a @ w_d[0].float().t()) * w[rows, cols].float().unsqueeze(1)
-            ref.index_add_(0, rows, o)
+            return w_g[0].float(), w_u[0].float(), w_d[0].float()
+
+        experts = range(max(first, lo), hi)
+        ref, used = engine.reference_sum(x, ids, w, acc, experts, load)
         d = (acc.float() - ref).abs()
         cos = torch.nn.functional.cosine_similarity(acc.float().flatten(), ref.flatten(), dim=0).item()
         _log(f"rank{self.rank} refcheck layer{layer_idx} T={x.shape[0]} experts_used={used}: cos={cos:.5f} "
@@ -436,7 +430,6 @@ class KTStreamPrefillGGUF:
 
     def _graph_inputs(self, T: int, x, physical_ids, topk_weights):
         g = self._gin.get(T)
-        n = x.shape[0]
         if g is None and self._pre_gin is not None and self._pre_T >= T:
             g = {k: v[:T] for k, v in self._pre_gin.items()}
             self._gin[T] = g
@@ -467,16 +460,7 @@ class KTStreamPrefillGGUF:
                      f"{sum(v.numel() * v.element_size() for v in own.values()) >> 20} MiB in the lend scratch")
             g = {k: v[:T] for k, v in self._own_gin.items()}
             self._gin[T] = g
-        g["x"][:n].copy_(x)
-        g["ids"][:n].copy_(physical_ids)
-        g["w"][:n].copy_(topk_weights)
-        if n < T:
-            # padding rows: no expert in any group, nothing added to acc
-            g["x"][n:].zero_()
-            g["ids"][n:].fill_(-1)
-            g["w"][n:].zero_()
-        g["acc"].zero_()
-        return g
+        return engine.fill_inputs(g, x, physical_ids, topk_weights)
 
     def _graph_for(self, layer, layer_idx: int, T: int, gi: int, base: int, n: int, g):
         key = (T, gi, n, self._layer_types[layer_idx])
@@ -502,7 +486,6 @@ class KTStreamPrefillGGUF:
         Tb = _block_rows(max(T, _chunk_rows()))
         self._tune_tokens = max(next_power_of_2(Tb), 2048)
         if self._workspace is None or self._workspace_tokens < _block_rows(T):
-            from flashinfer.fused_moe import cutlass_fused_moe_workspace_size
 
             if self._workspace is not None:
                 # a chunk above the server's own: the graphs of the old buffer go with it, before the new one is made
@@ -510,15 +493,8 @@ class KTStreamPrefillGGUF:
                 self._graphs.clear()
                 self._graph_use.clear()
                 self._workspace = None
-            nbytes = cutlass_fused_moe_workspace_size(
-                Tb, self.K, self.N, self.G, physical_ids.shape[1],
-                x_dtype=torch.bfloat16, weight_dtype=torch.bfloat16, output_dtype=torch.bfloat16,
-                activation_type=self._activation_type,
-                tp_size=self._tp_size, tp_rank=self._tp_rank, ep_size=self._ep_size, ep_rank=self._ep_rank,
-                use_fused_finalize=self._use_fused_finalize, device=x.device)
-            with _scratch_region():
-                self._workspace = torch.empty(nbytes, dtype=torch.uint8, device=x.device)
-            self._workspace_tokens = Tb
+            nbytes = engine.cutlass_workspace(self, Tb, self.G, physical_ids, x.device,
+                                              torch.bfloat16, _scratch_region)
             _log(f"rank{self.rank} cutlass workspace {nbytes/1e6:.0f} MB for {Tb} tokens x {self.G} experts"
                  + (f" (chunk {max(T, _chunk_rows())} in blocks)" if Tb < max(T, _chunk_rows()) else ""))
         topk_weights = dispatch_output.topk_output.topk_weights
@@ -534,19 +510,16 @@ class KTStreamPrefillGGUF:
         g = self._graph_inputs(T, x, physical_ids, topk_weights)
         t_b = time.perf_counter()
         cur = torch.cuda.current_stream(self.device)
-        self._stage(layer_idx, 0, groups[0][0], groups[0][1], stats)
-        t_c = time.perf_counter()
-        for gi, (base, n) in enumerate(groups):
-            slot = self.slots[gi % 2]
+
+        def stage(i, group):
+            self._stage(layer_idx, i, *group, stats)
+
+        t_c = t_b
+        for gi, (base, n), slot in engine.staged_groups(self.slots, groups, stage):
+            if gi == 0:
+                t_c = time.perf_counter()
             graph = self._graph_for(layer, layer_idx, T, gi, base, n, g)
-            t1 = time.perf_counter()
-            cur.wait_event(slot.dma_done)
-            graph.replay()
-            slot.compute_done.record(cur)
-            slot.compute_used = True
-            stats["graph_enq"] += time.perf_counter() - t1
-            if gi + 1 < len(groups):
-                self._stage(layer_idx, gi + 1, groups[gi + 1][0], groups[gi + 1][1], stats)
+            engine.replay(slot, cur, graph, stats)
         self.calls += 1
         if TIMING:
             t_d = time.perf_counter()

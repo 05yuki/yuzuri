@@ -608,37 +608,30 @@ class KTStreamPrefillGGUFNVMe(_MmqGroup, _SglDequant, P.KTStreamPrefillGGUF):
         if lim is None:
             l = getattr(getattr(method, "moe_runner_config", None), "swiglu_limit", None) if hasattr(method, "moe_runner_config") else None
             lim = float(l) if l else 10.0
-        ref = torch.zeros_like(acc, dtype=torch.float32)
-        ids64 = ids.to(torch.int64)
-        xf = x.float()
-        used = 0
         bufs = [torch.empty((1, N, K), dtype=torch.bfloat16, device=self.device),
                 torch.empty((1, N, K), dtype=torch.bfloat16, device=self.device),
                 torch.empty((1, K, N), dtype=torch.bfloat16, device=self.device)]
-        for e in range(first, self.E):
-            rows, cols = torch.where(ids64 == e)
-            if rows.numel() == 0:
-                continue
-            used += 1
+
+        def load(e):
             for pi, proj in enumerate(("gate", "up", "down")):
                 f, off, _ = self._tm.where[f"blk.{layer_idx}.ffn_{proj}_exps.weight"]
                 pb = part_bytes[pi]
                 buf = np.empty(pb, dtype=np.uint8)
-                fd = os.open(f, os.O_RDONLY)
-                got = 0
-                while got < pb:
-                    k = os.preadv(fd, [memoryview(buf)[got:]], off + e * pb + got)
-                    got += k
-                os.close(fd)
+                with open(f, "rb", buffering=0) as source:
+                    source.seek(off + e * pb)
+                    remaining = memoryview(buf)
+                    while remaining:
+                        got = source.readinto(remaining)
+                        if not got:
+                            raise EOFError(f"short GGUF read at layer {layer_idx}, expert {e}, {proj}")
+                        remaining = remaining[got:]
                 raw = torch.from_numpy(buf).to(self.device)
                 r_, c_ = (N, K) if pi < 2 else (K, N)
                 self._dequant(raw, pb, types[pi], 1, r_, c_, bufs[pi])
-            h = xf[rows]
-            gate = (h @ bufs[0][0].float().t()).clamp(max=lim)
-            up = (h @ bufs[1][0].float().t()).clamp(-lim, lim)
-            a = torch.nn.functional.silu(gate) * up
-            o = (a @ bufs[2][0].float().t()) * w[rows, cols].float().unsqueeze(1)
-            ref.index_add_(0, rows, o)
+            return tuple(buf[0].float() for buf in bufs)
+
+        experts = range(first, self.E)
+        ref, used = P.engine.reference_sum(x, ids, w, acc, experts, load, lim)
         d = (acc.float() - ref).abs()
         cos = torch.nn.functional.cosine_similarity(acc.float().flatten(), ref.flatten(), dim=0).item()
         _log(f"rank{self.rank} refcheck layer{layer_idx} T={x.shape[0]} experts_used={used} (swiglu limit {lim}): cos={cos:.5f} "
