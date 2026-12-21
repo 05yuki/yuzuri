@@ -57,11 +57,11 @@ ROW_BLOCK = int(os.environ.get("KT_GPU_STREAM_ROW_BLOCK", "0") or 0)
 
 
 
+from yuzuri.tree.srt.layers.moe import _kt_stream_arenas as _arena_io
 from yuzuri.tree.srt.layers.moe._kt_common import (
     make_logger as _make_logger,
     next_power_of_2,
     stream_group_graph,
-    peer_gone as _peer_gone,
     start_stack_dumper as _start_stack_dumper_impl,
 )
 
@@ -168,26 +168,10 @@ class KTStreamPrefill:
         """Rank 0 reads every KT layer's (fd, size, stride) for the parts that
         hold each rank's rows and passes the other ranks their fds over a unix
         socket; every rank mmaps its parts."""
-        import mmap
-        import socket
-
         from sglang.srt.layers.moe.kt_ep_methods import KT_LAYERS
         from sglang.srt.layers.moe.kt_stream_prefill import _rank_segments
 
-        sock_path = f"/tmp/kt_stream_{os.getppid()}_r{self.rank}.sock"
-        def _recv_exact(sock, nbytes: int) -> bytes:
-            out = bytearray(nbytes)
-            mv = memoryview(out)
-            got = 0
-            while got < nbytes:
-                r = sock.recv_into(mv[got:])
-                if r <= 0:
-                    raise EOFError("peer closed socket while receiving P12B extra-escape payload")
-                got += r
-            return bytes(out)
-
-        infos = {}
-        self._extra_esc_raw = {}
+        per_rank = seg_of = extra_by_rank = None
         if self.rank == 0:
             per_rank = {r: {} for r in range(self.world)}
             overflow_per_rank = {r: set() for r in range(self.world)}
@@ -241,84 +225,10 @@ class KTStreamPrefill:
                                 bytes(memoryview(w13_bufs[r].view(torch.uint8).numpy())),
                                 bytes(memoryview(w2_bufs[r].view(torch.uint8).numpy())),
                             )
-            self._extra_esc_raw = extra_by_rank[0]
-            infos = per_rank[0]
-            segs = seg_of[0]
-            for r in range(1, self.world):
-                path = f"/tmp/kt_stream_{os.getppid()}_r{r}.sock"
-                t0 = time.time()
-                while True:
-                    try:
-                        c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-                        c.connect(path)
-                        break
-                    except (FileNotFoundError, ConnectionRefusedError):
-                        c.close()
-                        if _peer_gone(t0):
-                            raise
-                        time.sleep(0.05)
-                layers = sorted(per_rank[r])
-                fds = [fd for l in layers for part in per_rank[r][l] for (fd, _, _) in part]
-                meta = repr((seg_of[r], [(l, [[(sz, st) for (_, sz, st) in part] for part in per_rank[r][l]])
-                                         for l in layers])).encode()
-                c.sendall(len(meta).to_bytes(8, "little"))
-                c.sendall(meta)
-                for i in range(0, len(fds), 200):
-                    socket.send_fds(c, [b"x"], fds[i:i + 200])
-                items = sorted(extra_by_rank[r].items())
-                c.sendall(len(items).to_bytes(8, "little"))
-                for (l_idx, e_idx), (b13, b2) in items:
-                    c.sendall(struct.pack("<QQQQ", l_idx, e_idx, len(b13), len(b2)))
-                    c.sendall(b13)
-                    c.sendall(b2)
-                c.recv(1)
-                c.close()
-        else:
-            try:
-                os.unlink(sock_path)
-            except FileNotFoundError:
-                pass
-            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            srv.bind(sock_path)
-            srv.listen(1)
-            c, _ = srv.accept()
-            n = int.from_bytes(_recv_exact(c, 8), "little")
-            buf = _recv_exact(c, n)
-            segs, meta = eval(buf.decode())  # our own repr of ints
-            nfds = sum(len(part) for _, v in meta for part in v)
-            fds = []
-            while len(fds) < nfds:
-                _, got, _, _ = socket.recv_fds(c, 1, 200)
-                fds.extend(got)
-            n_extra = int.from_bytes(_recv_exact(c, 8), "little")
-            for _ in range(n_extra):
-                l_idx, e_idx, l13, l2 = struct.unpack("<QQQQ", _recv_exact(c, 32))
-                b13 = _recv_exact(c, l13)
-                b2 = _recv_exact(c, l2)
-                self._extra_esc_raw[(int(l_idx), int(e_idx))] = (b13, b2)
-            c.sendall(b"k")
-            c.close()
-            srv.close()
-            os.unlink(sock_path)
-            i = 0
-            for layer_idx, parts in meta:
-                infos[layer_idx] = []
-                for sizes in parts:
-                    infos[layer_idx].append([(fds[i + j], sizes[j][0], sizes[j][1]) for j in range(3)])
-                    i += 3
-        self._segs = segs
-        self._seg_whole = (len(segs) == 1 and segs[0][1] == 0 and segs[0][2] == self.N and segs[0][4] == self.N)
-        for layer_idx, parts in sorted(infos.items()):
-            per_part = []
-            for arenas in parts:
-                tensors = []
-                for (fd, size, stride) in arenas:
-                    mm = mmap.mmap(fd, size, flags=mmap.MAP_SHARED, prot=mmap.PROT_READ | mmap.PROT_WRITE)
-                    t = torch.frombuffer(mm, dtype=torch.uint8)
-                    tensors.append((t, stride, mm))
-                per_part.append(tensors)
-            self._arena_parts[layer_idx] = per_part
-            self._arenas[layer_idx] = per_part[0]
+        with _arena_io.exchange(self.rank, 3, per_rank, seg_of, extra_by_rank) as (infos, segs, self._extra_esc_raw):
+            self._segs = segs
+            self._seg_whole = len(segs) == 1 and segs[0][1] == 0 and segs[0][2] == self.N and segs[0][4] == self.N
+            _arena_io.map_parts(self, infos)
         p12_seen = None
         for layer_idx, per_part in self._arena_parts.items():
             for arenas in per_part:
@@ -342,12 +252,7 @@ class KTStreamPrefill:
         if layer_idx in self._registered:
             return
         t0 = time.time()
-        total = 0
-        for (t, _, _) in [a for part in self._arena_parts[layer_idx] for a in part]:
-            rc = torch.cuda.cudart().cudaHostRegister(t.data_ptr(), t.numel(), 0)
-            if int(rc) != 0:
-                raise RuntimeError(f"cudaHostRegister(expert arena, layer {layer_idx}) failed: {int(rc)}")
-            total += t.numel()
+        total = _arena_io.register_parts(layer_idx, self._arena_parts[layer_idx])
         self._registered.add(layer_idx)
         if TIMING:
             _log(f"rank {self.rank}: registered layer {layer_idx} arenas, {total/1e9:.1f} GB in {time.time()-t0:.1f} s")

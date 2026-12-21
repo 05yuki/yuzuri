@@ -45,12 +45,12 @@ from sglang.srt.runtime_context import get_parallel
 
 
 
+from yuzuri.tree.srt.layers.moe import _kt_stream_arenas as _arena_io
 from yuzuri.tree.srt.layers.moe._kt_common import (
     align64 as _align64,
     make_logger as _make_logger,
     next_power_of_2,
     stream_group_graph,
-    peer_gone as _peer_gone,
     start_stack_dumper as _start_stack_dumper_impl,
 )
 
@@ -434,6 +434,7 @@ class KTStreamPrefill:
         self._gin = {}
         self._capture_stream = torch.cuda.Stream(device=self.device)
         self._graph_pool = torch.cuda.graph_pool_handle()
+        self._arena_parts = {}
         self._arenas = {}
         self._registered = set()
         self._map_expert_arenas(method)
@@ -602,12 +603,9 @@ class KTStreamPrefill:
         feeds each rank and passes the other ranks their fds over a unix
         socket; every rank mmaps its part."""
         import mmap
-        import socket
-
         from sglang.srt.layers.moe.kt_ep_methods import KT_LAYERS
 
-        sock_path = f"/tmp/kt_stream_{os.getppid()}_r{self.rank}.sock"
-        infos = {}
+        per_rank = None
         if self.rank == 0:
             per_rank = {r: {} for r in range(self.world)}
             for layer_idx, m in sorted(KT_LAYERS.items()):
@@ -623,81 +621,29 @@ class KTStreamPrefill:
                     raise RuntimeError(
                         f"KT_GPU_STREAM_PREFILL (NVFP4): {self.world} GPU rank(s) over {cpu_tp} kt-kernel NUMA part(s); "
                         "this streamer reads one whole part a rank: launch with as many kt-kernel pools as GPUs")
-                for r in range(self.world):
-                    part = r * cpu_tp // self.world if cpu_tp >= self.world else r // (self.world // cpu_tp)
-                    per_rank[r][layer_idx] = parts[part]
-            infos = per_rank[0]
-            for r in range(1, self.world):
-                path = f"/tmp/kt_stream_{os.getppid()}_r{r}.sock"
-                t0 = time.time()
-                while True:
-                    try:
-                        c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-                        c.connect(path)
-                        break
-                    except (FileNotFoundError, ConnectionRefusedError):
-                        c.close()
-                        if _peer_gone(t0):
-                            raise
-                        time.sleep(0.05)
-                layers = sorted(per_rank[r])
-                fds = [fd for l in layers for (fd, _, _) in per_rank[r][l]]
-                meta = repr([(l, [(sz, st) for (_, sz, st) in per_rank[r][l]]) for l in layers]).encode()
-                c.sendall(len(meta).to_bytes(8, "little"))
-                c.sendall(meta)
-                for i in range(0, len(fds), 200):
-                    socket.send_fds(c, [b"x"], fds[i:i + 200])
-                c.recv(1)
-                c.close()
-        else:
-            try:
-                os.unlink(sock_path)
-            except FileNotFoundError:
-                pass
-            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            srv.bind(sock_path)
-            srv.listen(1)
-            c, _ = srv.accept()
-            n = int.from_bytes(c.recv(8), "little")
-            buf = b""
-            while len(buf) < n:
-                buf += c.recv(n - len(buf))
-            meta = eval(buf.decode())  # our own repr of ints
-            nfds = sum(len(v) for _, v in meta)
-            fds = []
-            while len(fds) < nfds:
-                _, got, _, _ = socket.recv_fds(c, 1, 200)
-                fds.extend(got)
-            c.sendall(b"k")
-            c.close()
-            srv.close()
-            os.unlink(sock_path)
-            i = 0
-            for layer_idx, sizes in meta:
-                infos[layer_idx] = [(fds[i + j], sizes[j][0], sizes[j][1]) for j in range(6)]
-                i += 6
+                for r, part in enumerate(parts):
+                    per_rank[r][layer_idx] = [part]
         use_huge = os.environ.get("KT_EXPERT_SHM_HUGEPAGE", "0") == "1"
         _MADV_COLLAPSE = 25
         huge_ok = huge_collapse = huge_bytes = 0
-        for layer_idx, arenas in sorted(infos.items()):
-            tensors = []
-            for (fd, size, stride) in arenas:
-                mm = mmap.mmap(fd, size, flags=mmap.MAP_SHARED, prot=mmap.PROT_READ | mmap.PROT_WRITE)
-                if use_huge and size >= (2 << 20):
-                    try:
-                        mm.madvise(mmap.MADV_HUGEPAGE)
-                        huge_ok += 1
-                        huge_bytes += size
-                    except OSError:
-                        pass
-                    try:
-                        mm.madvise(_MADV_COLLAPSE)
-                        huge_collapse += 1
-                    except OSError:
-                        pass
-                t = torch.frombuffer(mm, dtype=torch.uint8)
-                tensors.append((t, stride, mm))
-            self._arenas[layer_idx] = tensors
+
+        def advise(mm, size):
+            nonlocal huge_ok, huge_collapse, huge_bytes
+            if use_huge and size >= (2 << 20):
+                try:
+                    mm.madvise(mmap.MADV_HUGEPAGE)
+                    huge_ok += 1
+                    huge_bytes += size
+                except OSError:
+                    pass
+                try:
+                    mm.madvise(_MADV_COLLAPSE)
+                    huge_collapse += 1
+                except OSError:
+                    pass
+
+        with _arena_io.exchange(self.rank, 6, per_rank) as (infos, _, _):
+            _arena_io.map_parts(self, infos, advise if use_huge else None)
         if use_huge:
             _log(
                 f"rank {self.rank}: mapped {len(infos)} layers of expert arenas "
@@ -713,12 +659,7 @@ class KTStreamPrefill:
         if layer_idx in self._registered:
             return
         t0 = time.time()
-        total = 0
-        for (t, _, _) in self._arenas[layer_idx]:
-            rc = torch.cuda.cudart().cudaHostRegister(t.data_ptr(), t.numel(), 0)
-            if int(rc) != 0:
-                raise RuntimeError(f"cudaHostRegister(expert arena, layer {layer_idx}) failed: {int(rc)}")
-            total += t.numel()
+        total = _arena_io.register_parts(layer_idx, self._arena_parts[layer_idx])
         self._registered.add(layer_idx)
         if TIMING:
             _log(f"rank {self.rank}: registered layer {layer_idx} arenas, {total/1e9:.1f} GB in {time.time()-t0:.1f} s")

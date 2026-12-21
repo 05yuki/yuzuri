@@ -122,6 +122,7 @@ ROW_BLOCK = int(os.environ.get("KT_GPU_STREAM_ROW_BLOCK", "0") or 0)
 _PEER_SAID = {}
 
 
+from yuzuri.tree.srt.layers.moe import _kt_stream_arenas as _arena_io
 from yuzuri.tree.srt.layers.moe._kt_common import (
     make_logger as _make_logger,
     next_power_of_2,
@@ -820,14 +821,9 @@ class KTStreamPrefill:
         """Rank 0 reads every KT layer's (fd, size, stride) for the part that
         feeds each rank and passes the other ranks their fds over a unix
         socket; every rank mmaps its part and registers it as pinned."""
-        import mmap
-        import socket
-
         from sglang.srt.layers.moe.kt_ep_methods import KT_LAYERS
 
-        sock_path = f"/tmp/kt_stream_{os.getppid()}_r{self.rank}.sock"
-        infos = {}  # layer_idx -> the parts this rank reads, each [(fd, size, stride) x 6]
-        segs = None
+        per_rank = seg_of = None
         if self.rank == 0:
             per_rank = {r: {} for r in range(self.world)}
             seg_of = {}
@@ -845,86 +841,16 @@ class KTStreamPrefill:
                     # of it each; 10-21, both read part 0 alone before)
                     seg_of[r] = _rank_segments(r, self.world, cpu_tp, self.N * self.world)
                     per_rank[r][layer_idx] = [parts[p] for p, _, _, _, _ in seg_of[r]]
-            infos = per_rank[0]
-            segs = seg_of[0]
             if COLLAPSE:
                 _collapse_arenas([(fd, sz) for r in per_rank for l in per_rank[r]
                                   for part in per_rank[r][l] for (fd, sz, _) in part])
-            for r in range(1, self.world):
-                path = f"/tmp/kt_stream_{os.getppid()}_r{r}.sock"
-                t0 = time.time()
-                while True:
-                    try:
-                        c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-                        c.connect(path)
-                        break
-                    except (FileNotFoundError, ConnectionRefusedError):
-                        c.close()
-                        if peer_gone(t0):
-                            raise
-                        time.sleep(0.05)
-                layers = sorted(per_rank[r])
-                fds = [fd for l in layers for part in per_rank[r][l] for (fd, _, _) in part]
-                meta = repr((seg_of[r], [(l, [[(sz, st) for (_, sz, st) in part] for part in per_rank[r][l]])
-                                         for l in layers])).encode()
-                assert all(len(part) == 6 for l in layers for part in per_rank[r][l])
-                c.sendall(len(meta).to_bytes(8, "little"))
-                c.sendall(meta)
-                # SCM_RIGHTS in chunks (kernel limit ~253 fds per message).
-                for i in range(0, len(fds), 200):
-                    socket.send_fds(c, [b"x"], fds[i:i + 200])
-                c.recv(1)
-                c.close()
-        else:
-            try:
-                os.unlink(sock_path)
-            except FileNotFoundError:
-                pass
-            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            srv.bind(sock_path)
-            srv.listen(1)
-            c, _ = srv.accept()
-            n = int.from_bytes(c.recv(8), "little")
-            buf = b""
-            while len(buf) < n:
-                buf += c.recv(n - len(buf))
-            segs, meta = eval(buf.decode())  # our own repr of ints
-            nfds = sum(len(part) for _, v in meta for part in v)
-            fds = []
-            while len(fds) < nfds:
-                _, got, _, _ = socket.recv_fds(c, 1, 200)
-                fds.extend(got)
-            c.sendall(b"k")
-            c.close()
-            srv.close()
-            os.unlink(sock_path)
-            i = 0
-            for layer_idx, parts in meta:
-                infos[layer_idx] = []
-                for sizes in parts:
-                    infos[layer_idx].append([(fds[i + j], sizes[j][0], sizes[j][1]) for j in range(6)])
-                    i += 6
-        # (part index, first row in it, rows, first row in this rank's slice, the part's rows)
-        self._segs = segs
-        self._seg_whole = (len(segs) == 1 and segs[0][1] == 0 and segs[0][2] == self.N and segs[0][4] == self.N)
-        if not self._seg_whole and not W16:
-            raise RuntimeError(f"KT_GPU_STREAM_ZEROCOPY: rank {self.rank} reads kt-kernel parts {segs} "
-                               "(GPUs and NUMA parts differ in number); that needs KT_GPU_STREAM_W16=1")
-        # mmap every arena now (cheap); cudaHostRegister (~4-5 GB/s, 4.2 GB
-        # per layer per rank) happens on a layer's first streamed group, so
-        # only the layers that actually stream get pinned.
-        for layer_idx, parts in sorted(infos.items()):
-            per_part = []
-            for arenas in parts:
-                tensors = []
-                for (fd, size, stride) in arenas:
-                    mm = mmap.mmap(fd, size, flags=mmap.MAP_SHARED, prot=mmap.PROT_READ | mmap.PROT_WRITE)
-                    t = torch.frombuffer(mm, dtype=torch.uint8)
-                    tensors.append((t, stride, mm))
-                per_part.append(tensors)
-            # _arenas: the first part (all of this rank's rows when the parts and the GPUs match)
-            self._arena_parts[layer_idx] = per_part
-            self._arenas[layer_idx] = per_part[0]
+        with _arena_io.exchange(self.rank, 6, per_rank, seg_of) as (infos, segs, _):
+            self._segs = segs
+            self._seg_whole = len(segs) == 1 and segs[0][1] == 0 and segs[0][2] == self.N and segs[0][4] == self.N
+            if not self._seg_whole and not W16:
+                raise RuntimeError(f"KT_GPU_STREAM_ZEROCOPY: rank {self.rank} reads kt-kernel parts {segs} "
+                                   "(GPUs and NUMA parts differ in number); that needs KT_GPU_STREAM_W16=1")
+            _arena_io.map_parts(self, infos)
         self._registered = set()
         _log(f"rank {self.rank}: mapped {len(infos)} layers of expert arenas")
         if self.rank == 0 and os.environ.get("KT_GPU_STREAM_SELFTEST") == "1":
@@ -1143,11 +1069,8 @@ class KTStreamPrefill:
             fcntl.flock(lock, fcntl.LOCK_EX)
         t1 = time.time()
         try:
-            for (t, _, _) in [a for part in self._arena_parts.get(layer_idx, [self._arenas[layer_idx]]) for a in part]:
-                rc = torch.cuda.cudart().cudaHostRegister(t.data_ptr(), t.numel(), 0)
-                if int(rc) != 0:
-                    raise RuntimeError(f"cudaHostRegister(expert arena, layer {layer_idx}) failed: {int(rc)}")
-                total += t.numel()
+            parts = self._arena_parts.get(layer_idx, [self._arenas[layer_idx]])
+            total = _arena_io.register_parts(layer_idx, parts)
         finally:
             if lock is not None:
                 lock.close()
