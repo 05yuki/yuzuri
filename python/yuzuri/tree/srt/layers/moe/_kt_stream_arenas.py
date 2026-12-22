@@ -45,9 +45,10 @@ def _connect(rank):
             raise
 
 
-def send(rank, layers, segments=None, extras=None):
+def send(rank, width, layers, segments=None, extras=None):
     """Keep the single-part NVFP4 wire layout and the optional BF16 escape trailer."""
-    width = 3 if extras is not None else 6
+    if width != 3 and extras is not None:
+        raise ValueError("only BF16 arenas support escape data")
     fds, meta = [], []
     for layer, parts in sorted(layers.items()):
         if segments is None and len(parts) != 1:
@@ -65,7 +66,9 @@ def send(rank, layers, segments=None, extras=None):
         conn.sendall(data)
         for i in range(0, len(fds), _FD_BATCH):
             socket.send_fds(conn, [b"x"], fds[i:i + _FD_BATCH])
-        if extras is not None:
+        if width == 3:
+            if extras is None:
+                extras = {}
             conn.sendall(len(extras).to_bytes(8, "little"))
             for (layer, expert), (w13, w2) in sorted(extras.items()):
                 conn.sendall(struct.pack("<QQQQ", layer, expert, len(w13), len(w2)))
@@ -120,7 +123,8 @@ def receive(rank, width):
                 with conn:
                     result = _receive(conn, width, fds)
             finally:
-                os.unlink(path)
+                with suppress(FileNotFoundError):
+                    os.unlink(path)
         yield result
     finally:
         for fd in fds:
@@ -165,7 +169,9 @@ def exchange(rank, width, per_rank, segments=None, extras=None):
         with receive(rank, width) as local:
             yield local
         return
+    if extras is None:
+        extras = {}
     for r, layers in per_rank.items():
         if r:
-            send(r, layers, segments[r] if segments else None, extras[r] if extras else None)
-    yield per_rank[0], segments[0] if segments else None, extras[0] if extras else {}
+            send(r, width, layers, segments[r] if segments is not None else None, extras.get(r))
+    yield per_rank[0], segments[0] if segments is not None else None, extras.get(0, {})

@@ -2118,6 +2118,9 @@ class KTStreamPrefill:
                      f"dma_enq={stats['dma_enq']*1e3:.0f}ms moe_enq={stats['moe_enq']*1e3:.0f}ms "
                      f"total={(time.perf_counter()-t0)*1e3:.0f}ms")
             return acc
+        # Both non-MMQ paths index DMA and compute buffers with gi % 2.
+        if len(self.slots) != 2:
+            raise RuntimeError("non-MMQ streaming requires exactly two DMA slots")
         if USE_GRAPH and not NOMOE:
             g = self._graph_inputs(T, x, physical_ids, topk_weights)
             cur = torch.cuda.current_stream(self.device)

@@ -63,6 +63,35 @@ class EngineTests(unittest.TestCase):
                 for cache in (owner._gin, owner._graphs, owner._graph_use):
                     self.assertEqual(bool(cache), not drop)
 
+    def test_input_view_without_lending(self):
+        owner = NS(_gin_base={})
+        lend = NS(ENABLED=False, scratch_region=contextlib.nullcontext)
+        with patch.dict(sys.modules, {"sglang.srt.layers.moe": NS(kt_lend=lend)}):
+            view = engine.input_view(owner, "ids", 3, (3, 2), torch.int32, "cpu", 4096, drop_old=False)
+        base = owner._gin_base["ids"]
+        self.assertEqual(base.numel(), 2048 * 2 * view.element_size())
+        self.assertEqual(view.data_ptr(), base.data_ptr())
+        self.assertEqual(view.shape, (3, 2))
+        self.assertEqual(view.dtype, torch.int32)
+
+    def test_cutlass_workspace(self):
+        owner = NS(K=64, N=128, _activation_type=7, _tp_size=2, _tp_rank=1,
+                   _ep_size=1, _ep_rank=0, _use_fused_finalize=True)
+        size = Mock(return_value=513)
+        module = NS(cutlass_fused_moe_workspace_size=size)
+        region = Mock(return_value=contextlib.nullcontext())
+        with patch.dict(sys.modules, {"flashinfer.fused_moe": module}):
+            nbytes = engine.cutlass_workspace(owner, 32, 8, torch.empty(3, 4), "cpu", torch.uint8, region)
+        size.assert_called_once_with(
+            32, 64, 128, 8, 4, x_dtype=torch.bfloat16, weight_dtype=torch.uint8,
+            output_dtype=torch.bfloat16, activation_type=7, tp_size=2, tp_rank=1,
+            ep_size=1, ep_rank=0, use_fused_finalize=True, device="cpu")
+        region.assert_called_once_with()
+        self.assertEqual(nbytes, 513)
+        self.assertEqual(owner._workspace_tokens, 32)
+        self.assertEqual(owner._workspace.dtype, torch.uint8)
+        self.assertEqual(owner._workspace.numel(), nbytes)
+
     def test_reference_clamp_and_duplicate_routes(self):
         x = torch.tensor([[1., 2.], [-1., 3.]])
         ids = torch.tensor([[0, 0], [1, -1]])

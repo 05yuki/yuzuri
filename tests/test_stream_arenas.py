@@ -30,7 +30,10 @@ class ArenaTests(unittest.TestCase):
                             return rows, escapes, infos[5][0][0][0]
 
                     result = pool.submit(peer)
-                    arenas.send(1, layers, segs, extra)
+                    by_rank = None if extra is None else ({1: extra} if extra else {})
+                    segments_by_rank = {0: segs, 1: segs} if segs is not None else None
+                    with arenas.exchange(0, width, {0: {}, 1: layers}, segments_by_rank, by_rank) as local:
+                        self.assertEqual(local, ({}, segs, {}))
                     rows, escapes, received_fd = result.result(timeout=5)
                     self.assertEqual((rows, escapes), (segs, extra or {}))
                     with self.assertRaises(OSError):
@@ -44,10 +47,24 @@ class ArenaTests(unittest.TestCase):
     def test_invalid_parts_fail_before_connect(self):
         with patch.object(arenas, "_connect") as connect:
             with self.assertRaisesRegex(ValueError, "one NVFP4 part"):
-                arenas.send(1, {2: [[], []]})
+                arenas.send(1, 6, {2: [[], []]})
             with self.assertRaisesRegex(ValueError, "6 arenas"):
-                arenas.send(1, {2: [[(0, 64, 8)]]}, [(0, 0, 8, 0, 8)])
+                arenas.send(1, 6, {2: [[(0, 64, 8)]]}, [(0, 0, 8, 0, 8)])
             connect.assert_not_called()
+
+    def test_unlinked_socket_preserves_receive_error(self):
+        with tempfile.TemporaryDirectory(dir="/tmp") as tmp, patch.object(
+            arenas, "_path", return_value=tmp + "/arena.sock"
+        ), ThreadPoolExecutor(1) as pool:
+            def peer():
+                with arenas.receive(1, 6):
+                    self.fail("incomplete metadata was accepted")
+
+            result = pool.submit(peer)
+            with arenas._connect(1):
+                os.unlink(arenas._path(1))
+            with self.assertRaises(EOFError):
+                result.result(timeout=5)
 
     def test_short_metadata_and_missing_descriptors(self):
         meta = repr([(0, [(64, 8)] * 6)]).encode()
