@@ -986,7 +986,10 @@ def main():
             and (plan.get("terms") or {}).get("linear_states", 0) > 0):
         env["KT_MAMBA_REQUESTS"] = str(mamba_slots)
 
-    run = os.path.join(a.log_dir, datetime.datetime.now().strftime("%Y%m%d-%H%M%S"))
+    run = os.path.join(
+        a.log_dir,
+        f"{datetime.datetime.now().strftime('%Y%m%d-%H%M%S-%f')}-{os.getpid()}",
+    )
     os.makedirs(run, exist_ok=True)
     env["YUZURI_RUN_DIR"] = run  # each worker writes hooks-<pid>.json there: what every hook became
     # kt-kernel's CPU pools on the plan's nodes: without this it numbers them 0, 1, ..., so a one-card launch on
@@ -1044,11 +1047,28 @@ def main():
         print(f"started pid {proc.pid}")
         print(f"tail the log for 'max_total_num_tokens=': the pool the server sized against context {context}")
         return 0
+    import signal as _signal
+
+    def _forward_term(_signum, _frame):
+        if proc.poll() is None:
+            proc.terminate()
+
+    prev_sigterm = _signal.signal(_signal.SIGTERM, _forward_term)
     try:
         while proc.poll() is None:
             time.sleep(2)
     except KeyboardInterrupt:
-        proc.terminate()
+        if proc.poll() is None:
+            proc.terminate()
+    finally:
+        _signal.signal(_signal.SIGTERM, prev_sigterm)
+        if proc.poll() is None:
+            try:
+                proc.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+        log.close()
     return proc.returncode or 0
 
 

@@ -67,28 +67,44 @@ for name in sorted(_patched.MODULES):
     mv "$lib.new" "$lib"
     echo "built $lib"
   fi
+  # libyuzuri_ple_pread.so: CUDA-graph-safe host pread helper for NVMe BF16 PLE
+  ple_src="$here/python/yuzuri/csrc/ple_nvme_pread.c"
+  ple_lib="$here/python/yuzuri/hooks/libyuzuri_ple_pread.so"
+  if [[ -f "$ple_src" && ( ! -f "$ple_lib" || "$ple_src" -nt "$ple_lib" ) ]]; then
+    gcc -O3 -Wall -shared -fPIC "$ple_src" -o "$ple_lib.new"
+    mv "$ple_lib.new" "$ple_lib"
+    echo "built $ple_lib"
+  fi
+  # libyuzuri_mxfp4_bounce.so: OpenMP + AVX2 bounce-buffer copier for streamed MXFP4 prefill
+  bounce_src="$here/python/yuzuri/csrc/mxfp4_bounce_copy.c"
+  bounce_lib="$here/python/yuzuri/hooks/libyuzuri_mxfp4_bounce.so"
+  if [[ -f "$bounce_src" && ( ! -f "$bounce_lib" || "$bounce_src" -nt "$bounce_lib" ) ]]; then
+    gcc -O3 -march=native -fopenmp -Wall -shared -fPIC "$bounce_src" -o "$bounce_lib.new"
+    mv "$bounce_lib.new" "$bounce_lib"
+    echo "built $bounce_lib"
+  fi
   # libyuzuri_p12.so: pinned LLM-Fold12 core (p12_v2.cu, p12_moe.cu, p12_lora.cu) + Yuzuri KT hot/arena kernels (p12_hot_arena.cu)
   LLM_FOLD12_REPO="${LLM_FOLD12_REPO:-https://github.com/05yuki/LLM-Fold12.git}"
-  LLM_FOLD12_COMMIT="${LLM_FOLD12_COMMIT:-7bb5b76d243eb2e61bcc2611eabe98ad76939d3d}"
+  LLM_FOLD12_COMMIT="${LLM_FOLD12_COMMIT:-70e5d53e4e82a8bf905d0d4a32f8b9f04bc98db8}"
   p12_core_dir="${LLM_FOLD12_DIR:-}"
   if [[ -z "$p12_core_dir" ]]; then
     p12_cache="${YUZURI_CACHE:-$HOME/.cache/yuzuri}/llm-fold12"
     if [[ ! -d "$p12_cache/.git" ]]; then
       mkdir -p "$(dirname "$p12_cache")"
-      git clone --quiet --filter=blob:none "$LLM_FOLD12_REPO" "$p12_cache" 2>/dev/null || true
-    fi
-    if [[ -d "$p12_cache/.git" ]]; then
-      if [[ "$(git -C "$p12_cache" rev-parse HEAD 2>/dev/null || true)" != "$LLM_FOLD12_COMMIT" ]]; then
-        git -C "$p12_cache" fetch --quiet origin "$LLM_FOLD12_COMMIT" 2>/dev/null || true
-        git -C "$p12_cache" checkout --quiet --force "$LLM_FOLD12_COMMIT" 2>/dev/null || true
+      if ! git clone --quiet --filter=blob:none "$LLM_FOLD12_REPO" "$p12_cache"; then
+        echo "ERROR: failed to clone LLM-Fold12 from $LLM_FOLD12_REPO (set LLM_FOLD12_DIR for offline setup)" >&2
+        exit 2
       fi
-      p12_core_dir="$p12_cache"
     fi
+    if [[ "$(git -C "$p12_cache" rev-parse HEAD)" != "$LLM_FOLD12_COMMIT" ]]; then
+      git -C "$p12_cache" fetch --quiet origin "$LLM_FOLD12_COMMIT"
+      git -C "$p12_cache" checkout --quiet --force "$LLM_FOLD12_COMMIT"
+    fi
+    p12_core_dir="$p12_cache"
   fi
   p12_src1="${p12_core_dir:+$p12_core_dir/csrc/p12_v2.cu}"
   p12_src2="${p12_core_dir:+$p12_core_dir/csrc/p12_moe.cu}"
   p12_src3="$here/python/yuzuri/csrc/p12_hot_arena.cu"
-  p12_kv_src="$here/python/yuzuri/csrc/p12_kv.cu"
   p12_src4="${p12_core_dir:+$p12_core_dir/csrc/p12_lora.cu}"
   p12_lib="$here/python/yuzuri/tree/srt/layers/quantization/libyuzuri_p12.so"
   if [[ -n "$p12_src1" && -f "$p12_src1" && -f "$p12_src2" && -f "$p12_src3" && -f "$p12_src4" ]] && \
@@ -137,6 +153,22 @@ for name in sorted(_patched.MODULES):
       "$nvcc_bin" -O3 -std=c++17 --shared -Xcompiler -fPIC ${gencode:-} "$fp4_src" -o "$fp4_lib.new"
       mv "$fp4_lib.new" "$fp4_lib"
       echo "built $fp4_lib (${gencode:-default arch})"
+    fi
+  fi
+  # libyuzuri_hc_mix_p12.so: fused p12 mHC mix CUDA kernel
+  hc_src="$here/python/yuzuri/csrc/hc_mix_p12.cu"
+  hc_lib="$here/python/yuzuri/hooks/libyuzuri_hc_mix_p12.so"
+  if [[ -f "$hc_src" && ( ! -f "$hc_lib" || "$hc_src" -nt "$hc_lib" ) ]]; then
+    nvcc_bin=""
+    for c in ${CUDA_HOME:+"$CUDA_HOME/bin/nvcc"} /usr/local/cuda/bin/nvcc "$site"/nvidia/*/bin/nvcc "$(command -v nvcc 2>/dev/null || true)"; do
+      [[ -n "$c" && -x "$c" ]] && { nvcc_bin="$c"; break; }
+    done
+    if [[ -n "$nvcc_bin" ]]; then
+      sm_arch="$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -1 | tr -d ".[:space:]" || true)"
+      gencode="${sm_arch:+-arch=sm_${sm_arch}}"
+      "$nvcc_bin" -O3 --shared -Xcompiler -fPIC ${gencode:-} "$hc_src" -o "$hc_lib.new"
+      mv "$hc_lib.new" "$hc_lib"
+      echo "built $hc_lib (${gencode:-default arch})"
     fi
   fi
   "$py" "$here/tools/install-pth.py" "$venv" "${@:3}"

@@ -68,16 +68,20 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: 05yuki/LLM-Fold12
-          ref: 7bb5b76d243eb2e61bcc2611eabe98ad76939d3d
+          ref: 70e5d53e4e82a8bf905d0d4a32f8b9f04bc98db8
           path: third_party/LLM-Fold12
-      - name: Compile kv_vmm.c and p12 CUDA kernels across sm_80..sm_120
+      - name: Compile C helpers and CUDA kernels across sm_80..sm_120
         run: |
           set -euo pipefail
           gcc -O2 -shared -fPIC python/yuzuri/csrc/kv_vmm.c \
             -I/usr/local/cuda-12.8/include -L/usr/local/cuda-12.8/lib64/stubs -lcuda \
             -o /tmp/libkv_vmm.so
+          gcc -O3 -Wall -shared -fPIC python/yuzuri/csrc/ple_nvme_pread.c \
+            -o /tmp/libyuzuri_ple_pread.so
+          gcc -O3 -mavx2 -fopenmp -Wall -shared -fPIC python/yuzuri/csrc/mxfp4_bounce_copy.c \
+            -o /tmp/libyuzuri_mxfp4_bounce.so
           for arch in sm_80 sm_89 sm_90 sm_120; do
-            echo "=== Compiling p12 for ${arch} ==="
+            echo "=== Compiling p12 & hc_mix for ${arch} ==="
             nvcc -O3 -arch="${arch}" --shared -Xcompiler -fPIC \
               -Ithird_party/LLM-Fold12/csrc \
               third_party/LLM-Fold12/csrc/p12_v2.cu \
@@ -85,4 +89,14 @@ jobs:
               third_party/LLM-Fold12/csrc/p12_lora.cu \
               python/yuzuri/csrc/p12_hot_arena.cu \
               -o "/tmp/libyuzuri_p12_${arch}.so"
+            nvcc -O3 -arch="${arch}" --shared -Xcompiler -fPIC \
+              python/yuzuri/csrc/hc_mix_p12.cu \
+              -o "/tmp/libyuzuri_hc_mix_p12_${arch}.so"
           done
+          echo "=== Compiling sm120_decode.cu & pcie_fp4_hybrid.cu (sm_120) ==="
+          nvcc -O3 --use_fast_math -arch=sm_120 --shared -Xcompiler -fPIC \
+            python/yuzuri/csrc/sm120_decode.cu \
+            -o /tmp/libyuzuri_sm120_decode.so
+          nvcc -O3 -std=c++17 -arch=sm_120 --shared -Xcompiler -fPIC \
+            python/yuzuri/csrc/pcie_fp4_hybrid.cu \
+            -o /tmp/libyuzuri_pcie_fp4.so
