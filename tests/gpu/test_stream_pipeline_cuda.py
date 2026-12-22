@@ -3,7 +3,6 @@ import unittest
 from types import SimpleNamespace
 
 import torch
-
 from yuzuri.tree.srt.layers.moe import _kt_stream_engine as engine
 from yuzuri.tree.srt.layers.moe._kt_common import stream_group_graph
 

@@ -364,9 +364,9 @@ class _MmapLayerBank:
 
 class _HostStage:
     __slots__ = (
-        "w1", "w1s", "w2", "w2s",
-        "w1_np", "w1s_np", "w2_np", "w2s_np",
         "dma_done", "dma_in_flight",
+        "w1", "w1_np", "w1s", "w1s_np",
+        "w2", "w2_np", "w2s", "w2s_np",
     )
 
     def _init_dma(self):

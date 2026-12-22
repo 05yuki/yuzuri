@@ -6,7 +6,6 @@ from types import SimpleNamespace as NS
 from unittest.mock import Mock, patch
 
 import torch
-
 from yuzuri.tree.srt.layers.moe import _kt_stream_engine as engine
 
 
@@ -15,13 +14,13 @@ class EngineTests(unittest.TestCase):
         for depth in (2, 3, 5):
             for last in range(3, 26):
                 groups = engine.expert_groups(3, last, 4)
-                self.assertEqual(sum(groups, []), list(range(3, last)))
+                self.assertEqual([e for group in groups for e in group], list(range(3, last)))
                 for pref in (set(), set(range(min(depth - 1, len(groups))))):
                     slots = [NS(current=None) for _ in range(depth)]
                     for i in pref:
                         slots[i].current = groups[i]
 
-                    def stage(i, group):
+                    def stage(i, group, slots=slots, depth=depth):
                         slot = slots[i % depth]
                         self.assertIsNone(slot.current)
                         slot.current = group
@@ -55,7 +54,7 @@ class EngineTests(unittest.TestCase):
         with patch.dict(sys.modules, {"sglang.srt.layers.moe": NS(kt_lend=lend)}), patch("torch.cuda.synchronize"):
             for drop in (False, True):
                 owner = NS(_gin_base={}, _gin={1: True}, _graphs={1: True}, _graph_use={1: True})
-                def view(n):
+                def view(n, owner=owner, drop=drop):
                     return engine.input_view(owner, "ids", n, (n, 2), torch.int32, "cpu", 4096, drop_old=drop)
                 old = view(100)
                 self.assertEqual(view(4096).data_ptr(), old.data_ptr())

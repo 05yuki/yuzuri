@@ -24,7 +24,7 @@ class ArenaTests(unittest.TestCase):
                 with tempfile.TemporaryDirectory(dir="/tmp") as tmp, patch.object(
                     arenas, "_path", return_value=tmp + "/arena.sock"
                 ), patch.object(arenas, "_FD_BATCH", 2), ThreadPoolExecutor(1) as pool:
-                    def peer():
+                    def peer(width=width, owner=owner):
                         with arenas.receive(1, width) as (infos, rows, escapes):
                             arenas.map_parts(owner, infos)
                             return rows, escapes, infos[5][0][0][0]
