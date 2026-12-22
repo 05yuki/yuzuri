@@ -130,30 +130,20 @@ def _emit_sequential(slots_ptr, out_ptr, b, n, K, stride_sl, stride_o, BLOCK: tl
 
 
 @triton.jit
-def _live_topk_full_kernel(
-    scores_ptr,
-    slots_ptr,
-    lens_ptr,
-    out_ptr,
-    hist_ptr,
-    L,
-    K,
-    SPLIT,
-    stride_sc,
-    stride_sl,
-    stride_o,
-    NPASS: tl.constexpr,
-    BLOCK: tl.constexpr,
+def _live_topk_kernel(
+    scores_ptr, slots_ptr, lens_ptr, blocks_ptr, hist_ptr, out_ptr,
+    L, K, NB, SPLIT, stride_sc, stride_sl, stride_bl, stride_o,
+    AMONG_BLOCKS: tl.constexpr, BS: tl.constexpr, NPASS: tl.constexpr, BLOCK: tl.constexpr, KP: tl.constexpr,
 ):
     b = tl.program_id(0)
     n = tl.minimum(tl.load(lens_ptr + b).to(tl.int32), L)
     offs0 = tl.arange(0, BLOCK)
     bins = tl.arange(0, 256)
-    if n > SPLIT:
-        # the multi-CTA kernels select this row; clear its histograms for them
+    F = _mc_width(n, NB, True, BS) if AMONG_BLOCKS else n
+    if F > SPLIT:
         for p in tl.static_range(NPASS):
             tl.store(hist_ptr + (b * NPASS + p) * 256 + bins, tl.zeros([256], tl.int32))
-    elif n <= K:
+    elif (not AMONG_BLOCKS) and (n <= K):
         _emit_sequential(slots_ptr, out_ptr, b, n, K, stride_sl, stride_o, BLOCK)
     else:
         need = K + 0 * n
@@ -161,29 +151,34 @@ def _live_topk_full_kernel(
         for p in tl.static_range(NPASS):
             shift = 24 - 8 * p
             h = tl.zeros([256], dtype=tl.int32)
-            for start in range(0, n, BLOCK):
-                j = start + offs0
-                m = j < n
-                v = tl.load(scores_ptr + b * stride_sc + j, mask=m, other=0.0)
+            for start in range(0, F, BLOCK):
+                if AMONG_BLOCKS:
+                    v, m, _pos = _mc_cols(scores_ptr, blocks_ptr, b, start + offs0, F, n, stride_sc, stride_bl, True, BS)
+                else:
+                    j = start + offs0
+                    m = j < n
+                    v = tl.load(scores_ptr + b * stride_sc + j, mask=m, other=0.0)
                 key = _ord_key(v)
                 if p > 0:
                     m = m & ((key >> (shift + 8)) == prefix)
-                d = ((key >> shift) & 0xFF).to(tl.int32)
-                h += tl.histogram(d, 256, mask=m)
+                h += tl.histogram(((key >> shift) & 0xFF).to(tl.int32), 256, mask=m)
             if p == 0:
                 need = tl.minimum(need, tl.sum(h, 0))
             c = tl.cumsum(h, 0, reverse=True)
             dsel = tl.max(tl.where(c >= need, bins, -1), 0)
-            gt = tl.sum(tl.where(bins > dsel, h, 0), 0)
-            need = need - gt
+            need = need - tl.sum(tl.where(bins > dsel, h, 0), 0)
             prefix = (prefix << 8) | dsel.to(tl.uint32)
         TOPSHIFT: tl.constexpr = 32 - 8 * NPASS
         sel_carry = 0 * n
         tie_carry = 0 * n
-        for start in range(0, n, BLOCK):
-            j = start + offs0
-            m = j < n
-            v = tl.load(scores_ptr + b * stride_sc + j, mask=m, other=0.0)
+        for start in range(0, F, BLOCK):
+            if AMONG_BLOCKS:
+                v, m, pos = _mc_cols(scores_ptr, blocks_ptr, b, start + offs0, F, n, stride_sc, stride_bl, True, BS)
+            else:
+                j = start + offs0
+                m = j < n
+                v = tl.load(scores_ptr + b * stride_sc + j, mask=m, other=0.0)
+                pos = j
             kp = _ord_key(v) >> TOPSHIFT
             gtm = m & (kp > prefix)
             eqm = m & (kp == prefix)
@@ -192,16 +187,21 @@ def _live_topk_full_kernel(
             sel = gtm | (eqm & (rank < need))
             seli = sel.to(tl.int32)
             dst = sel_carry + tl.cumsum(seli, 0) - seli
-            s = tl.load(slots_ptr + b * stride_sl + j, mask=sel, other=0)
-            tl.store(out_ptr + b * stride_o + dst, s.to(tl.int32), mask=sel)
+            if AMONG_BLOCKS:
+                tl.store(out_ptr + b * stride_o + dst, pos, mask=sel)
+            else:
+                s = tl.load(slots_ptr + b * stride_sl + pos, mask=sel, other=0)
+                tl.store(out_ptr + b * stride_o + dst, s.to(tl.int32), mask=sel)
             sel_carry += tl.sum(seli, 0)
             tie_carry += tl.sum(eqi, 0)
-        # fewer than K finite picks cannot happen here (n > K live columns), but keep the
-        # torch layout: -1 after the picks up to K
-        for start in range(0, K, BLOCK):
-            j = start + offs0
-            tl.store(out_ptr + b * stride_o + j, tl.full([BLOCK], -1, tl.int32),
-                     mask=(j >= sel_carry) & (j < K))
+        if AMONG_BLOCKS:
+            tl.debug_barrier()
+            _emit_sorted(slots_ptr, out_ptr, b, sel_carry, K, stride_sl, stride_o, KP)
+        else:
+            for start in range(0, K, BLOCK):
+                j = start + offs0
+                tl.store(out_ptr + b * stride_o + j, tl.full([BLOCK], -1, tl.int32),
+                         mask=(j >= sel_carry) & (j < K))
 
 
 @triton.jit
@@ -430,81 +430,6 @@ def _mc_blocks_finish_kernel(
         _emit_sorted(slots_ptr, out_ptr, b, total, K, stride_sl, stride_o, KP)
 
 
-@triton.jit
-def _live_topk_blocks_kernel(
-    scores_ptr,
-    slots_ptr,
-    lens_ptr,
-    blocks_ptr,
-    hist_ptr,
-    out_ptr,
-    L,
-    K,
-    NB,
-    SPLIT,
-    stride_sc,
-    stride_sl,
-    stride_bl,
-    stride_o,
-    BS: tl.constexpr,
-    NPASS: tl.constexpr,
-    BLOCK: tl.constexpr,
-    KP: tl.constexpr,
-):
-    b = tl.program_id(0)
-    n = tl.minimum(tl.load(lens_ptr + b).to(tl.int32), L)
-    offs0 = tl.arange(0, BLOCK)
-    bins = tl.arange(0, 256)
-    # The source publishes its finite blocks first (block amax descending, -1 past
-    # the finite ones), and the finite blocks are among the cdiv(n, BS) live ones.
-    F = _mc_width(n, NB, True, BS)
-    if F > SPLIT:
-        # the multi-CTA kernels select this row; clear its histograms for them
-        for p in tl.static_range(NPASS):
-            tl.store(hist_ptr + (b * NPASS + p) * 256 + bins, tl.zeros([256], tl.int32))
-    else:
-        need = K + 0 * n
-        prefix = tl.full([], 0, tl.uint32)
-        for p in tl.static_range(NPASS):
-            shift = 24 - 8 * p
-            h = tl.zeros([256], dtype=tl.int32)
-            for start in range(0, F, BLOCK):
-                v, m, pos = _mc_cols(scores_ptr, blocks_ptr, b, start + offs0, F, n,
-                                     stride_sc, stride_bl, True, BS)
-                key = _ord_key(v)
-                if p > 0:
-                    m = m & ((key >> (shift + 8)) == prefix)
-                d = ((key >> shift) & 0xFF).to(tl.int32)
-                h += tl.histogram(d, 256, mask=m)
-            if p == 0:
-                need = tl.minimum(need, tl.sum(h, 0))
-            c = tl.cumsum(h, 0, reverse=True)
-            dsel = tl.max(tl.where(c >= need, bins, -1), 0)
-            gt = tl.sum(tl.where(bins > dsel, h, 0), 0)
-            need = need - gt
-            prefix = (prefix << 8) | dsel.to(tl.uint32)
-        TOPSHIFT: tl.constexpr = 32 - 8 * NPASS
-        # the picks' positions in flat order into out, then sorted by position
-        tie_carry = 0 * n
-        sel_carry = 0 * n
-        for start in range(0, F, BLOCK):
-            v, m, pos = _mc_cols(scores_ptr, blocks_ptr, b, start + offs0, F, n,
-                                 stride_sc, stride_bl, True, BS)
-            kp = _ord_key(v) >> TOPSHIFT
-            gtm = m & (kp > prefix)
-            eqm = m & (kp == prefix)
-            eqi = eqm.to(tl.int32)
-            rank = tie_carry + tl.cumsum(eqi, 0) - eqi
-            sel = gtm | (eqm & (rank < need))
-            seli = sel.to(tl.int32)
-            dst = sel_carry + tl.cumsum(seli, 0) - seli
-            tl.store(out_ptr + b * stride_o + dst, pos, mask=sel)
-            sel_carry += tl.sum(seli, 0)
-            tie_carry += tl.sum(eqi, 0)
-        tl.debug_barrier()
-        _emit_sorted(slots_ptr, out_ptr, b, sel_carry, K, stride_sl, stride_o, KP)
-
-
 def live_decode_slots(
     req_to_token: torch.Tensor, req: torch.Tensor, lens: torch.Tensor, ratio: int, lmax: int
 ) -> torch.Tensor:
@@ -581,21 +506,10 @@ def live_topk_full(
     assert _SPLIT >= k, (_SPLIT, k)
     lens = lens.contiguous()
     hist = torch.empty((bs, _NPASS, 256), dtype=torch.int32, device=scores.device)
-    _live_topk_full_kernel[(bs,)](
-        scores,
-        slots,
-        lens,
-        out,
-        hist,
-        L,
-        k,
-        _SPLIT,
-        scores.stride(0),
-        slots.stride(0),
-        out.stride(0),
-        NPASS=_NPASS,
-        BLOCK=_BLOCK,
-        num_warps=8,
+    _live_topk_kernel[(bs,)](
+        scores, slots, lens, slots, hist, out,
+        L, k, 0, _SPLIT, scores.stride(0), slots.stride(0), 0, out.stride(0),
+        AMONG_BLOCKS=False, BS=1, NPASS=_NPASS, BLOCK=_BLOCK, KP=1, num_warps=8,
     )
     if L > _SPLIT:
         _mc_select(scores, None, slots, lens, hist, out, k, L, 0, _SPLIT, _CHUNK, 1)
@@ -622,26 +536,10 @@ def live_topk_among_blocks(
     nb = blocks.shape[1]
     lens = lens.contiguous()
     hist = torch.empty((bs, _NPASS, 256), dtype=torch.int32, device=scores.device)
-    _live_topk_blocks_kernel[(bs,)](
-        scores,
-        slots,
-        lens,
-        blocks,
-        hist,
-        out,
-        L,
-        k,
-        nb,
-        _SPLIT_BLOCKS,
-        scores.stride(0),
-        slots.stride(0),
-        blocks.stride(0),
-        out.stride(0),
-        BS=block_size,
-        NPASS=_NPASS,
-        BLOCK=_BLOCK,
-        KP=triton.next_power_of_2(k),
-        num_warps=8,
+    _live_topk_kernel[(bs,)](
+        scores, slots, lens, blocks, hist, out,
+        L, k, nb, _SPLIT_BLOCKS, scores.stride(0), slots.stride(0), blocks.stride(0), out.stride(0),
+        AMONG_BLOCKS=True, BS=block_size, NPASS=_NPASS, BLOCK=_BLOCK, KP=triton.next_power_of_2(k), num_warps=8,
     )
     width = min(nb * block_size, triton.cdiv(L, block_size) * block_size)
     if width > _SPLIT_BLOCKS:

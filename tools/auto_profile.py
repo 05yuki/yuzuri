@@ -51,7 +51,7 @@ FORMAT_ENV = {
     # KT_MXFP4_SCALE_CODES: kt-kernel's CPU decode reads a one-byte code a group (the checkpoint's e8m0 exponent)
     # beside the FP32 arena the streamer reads; an extension without the codes reads no such variable
     "MXFP4": {"KT_GPU_STREAM_W16": "1", "KT_GPU_STREAM_ZEROCOPY": "1", "KT_GPU_STREAM_GRAPH": "1",
-              "KT_GPU_STREAM_MMQ": "1", "KT_GPU_STREAM_HOST_BUFS": "3", "KT_WRITE_UP_FIRST": "1", "KT_GPU_MASK_ZERO": "1",
+              "KT_GPU_STREAM_MMQ": "1", "KT_WRITE_UP_FIRST": "1", "KT_GPU_MASK_ZERO": "1",
               "KT_GPU_STREAM_SCALE_BYTES": "1", "KT_GPU_STREAM_SCALE_PACK": "1",
               "KT_GPU_STREAM_SLOTS": "6", "KT_GPU_STREAM_INTER_PREFETCH": "1",
               "KT_MXFP4_SCALE_CODES": "1",

@@ -67,8 +67,7 @@ from yuzuri.tree.srt.layers.moe._kt_common import (
 )
 
 def _rows(T: int) -> int:
-    """Rows a kernel call takes for a chunk of T rows."""
-    return min(T, ROW_BLOCK) if ROW_BLOCK > 0 else T
+    return engine.block_rows(T, ROW_BLOCK)
 
 
 _log = _make_logger("kt-stream")
@@ -94,10 +93,6 @@ class KTStreamPrefill:
     supports_compact_hybrid = True
 
     def __init__(self, method, layer):
-        from flashinfer.fused_moe import cutlass_fused_moe
-        from flashinfer.fused_moe.core import ActivationType
-        from sglang.srt.environ import envs
-
         self.rank = get_parallel().tp_rank
         self.world = get_parallel().tp_size
         self.device = layer.w13_weight.device
@@ -109,29 +104,9 @@ class KTStreamPrefill:
             raise RuntimeError(
                 f"KT_GPU_STREAM_PREFILL (bf16): w13 {tuple(layer.w13_weight.shape)} {layer.w13_weight.dtype} "
                 f"vs N={self.N} K={self.K}")
-        # prefill-only buffers in
-        # the lend scratch (plain allocations when lending is off)
-        from sglang.srt.layers.moe import kt_lend
-
-        with kt_lend.scratch_region():
+        with engine.scratch_region():
             self.slots = [_DeviceSlot(self.G, self.N, self.K, self.device) for _ in range(2)]
-        self._tp_size, self._tp_rank = layer.moe_tp_size, layer.moe_tp_rank
-        self._ep_size, self._ep_rank = layer.moe_ep_size, layer.moe_ep_rank
-        self.transfer_stream = torch.cuda.Stream(device=self.device)
-        self._cutlass_fused_moe = cutlass_fused_moe
-        # SGLang's own CUTLASS mapping of the layer's activation
-        from sglang.srt.layers.moe.moe_runner.flashinfer_cutlass import _activation_type as _sgl_activation
-
-        self._activation_type = _sgl_activation(layer.moe_runner_config)
-        self._use_fused_finalize = envs.SGLANG_FLASHINFER_MOE_FUSED_FINALIZE.get()
-        self._workspace = None
-        self._workspace_tokens = 0
-        self._graphs = {}
-        self._graph_use = {}  # row count -> None, least recently used first
-        self._gin = {}
-        self._gin_base = {}
-        self._capture_stream = torch.cuda.Stream(device=self.device)
-        self._graph_pool = torch.cuda.graph_pool_handle()
+        engine.init_cutlass_runner(self, layer)
         self._arenas = {}  # layer_idx -> the first part's arenas
         self._arena_parts = {}  # layer_idx -> the arenas of every part this rank reads
         # (part index, first row in it, rows, first row in this rank's slice, the part's rows)
@@ -150,7 +125,6 @@ class KTStreamPrefill:
             self._build_extra_esc_patches()
         else:
             self._extra_esc = {}
-        self.calls = 0
         _log(
             f"rank {self.rank}: streamed prefill above {STREAM_THRESHOLD} tokens, G={self.G}, "
             f"N={self.N} K={self.K}, zero-copy from kt-kernel's "
@@ -658,28 +632,13 @@ class KTStreamPrefill:
              f"rows_bad={int((d.max(1).values > 0.05 * (ref.abs().max(1).values + 1e-3)).sum())}/{x.shape[0]}")
 
 
-_instance: Optional[KTStreamPrefill] = None
-_failed = False
-
-
-def _start_stack_dumper():
-    _start_stack_dumper_impl(_log, lambda: get_parallel().tp_rank)
+_holder = engine.StreamHolder(
+    KTStreamPrefill, _log, threshold_mod=kt_stream_threshold,
+    after_init=lambda _inst: _start_stack_dumper_impl(_log, lambda: get_parallel().tp_rank),
+    rank_fn=lambda: get_parallel().tp_rank,
+)
 
 
 def stream_prefill_for(method, layer, num_tokens: int) -> Optional[KTStreamPrefill]:
     """The per-rank streamer when this call qualifies, else None."""
-    global _instance, _failed
-    if STREAM_THRESHOLD <= 0 or _failed:
-        return None
-    if num_tokens < kt_stream_threshold.get() or torch.cuda.is_current_stream_capturing():
-        return None
-    if _instance is None:
-        _log(f"rank {get_parallel().tp_rank}: first qualifying call, layer {method.kt_config.layer_idx}, tokens={num_tokens}")
-        try:
-            _instance = KTStreamPrefill(method, layer)
-            _start_stack_dumper()
-        except Exception:
-            _failed = True
-            _log("init failed:\n" + traceback.format_exc())
-            raise
-    return _instance
+    return _holder.get(method, layer, num_tokens)

@@ -75,17 +75,10 @@ FIXED_ROWS = os.environ.get("KT_GPU_STREAM_FIXED_ROWS", "0") == "1"
 ROW_BLOCK = int(os.environ.get("KT_GPU_STREAM_ROW_BLOCK", "0") or 0)
 
 
-def _block_rows(T: int) -> int:
-    return min(T, ROW_BLOCK) if ROW_BLOCK > 0 else T
-
-
-def _chunk_rows() -> int:
-    try:
-        from sglang.srt.runtime_context import get_schedule
-
-        return int(get_schedule().chunked_prefill_size or 0)
-    except Exception:
-        return 0
+_block_rows = lambda T: engine.block_rows(T, ROW_BLOCK)
+_chunk_rows = engine.chunk_rows
+_layer_device = engine.layer_device
+_physical_to_logical = engine.physical_to_logical
 # One-byte block scales from pinned host memory instead of kt-kernel's FP32
 # scale arenas.
 SCALE_BYTES = os.environ.get("KT_GPU_STREAM_SCALE_BYTES", "0") == "1"
@@ -111,17 +104,6 @@ def _swizzle(s: torch.Tensor) -> torch.Tensor:
 def _to_e4m3(d: torch.Tensor, scale_2: torch.Tensor) -> torch.Tensor:
     """fp32 folded scales [n, M, Kc] / scale_2 [n] -> e4m3 bytes."""
     return (d / scale_2.view(-1, 1, 1)).to(torch.float8_e4m3fn).view(torch.uint8)
-
-
-def _physical_to_logical(layer_idx: int, n: int) -> List[int]:
-    """The checkpoint's expert id of each of a layer's n physical experts (the arenas'
-    order): the hot-expert placement's map, the identity without one."""
-    from sglang.srt.eplb.expert_location_dispatch import get_global_expert_location_metadata
-
-    meta = get_global_expert_location_metadata()
-    if meta is None:
-        return list(range(n))
-    return [int(v) for v in meta.physical_to_logical_map_cpu[layer_idx][:n].tolist()]
 
 
 
@@ -245,13 +227,6 @@ _CUDART_2D = None  # cudaMemcpy2DAsync, loaded at the first cuTile group stage
 ROW_STEP = int(os.environ.get("KT_GPU_STREAM_ROW_STEP", "2048") or 0)
 
 
-def _layer_device(layer) -> torch.device:
-    """The card a MoE layer runs on: its resident experts' weights, or with none on the card (--hot 0, the layer then
-    holds no w13_weight) the current device."""
-    w = getattr(layer, "w13_weight", None)
-    return w.device if w is not None else torch.device("cuda", torch.cuda.current_device())
-
-
 def preallocate(layer):
     if STREAM_THRESHOLD <= 0 or not hasattr(layer, "intermediate_size_per_partition"):
         return
@@ -263,24 +238,14 @@ def preallocate(layer):
     K = layer.hidden_size
     slots = [_DeviceSlot(GROUP_SIZE, N, K, device) for _ in range(SLOTS)]
     _prealloc[key] = slots
-    # the graph inputs for the one chunk length the streamer runs (shorter
-    # steps use views of their head), made now so no long-lived buffer is
-    # allocated inside a prefill
     if FIXED_ROWS and _chunk_rows() > 0:
-        from sglang.srt.layers.moe import kt_lend
-
-        T, topk, f32 = _chunk_rows(), layer.top_k, torch.float32
-
-        def buf(shape, dtype):
-            return kt_lend.scratch_empty(shape, dtype, device, per_chunk=len(shape) > 0 and shape[0] == T)
-
-        _prealloc_gin[key] = (T, {
-            "x": buf((T, K), torch.bfloat16), "ids": buf((T, topk), torch.int32),
-            "w": buf((T, topk), f32), "acc": buf((T, K), torch.bfloat16),
-            "out": buf((T, K), torch.bfloat16), "a1": buf((), f32), "a2": buf((), f32),
-            "s2g": buf((GROUP_SIZE,), f32), "s2d": buf((GROUP_SIZE,), f32),
-            "g1": buf((GROUP_SIZE,), f32), "g2": buf((GROUP_SIZE,), f32),
-        })
+        T, f32 = _chunk_rows(), torch.float32
+        extra = {
+            "a1": ((), f32), "a2": ((), f32),
+            "s2g": ((GROUP_SIZE,), f32), "s2d": ((GROUP_SIZE,), f32),
+            "g1": ((GROUP_SIZE,), f32), "g2": ((GROUP_SIZE,), f32),
+        }
+        _prealloc_gin[key] = (T, engine.alloc_graph_inputs(T, K, layer.top_k, device, extra=extra))
     mb = sum(t.numel() for sl in slots for t in (sl.w13_weight, sl.w2_weight, sl.w13_scale, sl.w2_scale, sl.raw, sl.raw_s)) / 1e6
     _log(f"preallocated 2 device slots ({mb:.0f} MB) on {device} before the KV pool")
 
@@ -389,11 +354,6 @@ class KTStreamPrefill:
             except StreamUnsupported as e:
                 self.w16 = True
                 _log(f"W16: {e}")
-        from flashinfer.fused_moe import cutlass_fused_moe
-        from flashinfer.fused_moe.core import ActivationType
-        from sglang.srt.environ import envs
-        from sglang.srt.layers.moe.moe_runner.flashinfer_cutlass import _activation_type
-
         self.rank = get_tensor_model_parallel_rank()
         self.world = get_tensor_model_parallel_world_size()
         self.device = _layer_device(layer)
@@ -401,54 +361,36 @@ class KTStreamPrefill:
         self.K = layer.hidden_size
         self.G = GROUP_SIZE
         if self.cutile:
-            pass  # the slots hold the checkpoint's layout; the cuTile MoE takes any N, K a multiple of 64
+            pass
         elif not self.w16:
-            # the slots hold FlashInfer's CUTLASS NVFP4 layout whatever the resident method keeps (one checkpoint's
-            # experts are Marlin-repacked on SM120): only its unpadded block-scale shapes are required here
             if (2 * self.N) % 128 or (self.K // 16) % 4 or self.K % 128 or (self.N // 16) % 4:
                 raise RuntimeError(
                     f"KT_GPU_STREAM_PREFILL: N={self.N} K={self.K} would need padded block scales")
         else:
-            # the bf16 group buffers take four times a packed slot's bytes; the
-            # group shrinks by that factor so they stay one packed slot's size
             self.G = max(1, self.G // 4)
         self.slots = _prealloc.get(self.device.index) or [
             _DeviceSlot(self.G, self.N, self.K, self.device, raw=not self.cutile) for _ in range(SLOTS)]
         self._n_slots = len(self.slots)
         self._prefetched = {}
-        self._tp_size, self._tp_rank = layer.moe_tp_size, layer.moe_tp_rank
-        self._ep_size, self._ep_rank = layer.moe_ep_size, layer.moe_ep_rank
-        self.transfer_stream = torch.cuda.Stream(device=self.device)
-        self._cutlass_fused_moe = cutlass_fused_moe
-        self._activation_type = _activation_type(layer.moe_runner_config)
+        engine.init_cutlass_runner(self, layer)
         self.swiglu_limit = self.swiglu_alpha = self.swiglu_beta = None
-        # the activation SGLang's CUTLASS mapping gives the layer, whatever it is
-        self._use_fused_finalize = envs.SGLANG_FLASHINFER_MOE_FUSED_FINALIZE.get()
-        self._workspace = None
-        self._workspace_tokens = 0
-        self._graphs = {}
-        self._graph_use = {}  # row count -> None, least recently used first
-        self._gin = {}
-        self._capture_stream = torch.cuda.Stream(device=self.device)
-        self._graph_pool = torch.cuda.graph_pool_handle()
         self._arena_parts = {}
         self._arenas = {}
         self._registered = set()
         self._map_expert_arenas(method)
         _order = sorted(self._arenas)
         self._next_layer = {_order[i]: _order[i + 1] for i in range(len(_order) - 1)}
-        self._s2 = {}      # layer_idx -> (scale_2 gate/up [E], scale_2 down [E]) on device
-        self._s2u = {}     # layer_idx -> scale_2 up [E] on device, when the checkpoint names up (cuTile path)
-        self._alphas = {}  # layer_idx -> (g1 [E], g2 [E]) on device, from the layer's input scales
+        self._s2 = {}
+        self._s2u = {}
+        self._alphas = {}
         if not self.w16:
             self._load_scale_2(method)
-        self._sb = {}      # layer_idx -> (w13 scale bytes [E, 2N, K/16], w2 scale bytes [E, K, N/16]), pinned host
+        self._sb = {}
         if self.w16:
             self._w16_setup(layer)
         self._swiglu_oai(getattr(layer, "moe_runner_config", None))
         if self.cutile:
             self._ct_act = method.gpu_method.activation
-        self.calls = 0
         _log(
             f"rank {self.rank}: streamed prefill above {STREAM_THRESHOLD} tokens, G={self.G}, "
             f"N={self.N} K={self.K}, zero-copy from kt-kernel's expert arenas, "
@@ -1010,49 +952,34 @@ class KTStreamPrefill:
              f"acc_mean|.|={acc.float().abs().mean().item():.5f}")
 
     def _graph_inputs(self, T: int, x, physical_ids, topk_weights):
-        """Persistent graph inputs for this token count; the per-layer
-        constants (input scales, scale_2 and alphas of the current group)
-        are copied in before each replay."""
+        """Persistent graph inputs for this token count; per-layer constants are copied in before each replay."""
         g = self._gin.get(T)
-        pre = _prealloc_gin.get(self.device.index)
-        if g is None and pre is not None and pre[0] >= T:
-            g = {k: (v[:T] if k in ("x", "ids", "w", "acc", "out") else v) for k, v in pre[1].items()}
-            g["x"].zero_()
-            g["acc"].zero_()
-            for k in ("a1", "a2", "s2g", "s2d", "g1", "g2"):
-                g[k].fill_(1.0)
-            if self.cutile:
-                from sglang.srt.layers.moe import kt_lend
-
-                with kt_lend.scratch_region():
-                    g["a13"] = torch.ones((self.G, 2), dtype=torch.float32, device=x.device)
-                    g["a2c"] = torch.ones((self.G,), dtype=torch.float32, device=x.device)
-            self._gin[T] = g
         if g is None:
-            from sglang.srt.layers.moe import kt_lend
-
-            f32 = torch.float32
-            # in the lend scratch, as the CUTLASS workspace: a row count's inputs outlive its window (its graphs
-            # read them), and made as plain allocations they stayed on the card through decode. After a
-            # 35K prompt 0.82 GB of them (4096, 8192 and 10424 rows) left the weights 70 MB, and the next scored
-            # chat piece ran out of memory
-            with kt_lend.scratch_region():
-                g = {
-                    "x": torch.zeros((T, x.shape[1]), dtype=x.dtype, device=x.device),
-                    "ids": torch.empty((T, physical_ids.shape[1]), dtype=torch.int32, device=x.device),
-                    "w": torch.empty((T, physical_ids.shape[1]), dtype=f32, device=x.device),
-                    "acc": torch.zeros((T, self.K), dtype=torch.bfloat16, device=x.device),
-                    "out": torch.empty((T, self.K), dtype=torch.bfloat16, device=x.device),
-                    "a1": torch.ones((), dtype=f32, device=x.device),  # scalar: FlashInfer checks ndim
-                    "a2": torch.ones((), dtype=f32, device=x.device),
-                    "s2g": torch.ones((self.G,), dtype=f32, device=x.device),
-                    "s2d": torch.ones((self.G,), dtype=f32, device=x.device),
-                    "g1": torch.ones((self.G,), dtype=f32, device=x.device),
-                    "g2": torch.ones((self.G,), dtype=f32, device=x.device),
-                }
-                if self.cutile:
-                    g["a13"] = torch.ones((self.G, 2), dtype=f32, device=x.device)  # gate, up
-                    g["a2c"] = torch.ones((self.G,), dtype=f32, device=x.device)
+            pre = _prealloc_gin.get(self.device.index)
+            f32, dev = torch.float32, x.device
+            if pre is not None and pre[0] >= T:
+                g = {k: (v[:T] if k in ("x", "ids", "w", "acc", "out") else v) for k, v in pre[1].items()}
+                g["x"].zero_()
+                g["acc"].zero_()
+                for k in ("a1", "a2", "s2g", "s2d", "g1", "g2"):
+                    g[k].fill_(1.0)
+            else:
+                # Allocate in lend scratch so per-T graph inputs are freed with the prefill window.
+                with engine.scratch_region():
+                    g = {
+                        "x": torch.zeros((T, x.shape[1]), dtype=x.dtype, device=dev),
+                        "ids": torch.empty((T, physical_ids.shape[1]), dtype=torch.int32, device=dev),
+                        "w": torch.empty((T, physical_ids.shape[1]), dtype=f32, device=dev),
+                        "acc": torch.zeros((T, self.K), dtype=torch.bfloat16, device=dev),
+                        "out": torch.empty((T, self.K), dtype=torch.bfloat16, device=dev),
+                        "a1": torch.ones((), dtype=f32, device=dev),
+                        "a2": torch.ones((), dtype=f32, device=dev),
+                        **{k: torch.ones((self.G,), dtype=f32, device=dev) for k in ("s2g", "s2d", "g1", "g2")},
+                    }
+            if self.cutile:
+                with engine.scratch_region():
+                    g["a13"] = torch.ones((self.G, 2), dtype=f32, device=dev)
+                    g["a2c"] = torch.ones((self.G,), dtype=f32, device=dev)
             self._gin[T] = g
         return engine.fill_inputs(g, x, physical_ids, topk_weights)
 
@@ -1217,60 +1144,34 @@ class KTStreamPrefill:
         return g["acc"] if rows == T else g["acc"][:rows]
 
 
-_instance: Optional[KTStreamPrefill] = None
-_failed = False
-
-
-def _start_stack_dumper():
-    _start_stack_dumper_impl(_log, get_tensor_model_parallel_rank)
-
-
-# KT_GPU_STREAM_EARLY_INIT=1: build the streamer and cudaHostRegister every
-# layer's arenas right after the weights load, instead of on the first
-# qualifying request (09-26: 15.5 min on the first 38K prompt, 4K pages).
 EARLY_INIT = os.environ.get("KT_GPU_STREAM_EARLY_INIT", "0") == "1"
 
 
-def stream_prefill_init_early(method, layer) -> None:
-    global _instance, _failed
-    if not EARLY_INIT or STREAM_THRESHOLD <= 0 or _failed or _instance is not None:
-        return
+def _after_early(inst, t0):
     rank = get_tensor_model_parallel_rank()
-    t0 = time.time()
-    try:
-        _instance = KTStreamPrefill(method, layer)
-        _start_stack_dumper()
-        for layer_idx in sorted(_instance._arenas):
-            _instance._register_arenas(layer_idx)
-        if SCALE_BYTES and not _instance.w16 and not _instance.cutile:  # the cuTile path reads the arenas' codes
-            t1 = time.time()
-            for layer_idx in sorted(_instance._arenas):
-                _instance._build_scale_bytes(layer_idx)
-            nb = sum(a.numel() + b.numel() for a, b in _instance._sb.values())
-            _log(f"rank {rank}: one-byte block scales for {len(_instance._sb)} layers, "
-                 f"{nb/1e9:.2f} GB pinned, built in {time.time() - t1:.1f} s")
-    except Exception:
-        _failed = True
-        _log("early init failed:\n" + traceback.format_exc())
-        raise
-    _log(f"rank {rank}: streamer built and {len(_instance._arenas)} layers of arenas registered "
+    for layer_idx in sorted(inst._arenas):
+        inst._register_arenas(layer_idx)
+    if SCALE_BYTES and not inst.w16 and not inst.cutile:
+        t1 = time.time()
+        for layer_idx in sorted(inst._arenas):
+            inst._build_scale_bytes(layer_idx)
+        nb = sum(a.numel() + b.numel() for a, b in inst._sb.values())
+        _log(f"rank {rank}: one-byte block scales for {len(inst._sb)} layers, "
+             f"{nb/1e9:.2f} GB pinned, built in {time.time() - t1:.1f} s")
+    _log(f"rank {rank}: streamer built and {len(inst._arenas)} layers of arenas registered "
          f"at load time in {time.time() - t0:.0f} s")
 
 
+_holder = engine.StreamHolder(
+    KTStreamPrefill, _log, threshold_mod=kt_stream_threshold,
+    after_init=lambda _inst: _start_stack_dumper_impl(_log, get_tensor_model_parallel_rank),
+    after_early=_after_early, rank_fn=get_tensor_model_parallel_rank,
+)
+
+
+def stream_prefill_init_early(method, layer) -> None:
+    _holder.init_early(method, layer, enabled=EARLY_INIT)
+
+
 def stream_prefill_for(method, layer, num_tokens: int):
-    """The per-rank streamer when this call qualifies, else None."""
-    global _instance, _failed
-    if STREAM_THRESHOLD <= 0 or _failed:
-        return None
-    if num_tokens < kt_stream_threshold.get() or torch.cuda.is_current_stream_capturing():
-        return None
-    if _instance is None:
-        _log(f"rank {get_tensor_model_parallel_rank()}: first qualifying call, layer {method.kt_config.layer_idx}, tokens={num_tokens}")
-        try:
-            _instance = KTStreamPrefill(method, layer)
-            _start_stack_dumper()
-        except Exception:
-            _failed = True
-            _log("init failed:\n" + traceback.format_exc())
-            raise
-    return _instance
+    return _holder.get(method, layer, num_tokens)

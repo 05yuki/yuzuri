@@ -1474,19 +1474,19 @@ def _nv_setup_up(st) -> str:
     return ""
 
 
-def _arena_load_nvfp4(st, L: _Layer, e: int, dst, order: int) -> None:
-    """_arena_load for ModelOpt NVFP4: the packed e2m1 weights as MXFP4's; the block
-    scales from the streamer's one-byte copy ([up; gate] rows, swizzled); scale_2 from
-    the checkpoint; the alphas as the method computes them (input scale x scale_2)."""
-    li = L.layer_idx
-    ar = st._arenas[li]
-    w13, w2 = dst[("w13", False)].view(torch.uint8), dst[("w2", False)].view(torch.uint8)
+def _copy_w13_w2(ar, e: int, w13, w2, order: int) -> None:
     n, ws = w13.shape[0] // 2, ar[0][1]
     a, b = (0, 1) if order == 0 else (1, 0)
     nb = w13[:n].numel()
     w13[:n].view(-1).copy_(ar[a][0][e * ws:e * ws + nb], non_blocking=True)
     w13[n:].view(-1).copy_(ar[b][0][e * ws:e * ws + nb], non_blocking=True)
     w2.view(-1).copy_(ar[2][0][e * ws:e * ws + w2.numel()], non_blocking=True)
+
+
+def _arena_load_nvfp4(st, L: _Layer, e: int, dst, order: int) -> None:
+    """_arena_load for ModelOpt NVFP4: packed e2m1 weights, swizzled 1-byte block scales, scale_2, and alphas."""
+    li = L.layer_idx
+    _copy_w13_w2(st._arenas[li], e, dst[("w13", False)].view(torch.uint8), dst[("w2", False)].view(torch.uint8), order)
     h13, h2 = st._sb[li]
     dst[("w13", True)].view(torch.uint8).copy_(h13[e], non_blocking=True)
     dst[("w2", True)].view(torch.uint8).copy_(h2[e], non_blocking=True)
@@ -1593,20 +1593,15 @@ def _cutile_recovered_check(st, path: str) -> str:
 
 
 def _arena_load_cutile(st, L: _Layer, e: int, dst, order: int) -> None:
-    """_arena_load for ModelOpt NVFP4 under kt_cutile_nvfp4: the packed e2m1 weights and the e4m3 block-scale
-    bytes as the arenas hold them (the streamer's cuTile staging, one expert), or the bytes recovered from the
-    arenas' fp32 scales (_cutile_setup); the alphas as kt_cutile_nvfp4.fold_globals makes them from scale_2 (gate
-    times g1, up times g1 / g2, down times g2)."""
+    """_arena_load for ModelOpt NVFP4 under kt_cutile_nvfp4."""
     li = L.layer_idx
     ar = st._arenas[li]
     w13, w2 = dst[("w13", False)].view(torch.uint8), dst[("w2", False)].view(torch.uint8)
     s13, s2 = dst[("w13", True)].view(torch.uint8), dst[("w2", True)].view(torch.uint8)
-    n, ws, cs = w13.shape[0] // 2, ar[0][1], ar[3][1]
+    n, cs = w13.shape[0] // 2, ar[3][1]
     a, b = (0, 1) if order == 0 else (1, 0)
-    nb, cb = w13[:n].numel(), s13[:n].numel()
-    w13[:n].view(-1).copy_(ar[a][0][e * ws:e * ws + nb], non_blocking=True)
-    w13[n:].view(-1).copy_(ar[b][0][e * ws:e * ws + nb], non_blocking=True)
-    w2.view(-1).copy_(ar[2][0][e * ws:e * ws + w2.numel()], non_blocking=True)
+    cb = s13[:n].numel()
+    _copy_w13_w2(ar, e, w13, w2, order)
     cut = DYN.get("cut")
     if cut is None:
         s13[:n].view(-1).copy_(ar[3 + a][0][e * cs:e * cs + cb], non_blocking=True)
@@ -1820,29 +1815,18 @@ def _cutile_fill(L: _Layer, loads, order: int) -> bool:
 
 
 def _arena_load_bf16(st, L: _Layer, e: int, dst, order: int) -> None:
-    """_arena_load for the BF16 method: kt-kernel's arenas hold plain row-major bf16
-    or unified P12B (KT_BF16_P12_ARENA=1) weights ([N, K] gate and up, [K, N] down)."""
+    """_arena_load for the BF16 method: plain row-major bf16 or unified P12B arenas."""
     st._register_arenas(L.layer_idx)
     a, b = (0, 1) if order == 0 else (1, 0)
+    whole = getattr(st, "_seg_whole", True)
     if getattr(st, "_arena_is_p12", False):
         from yuzuri.tree.srt.layers.quantization import p12_runtime
 
         w13_bf, w2_bf = dst[("w13", False)], dst[("w2", False)]
         n, k = w13_bf.shape[0] // 2, w13_bf.shape[1]
-        if not getattr(st, "_seg_whole", True):
-            for (_, lo, c, d, m), ar in zip(st._segs, st._arena_parts[L.layer_idx]):
-                s_a, s_b, s_d = ar[a][1], ar[b][1], ar[2][1]
-                sb_a = _stage("p12_a", s_a, torch.uint8, w13_bf.device)
-                sb_b = _stage("p12_b", s_b, torch.uint8, w13_bf.device)
-                sb_d = _stage("p12_d", s_d, torch.uint8, w2_bf.device)
-                sb_a.copy_(ar[a][0][e * s_a:(e + 1) * s_a], non_blocking=True)
-                sb_b.copy_(ar[b][0][e * s_b:(e + 1) * s_b], non_blocking=True)
-                sb_d.copy_(ar[2][0][e * s_d:(e + 1) * s_d], non_blocking=True)
-                p12_runtime.unpack_arena_mat_bf16(sb_a, w13_bf, 1, s_a, 2 * n * k, k, lo, d, c, 0, 0, k, k)
-                p12_runtime.unpack_arena_mat_bf16(sb_b, w13_bf, 1, s_b, 2 * n * k, k, lo, n + d, c, 0, 0, k, k)
-                p12_runtime.unpack_arena_mat_bf16(sb_d, w2_bf, 1, s_d, k * n, n, 0, 0, k, lo, d, c, m)
-        else:
-            ar = st._arenas[L.layer_idx]
+        segs = [(0, 0, n, 0, n)] if whole else st._segs
+        parts = [st._arenas[L.layer_idx]] if whole else st._arena_parts[L.layer_idx]
+        for (_, lo, c, d, m), ar in zip(segs, parts):
             s_a, s_b, s_d = ar[a][1], ar[b][1], ar[2][1]
             sb_a = _stage("p12_a", s_a, torch.uint8, w13_bf.device)
             sb_b = _stage("p12_b", s_b, torch.uint8, w13_bf.device)
@@ -1850,28 +1834,23 @@ def _arena_load_bf16(st, L: _Layer, e: int, dst, order: int) -> None:
             sb_a.copy_(ar[a][0][e * s_a:(e + 1) * s_a], non_blocking=True)
             sb_b.copy_(ar[b][0][e * s_b:(e + 1) * s_b], non_blocking=True)
             sb_d.copy_(ar[2][0][e * s_d:(e + 1) * s_d], non_blocking=True)
-            p12_runtime.unpack_arena_mat_bf16(sb_a, w13_bf, 1, s_a, 2 * n * k, k, 0, 0, n, 0, 0, k, k)
-            p12_runtime.unpack_arena_mat_bf16(sb_b, w13_bf, 1, s_b, 2 * n * k, k, 0, n, n, 0, 0, k, k)
-            p12_runtime.unpack_arena_mat_bf16(sb_d, w2_bf, 1, s_d, k * n, n, 0, 0, k, 0, 0, n, n)
+            p12_runtime.unpack_arena_mat_bf16(sb_a, w13_bf, 1, s_a, 2 * n * k, k, lo, d, c, 0, 0, k, k)
+            p12_runtime.unpack_arena_mat_bf16(sb_b, w13_bf, 1, s_b, 2 * n * k, k, lo, n + d, c, 0, 0, k, k)
+            p12_runtime.unpack_arena_mat_bf16(sb_d, w2_bf, 1, s_d, k * n, n, 0, 0, k, lo, d, c, m)
         patch = getattr(st, "_extra_esc", {}).get((L.layer_idx, e))
         if patch is not None:
             i13, v13, i2, v2 = patch
             if i13.numel():
-                if order == 1:
-                    w13_bf.reshape(-1).index_copy_(0, i13, v13)
-                else:
-                    nk = n * k
-                    idx = torch.where(i13 < nk, i13 + nk, i13 - nk)
-                    w13_bf.reshape(-1).index_copy_(0, idx, v13)
+                nk = n * k
+                idx = i13 if order == 1 else torch.where(i13 < nk, i13 + nk, i13 - nk)
+                w13_bf.reshape(-1).index_copy_(0, idx, v13)
             if i2.numel():
                 w2_bf.reshape(-1).index_copy_(0, i2, v2)
         return
     w13, w2 = dst[("w13", False)].view(torch.uint8), dst[("w2", False)].view(torch.uint8)
     n = w13.shape[0] // 2
-    if not getattr(st, "_seg_whole", True):
-        # this rank's rows sit in several kt-kernel parts (one GPU over two NUMA parts): gate/up rows lo..lo+c of
-        # a part are contiguous; a part's down projection is [K, m] and its columns come through a staging buffer
-        kb, k = w13.shape[1], w2.shape[0]  # bytes a gate/up row, rows of the down projection
+    if not whole:
+        kb, k = w13.shape[1], w2.shape[0]
         for (_, lo, c, d, m), ar in zip(st._segs, st._arena_parts[L.layer_idx]):
             ws, wd = ar[0][1], ar[2][1]
             for src, row0 in ((a, 0), (b, n)):
@@ -1881,12 +1860,7 @@ def _arena_load_bf16(st, L: _Layer, e: int, dst, order: int) -> None:
             sb.copy_(ar[2][0][e * wd:e * wd + k * m * 2], non_blocking=True)
             w2[:, 2 * d:2 * (d + c)].copy_(sb.view(k, 2 * m)[:, 2 * lo:2 * (lo + c)])
         return
-    ar = st._arenas[L.layer_idx]
-    ws = ar[0][1]
-    nb = w13[:n].numel()
-    w13[:n].view(-1).copy_(ar[a][0][e * ws:e * ws + nb], non_blocking=True)
-    w13[n:].view(-1).copy_(ar[b][0][e * ws:e * ws + nb], non_blocking=True)
-    w2.view(-1).copy_(ar[2][0][e * ws:e * ws + w2.numel()], non_blocking=True)
+    _copy_w13_w2(st._arenas[L.layer_idx], e, w13, w2, order)
 
 
 def _arena_load(L: _Layer, e: int, dst, order: int) -> None:
@@ -1926,13 +1900,9 @@ def _arena_load(L: _Layer, e: int, dst, order: int) -> None:
         _arena_load_parts(st, L, e, w13, s13, w2, s2, order)
         return
     ar = st._arenas[L.layer_idx]
-    n = w13.shape[0] // 2
-    ws, ss = ar[0][1], ar[3][1]
+    n, ss = w13.shape[0] // 2, ar[3][1]
     a, b = (0, 1) if order == 0 else (1, 0)
-    nb = w13[:n].numel()
-    w13[:n].view(-1).copy_(ar[a][0][e * ws:e * ws + nb], non_blocking=True)
-    w13[n:].view(-1).copy_(ar[b][0][e * ws:e * ws + nb], non_blocking=True)
-    w2.view(-1).copy_(ar[2][0][e * ws:e * ws + w2.numel()], non_blocking=True)
+    _copy_w13_w2(ar, e, w13, w2, order)
     if getattr(st, "_arena_e8m0", False):
         for src, out in ((ar[3 + a], s13[:n]), (ar[3 + b], s13[n:]), (ar[5], s2)):
             c = out.numel()
@@ -1986,42 +1956,48 @@ def _mxc_load(st, L: _Layer, e: int, w13, s13, w2, s2, order: int) -> None:
         torch.cuda.current_stream().synchronize()  # the bounce is reused by the next read
 
 
-def _arena_load_marlin(st, L: _Layer, e: int, dst, order: int) -> None:
-    """expert e into Marlin MXFP4 slots: the arena bytes in the byte-packed layout first
-    (w13 [2N, K/2], e8m0 [2N, K/32], w2 [K, N/2], e8m0 [K, N/32]), then SGLang's repack of one expert."""
-    import types
-
-    from sglang.srt.layers.quantization.marlin_utils_fp4 import prepare_moe_mxfp4_layer_for_marlin
-
+def _marlin_dims(st, L: _Layer):
     layer = L.layer
     if layer is None:
         raise RuntimeError("Marlin hot slots: the layer is not bound to the hot lend")
     K = int(layer.hidden_size)
     st._register_arenas(L.layer_idx)
     if getattr(st, "_seg_whole", True) and L.layer_idx in getattr(st, "_arenas", {}):
-        N = 2 * int(st._arenas[L.layer_idx][0][1]) // K  # this rank's rows: a gate part is N x K/2 bytes
+        N = 2 * int(st._arenas[L.layer_idx][0][1]) // K
     else:
         N = sum(int(seg[2]) for seg in st._segs)
-    dev = dst[("w13", False)].device
-    u8 = torch.uint8
+    return layer, N, K
+
+
+def _marlin_repack(layer, w13, s13, w2, s2):
+    import types
+    from sglang.srt.layers.quantization.marlin_utils_fp4 import prepare_moe_mxfp4_layer_for_marlin
+
+    one = types.SimpleNamespace(
+        w13_weight=w13, w2_weight=w2, w13_weight_scale=s13, w2_weight_scale=s2,
+        moe_runner_config=getattr(layer, "moe_runner_config", None),
+        orig_dtype=getattr(layer, "orig_dtype", torch.bfloat16))
+    prepare_moe_mxfp4_layer_for_marlin(one)
+    return ((("w13", False), one.w13_weight), (("w13", True), one.w13_weight_scale),
+            (("w2", False), one.w2_weight), (("w2", True), one.w2_weight_scale))
+
+
+def _arena_load_marlin(st, L: _Layer, e: int, dst, order: int) -> None:
+    """expert e into Marlin MXFP4 slots via SGLang's repack."""
+    layer, N, K = _marlin_dims(st, L)
+    dev, u8 = dst[("w13", False)].device, torch.uint8
     byte = {("w13", False): torch.empty(2 * N, K // 2, dtype=u8, device=dev),
             ("w13", True): torch.empty(2 * N, K // 32, dtype=u8, device=dev),
             ("w2", False): torch.empty(K, N // 2, dtype=u8, device=dev),
             ("w2", True): torch.empty(K, N // 32, dtype=u8, device=dev)}
     _arena_load(L, e, byte, order)
-    one = types.SimpleNamespace(
-        w13_weight=byte[("w13", False)][None], w2_weight=byte[("w2", False)][None],
-        w13_weight_scale=byte[("w13", True)][None], w2_weight_scale=byte[("w2", True)][None],
-        moe_runner_config=getattr(layer, "moe_runner_config", None),
-        orig_dtype=getattr(layer, "orig_dtype", torch.bfloat16))
-    prepare_moe_mxfp4_layer_for_marlin(one)
-    for key, src in ((("w13", False), one.w13_weight), (("w13", True), one.w13_weight_scale),
-                     (("w2", False), one.w2_weight), (("w2", True), one.w2_weight_scale)):
+    for key, src in _marlin_repack(layer, byte[("w13", False)][None], byte[("w13", True)][None],
+                                   byte[("w2", False)][None], byte[("w2", True)][None]):
         out = dst[key]
         if tuple(src.shape[1:]) != tuple(out.shape) or src.dtype.itemsize != out.element_size():
             raise RuntimeError(f"Marlin hot slots: {key} repacks to {tuple(src.shape[1:])} {src.dtype}, "
                                f"the slot is {tuple(out.shape)} {out.dtype}")
-        out.view(torch.uint8).copy_(src[0].contiguous().view(torch.uint8))
+        out.view(u8).copy_(src[0].contiguous().view(u8))
 
 
 def _arena_load_parts(st, L: _Layer, e: int, w13, s13, w2, s2, order: int) -> None:
@@ -2135,97 +2111,76 @@ def _arena_fill_batch(L: _Layer, pairs, order: int, outs=None) -> None:
         batch = pairs[b0:b0 + FILL_SLOTS]
         q = len(batch)
         js = [j for j, _ in batch]
-        for si, ((_, lo, c, d, m), ar) in enumerate(zip(segs, parts)):
+        for (_, lo, c, d, m), ar in zip(segs, parts):
             ws, ss = ar[0][1], ar[3][1]
+            db = None if whole else _stage("fbd", q * K * (m // 2), torch.uint8, dev).view(q, K, m // 2)
             if e8m0:
-                if not whole:
-                    db = _stage("fbd", q * K * (m // 2), torch.uint8, dev).view(q, K, m // 2)
-                    sb2 = _stage("fb2u", q * K * (m // 32), torch.uint8, dev).view(q, K, m // 32)
-                for i, (j, e) in enumerate(batch):
-                    for h, src in ((0, a), (1, b)):
-                        W13[j, h * n + d:h * n + d + c].view(-1).copy_(
-                            ar[src][0][e * ws + lo * kb:e * ws + (lo + c) * kb], non_blocking=True)
+                sb2 = None if whole else _stage("fb2u", q * K * (m // 32), torch.uint8, dev).view(q, K, m // 32)
+            else:
+                f13 = _stage("fb13", q * 2 * c * kg, torch.int32, dev).view(q, 2, c, kg)
+                f2_cols = S2.shape[2] if whole else (m // 32)
+                f2 = _stage("fb2", q * K * f2_cols, torch.int32, dev).view(q, K, f2_cols)
+            for i, (j, e) in enumerate(batch):
+                for h, src in ((0, a), (1, b)):
+                    W13[j, h * n + d:h * n + d + c].view(-1).copy_(
+                        ar[src][0][e * ws + lo * kb:e * ws + (lo + c) * kb], non_blocking=True)
+                    if e8m0:
                         S13[j, h * n + d:h * n + d + c].view(-1).copy_(
                             ar[3 + src][0][e * ss + lo * kg:e * ss + (lo + c) * kg], non_blocking=True)
-                    if whole:
-                        W2[j].view(-1).copy_(ar[2][0][e * ws:e * ws + W2[j].numel()], non_blocking=True)
-                        S2[j].view(-1).copy_(ar[5][0][e * ss:e * ss + S2[j].numel()], non_blocking=True)
                     else:
-                        db[i].view(-1).copy_(ar[2][0][e * ws:e * ws + K * m // 2], non_blocking=True)
-                        sb2[i].view(-1).copy_(ar[5][0][e * ss:e * ss + K * (m // 32)], non_blocking=True)
+                        f13[i, h].view(torch.uint8).view(-1).copy_(
+                            ar[3 + src][0][e * ss + 4 * lo * kg:e * ss + 4 * (lo + c) * kg], non_blocking=True)
+                w2_dst = W2[j] if whole else db[i]
+                w2_dst.view(-1).copy_(ar[2][0][e * ws:e * ws + w2_dst.numel()], non_blocking=True)
+                if e8m0:
+                    s2_dst = S2[j] if whole else sb2[i]
+                    s2_dst.view(-1).copy_(ar[5][0][e * ss:e * ss + s2_dst.numel()], non_blocking=True)
+                else:
+                    f2[i].view(torch.uint8).view(-1).copy_(
+                        ar[5][0][e * ss:e * ss + 4 * f2[i].numel()], non_blocking=True)
+            if e8m0:
                 if not whole:
                     for j0, j1, i0 in _runs(js):
                         r = slice(i0, i0 + j1 - j0)
                         W2[j0:j1, :, d // 2:(d + c) // 2].copy_(db[r, :, lo // 2:(lo + c) // 2])
                         S2[j0:j1, :, d // 32:(d + c) // 32].copy_(sb2[r, :, lo // 32:(lo + c) // 32])
-                continue
-            # the FP32 scales of the batch: gate/up rows lo..lo+c (two halves), then the down projection's
-            f13 = _stage("fb13", q * 2 * c * kg, torch.int32, dev).view(q, 2, c, kg)
-            if whole:
-                f2 = _stage("fb2", q * K * S2.shape[2], torch.int32, dev).view(q, K, S2.shape[2])
             else:
-                f2 = _stage("fb2", q * K * (m // 32), torch.int32, dev).view(q, K, m // 32)
-                db = _stage("fbd", q * K * (m // 2), torch.uint8, dev).view(q, K, m // 2)
-            for i, (j, e) in enumerate(batch):
-                for h, src in ((0, a), (1, b)):
-                    W13[j, h * n + d:h * n + d + c].view(-1).copy_(
-                        ar[src][0][e * ws + lo * kb:e * ws + (lo + c) * kb], non_blocking=True)
-                    f13[i, h].view(torch.uint8).view(-1).copy_(
-                        ar[3 + src][0][e * ss + 4 * lo * kg:e * ss + 4 * (lo + c) * kg], non_blocking=True)
-                if whole:
-                    W2[j].view(-1).copy_(ar[2][0][e * ws:e * ws + W2[j].numel()], non_blocking=True)
-                    f2[i].view(torch.uint8).view(-1).copy_(ar[5][0][e * ss:e * ss + 4 * f2[i].numel()],
-                                                           non_blocking=True)
-                else:
-                    db[i].view(-1).copy_(ar[2][0][e * ws:e * ws + K * m // 2], non_blocking=True)
-                    f2[i].view(torch.uint8).view(-1).copy_(ar[5][0][e * ss:e * ss + 4 * K * (m // 32)],
-                                                           non_blocking=True)
-            e13 = ((f13 >> 23) & 0xFF).to(torch.uint8)
-            e2 = ((f2 >> 23) & 0xFF).to(torch.uint8)
-            for j0, j1, i0 in _runs(js):
-                r = slice(i0, i0 + j1 - j0)
-                for h in (0, 1):
-                    S13[j0:j1, h * n + d:h * n + d + c].copy_(e13[r, h])
-                if whole:
-                    S2[j0:j1].copy_(e2[r])
-                else:
-                    W2[j0:j1, :, d // 2:(d + c) // 2].copy_(db[r, :, lo // 2:(lo + c) // 2])
-                    S2[j0:j1, :, d // 32:(d + c) // 32].copy_(e2[r, :, lo // 32:(lo + c) // 32])
-        if outs is None and FILL_VERIFY and DYN.setdefault("fill_verified", {}).get(L.idx, 0) < FILL_VERIFY:
-            DYN["fill_verified"][L.idx] = DYN["fill_verified"].get(L.idx, 0) + 1
-            j, e = batch[0]
-            ref = {key: torch.empty_like(L.slots[nm][j]) for key, nm in roles.items()}
-            _arena_load(L, e, ref, order)
-            torch.cuda.synchronize(dev)
-            bad = {nm: int((ref[key].view(torch.uint8) != L.slots[nm][j].view(torch.uint8)).sum())
-                   for key, nm in roles.items()}
-            if any(bad.values()):
-                raise RuntimeError(f"KT_KV_HOT_FILL_BATCH: layer {L.layer_idx} slot {j} (expert {e}) differs from "
-                                   f"the slot-by-slot load: {bad}")
-            _log(f"fill verify: layer {L.layer_idx} slot {j} (expert {e}) equal to the slot-by-slot load")
+                e13 = ((f13 >> 23) & 0xFF).to(torch.uint8)
+                e2 = ((f2 >> 23) & 0xFF).to(torch.uint8)
+                for j0, j1, i0 in _runs(js):
+                    r = slice(i0, i0 + j1 - j0)
+                    for h in (0, 1):
+                        S13[j0:j1, h * n + d:h * n + d + c].copy_(e13[r, h])
+                    if whole:
+                        S2[j0:j1].copy_(e2[r])
+                    else:
+                        W2[j0:j1, :, d // 2:(d + c) // 2].copy_(db[r, :, lo // 2:(lo + c) // 2])
+                        S2[j0:j1, :, d // 32:(d + c) // 32].copy_(e2[r, :, lo // 32:(lo + c) // 32])
+        if outs is None:
+            _verify_fill_slot(L, roles, *batch[0], lambda ref: _arena_load(L, batch[0][1], ref, order), "fill verify")
+
+
+def _verify_fill_slot(L: _Layer, roles, j: int, e: int, load_fn, tag: str) -> None:
+    if not FILL_VERIFY or DYN.setdefault("fill_verified", {}).get(L.idx, 0) >= FILL_VERIFY:
+        return
+    DYN["fill_verified"][L.idx] = DYN["fill_verified"].get(L.idx, 0) + 1
+    ref = {key: torch.empty_like(L.slots[nm][j]) for key, nm in roles.items()}
+    load_fn(ref)
+    torch.cuda.synchronize(L.slots[next(iter(roles.values()))].device)
+    bad = {nm: int((ref[key].view(torch.uint8) != L.slots[nm][j].view(torch.uint8)).sum()) for key, nm in roles.items()}
+    if any(bad.values()):
+        raise RuntimeError(f"KT_KV_HOT_FILL_BATCH: layer {L.layer_idx} slot {j} (expert {e}) differs ({tag}): {bad}")
+    _log(f"{tag}: layer {L.layer_idx} slot {j} (expert {e}) equal to the slot-by-slot load")
 
 
 def _marlin_fill_batch(L: _Layer, pairs, order: int) -> None:
-    """_arena_load_marlin for (slot, expert) pairs of one layer: FILL_SLOTS experts at a time read into byte tensors
-    (_arena_fill_batch) and repacked for Marlin by one call of SGLang's repack, then written to the slots in runs."""
-    import types
-
+    """_arena_load_marlin for (slot, expert) pairs of one layer in batches of FILL_SLOTS."""
     from sglang.srt.layers.moe import kt_stream_prefill
-    from sglang.srt.layers.quantization.marlin_utils_fp4 import prepare_moe_mxfp4_layer_for_marlin
 
     st = kt_stream_prefill._instance
-    layer = L.layer
-    if layer is None:
-        raise RuntimeError("Marlin hot slots: the layer is not bound to the hot lend")
-    K = int(layer.hidden_size)
-    st._register_arenas(L.layer_idx)
-    if getattr(st, "_seg_whole", True) and L.layer_idx in getattr(st, "_arenas", {}):
-        N = 2 * int(st._arenas[L.layer_idx][0][1]) // K
-    else:
-        N = sum(int(seg[2]) for seg in st._segs)
+    layer, N, K = _marlin_dims(st, L)
     roles = DYN["roles"][L.idx]
-    dev = L.slots[roles[("w13", False)]].device
-    u8 = torch.uint8
+    dev, u8 = L.slots[roles[("w13", False)]].device, torch.uint8
     for b0 in range(0, len(pairs), FILL_SLOTS):
         batch = pairs[b0:b0 + FILL_SLOTS]
         q = len(batch)
@@ -2234,31 +2189,16 @@ def _marlin_fill_batch(L: _Layer, pairs, order: int) -> None:
                 _stage("mb2", q * K * (N // 2), u8, dev).view(q, K, N // 2),
                 _stage("mbs2", q * K * (N // 32), u8, dev).view(q, K, N // 32))
         _arena_fill_batch(L, [(i, e) for i, (_, e) in enumerate(batch)], order, outs=outs)
-        one = types.SimpleNamespace(
-            w13_weight=outs[0], w13_weight_scale=outs[1], w2_weight=outs[2], w2_weight_scale=outs[3],
-            moe_runner_config=getattr(layer, "moe_runner_config", None),
-            orig_dtype=getattr(layer, "orig_dtype", torch.bfloat16))
-        prepare_moe_mxfp4_layer_for_marlin(one)
         js = [j for j, _ in batch]
-        for key, src in ((("w13", False), one.w13_weight), (("w13", True), one.w13_weight_scale),
-                         (("w2", False), one.w2_weight), (("w2", True), one.w2_weight_scale)):
+        for key, src in _marlin_repack(layer, *outs):
             out = L.slots[roles[key]]
             if tuple(src.shape[1:]) != tuple(out.shape[1:]) or src.dtype.itemsize != out.element_size():
                 raise RuntimeError(f"Marlin hot slots: {key} repacks to {tuple(src.shape[1:])} {src.dtype}, "
                                    f"the slot is {tuple(out.shape[1:])} {out.dtype}")
             for j0, j1, i0 in _runs(js):
                 out[j0:j1].view(u8).copy_(src[i0:i0 + j1 - j0].contiguous().view(u8))
-        if FILL_VERIFY and DYN.setdefault("fill_verified", {}).get(L.idx, 0) < FILL_VERIFY:
-            DYN["fill_verified"][L.idx] = DYN["fill_verified"].get(L.idx, 0) + 1
-            j, e = batch[-1]
-            ref = {key: torch.empty_like(L.slots[nm][j]) for key, nm in roles.items()}
-            _arena_load_marlin(st, L, e, ref, order)
-            torch.cuda.synchronize(dev)
-            bad = {nm: int((ref[key].view(u8) != L.slots[nm][j].view(u8)).sum()) for key, nm in roles.items()}
-            if any(bad.values()):
-                raise RuntimeError(f"KT_KV_HOT_FILL_BATCH: layer {L.layer_idx} slot {j} (expert {e}) differs from "
-                                   f"the slot-by-slot Marlin load: {bad}")
-            _log(f"fill verify (Marlin): layer {L.layer_idx} slot {j} (expert {e}) equal to the slot-by-slot load")
+        _verify_fill_slot(L, roles, *batch[-1], lambda ref: _arena_load_marlin(st, L, batch[-1][1], ref, order),
+                          "fill verify (Marlin)")
 
 
 def _dyn_setup(dev) -> None:

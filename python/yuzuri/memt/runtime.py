@@ -731,58 +731,18 @@ class MemtRuntimeController:
                 if hasattr(req.kv, "set_row_len"):
                     owned_by_req_kv = True
 
-        if hasattr(req, "kv") and kv_slots is not None and M > 0:
-            kv_info = req.kv
-            # SGLang ab8a0456 ReqKvInfo (slots=True): pre-bind a req_to_token row so _prefix_kv_indices
-            # returns (req_to_token[row_idx, :M], in_place=True) and release_kv_cache frees [0, owned_kv_len).
-            if hasattr(kv_info, "req_pool_idx") and hasattr(kv_info, "set_row_len") and hasattr(req_pool, "alloc"):
-                if kv_info.req_pool_idx is None:
-                    rows = req_pool.alloc([req])
-                    if not rows:
-                        if raw_kv_slots is not None:
-                            alloc.free(raw_kv_slots)
-                        raise MemtError(503, "req_pool_exhausted", "Insufficient ReqToTokenPool rows for memt mount.")
-                row_idx = int(kv_info.req_pool_idx)
-                req_pool.req_to_token[row_idx, :M] = kv_slots.to(
-                    device=req_pool.req_to_token.device, dtype=req_pool.req_to_token.dtype
-                )
-                if hasattr(kv_info, "set_row_len"):
-                    kv_info.set_row_len(M)
-                else:
-                    kv_info.kv_allocated_len = M
-                    kv_info.kv_committed_len = M
-                kv_info.cache_protected_len = 0
-                owned_by_req_kv = True
-                # Prepend M placeholder token IDs so Req.get_extend_ids()[M:] equals the exact prompt tokens
-                orig_ids = getattr(req, "origin_input_ids", None)
-                if orig_ids is not None:
-                    pad_list = [FLASH_NEXT_EOS_TOKEN_ID] * M
-                    if isinstance(orig_ids, array):
-                        padded = array(orig_ids.typecode, pad_list) + orig_ids
-                    else:
-                        padded = pad_list + list(orig_ids)
-                    aliased_unpadded = getattr(req, "origin_input_ids_unpadded", None) is orig_ids
-                    req.origin_input_ids = padded
-                    if aliased_unpadded:
-                        req.origin_input_ids_unpadded = padded
-                req.prefix_len = M
-            elif hasattr(kv_info, "prefix_indices") or not hasattr(kv_info, "__slots__"):
-                kv_info.prefix_indices = kv_slots
+        from yuzuri.memt.backends import _bind_kv_slots_to_req
 
-        # Native SGLang guard: never insert mounted/commit requests into shared RadixCache
-        setattr(req, "skip_radix_cache_insert", True)
-        setattr(req, "_yuzuri_memt_mounted", True)
-        setattr(req, "_yuzuri_memt_prefix_tokens", M)
-
+        owned = _bind_kv_slots_to_req(
+            req=req, req_pool=req_pool, alloc=alloc, kv_slots=kv_slots, M=M,
+            eos_token_id=FLASH_NEXT_EOS_TOKEN_ID, kv_pool=kv_pool, device=device,
+            free_slots=raw_kv_slots,
+        )
+        owned_by_req_kv = owned_by_req_kv or owned
         lease = MountedRequestLease(
-            rid=rid,
-            snapshot_path=snapshot_path,
-            snapshot_sha256=snapshot_sha256,
-            adapter_sha256=adapter_sha256,
-            prefix_tokens=M,
-            kv_slots=raw_kv_slots,
-            mamba_slot=mamba_slot,
-            owned_by_req_kv=owned_by_req_kv,
+            rid=rid, snapshot_path=snapshot_path, snapshot_sha256=snapshot_sha256,
+            adapter_sha256=adapter_sha256, prefix_tokens=M, kv_slots=raw_kv_slots,
+            mamba_slot=mamba_slot, owned_by_req_kv=owned_by_req_kv,
         )
         self.active_leases[rid] = lease
         return lease
@@ -876,55 +836,17 @@ class MemtRuntimeController:
                         layer_id=lid, loc=slots, cache_k=lat_rot
                     )
 
-        if hasattr(req, "kv") and kv_slots is not None and M > 0:
-            kv_info = req.kv
-            if hasattr(kv_info, "req_pool_idx") and hasattr(kv_info, "set_row_len") and hasattr(req_pool, "alloc"):
-                if kv_info.req_pool_idx is None:
-                    rows = req_pool.alloc([req])
-                    if not rows:
-                        if kv_slots is not None and hasattr(alloc, "free"):
-                            alloc.free(kv_slots)
-                        raise MemtError(503, "req_pool_exhausted", "Insufficient ReqToTokenPool rows for memt mount.")
-                row_idx = int(kv_info.req_pool_idx)
-                req_pool.req_to_token[row_idx, :M] = kv_slots.to(
-                    device=req_pool.req_to_token.device, dtype=req_pool.req_to_token.dtype
-                )
-                if getattr(kv_pool, "swa_valid_from", None) is not None and hasattr(kv_pool, "set_swa_valid_from"):
-                    kv_pool.set_swa_valid_from(
-                        torch.tensor([row_idx], dtype=torch.int64, device=device),
-                        torch.tensor([M], dtype=torch.int64, device=device),
-                    )
-                kv_info.set_row_len(M)
-                kv_info.cache_protected_len = 0
-                owned_by_req_kv = True
-                orig_ids = getattr(req, "origin_input_ids", None)
-                if orig_ids is not None:
-                    pad_list = [_derive_eos_token_id(runner, DSV41_EOS_TOKEN_ID)] * M
-                    if isinstance(orig_ids, array):
-                        padded = array(orig_ids.typecode, pad_list) + orig_ids
-                    else:
-                        padded = pad_list + list(orig_ids)
-                    aliased_unpadded = getattr(req, "origin_input_ids_unpadded", None) is orig_ids
-                    req.origin_input_ids = padded
-                    if aliased_unpadded:
-                        req.origin_input_ids_unpadded = padded
-                req.prefix_len = M
-            elif hasattr(kv_info, "prefix_indices") or not hasattr(kv_info, "__slots__"):
-                kv_info.prefix_indices = kv_slots
+        from yuzuri.memt.backends import _bind_kv_slots_to_req
 
-        setattr(req, "skip_radix_cache_insert", True)
-        setattr(req, "_yuzuri_memt_mounted", True)
-        setattr(req, "_yuzuri_memt_prefix_tokens", M)
-
+        owned_by_req_kv = _bind_kv_slots_to_req(
+            req=req, req_pool=req_pool, alloc=alloc, kv_slots=kv_slots, M=M,
+            eos_token_id=_derive_eos_token_id(runner, DSV41_EOS_TOKEN_ID),
+            kv_pool=kv_pool, device=device,
+        )
         lease = MountedRequestLease(
-            rid=rid,
-            snapshot_path=snapshot_path,
-            snapshot_sha256=snapshot_sha256,
-            adapter_sha256=adapter_sha256,
-            prefix_tokens=M,
-            kv_slots=kv_slots,
-            mamba_slot=None,
-            owned_by_req_kv=owned_by_req_kv,
+            rid=rid, snapshot_path=snapshot_path, snapshot_sha256=snapshot_sha256,
+            adapter_sha256=adapter_sha256, prefix_tokens=M, kv_slots=kv_slots,
+            mamba_slot=None, owned_by_req_kv=owned_by_req_kv,
         )
         self.active_leases[rid] = lease
         return lease

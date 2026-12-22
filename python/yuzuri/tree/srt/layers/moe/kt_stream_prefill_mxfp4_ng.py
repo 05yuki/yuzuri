@@ -932,31 +932,18 @@ class MXFP4NonGatedStreamPrefill:
         return out_fp32.to(x.dtype)
 
 
-_instance: Optional[MXFP4NonGatedStreamPrefill] = None
-_failed = False
+_holder = engine.StreamHolder(
+    MXFP4NonGatedStreamPrefill,
+    lambda msg: print(f"[kt-stream-mxfp4-ng] {msg}", flush=True),
+    threshold_mod=kt_stream_threshold,
+)
 
 
 def get_or_init(method, layer) -> MXFP4NonGatedStreamPrefill:
-    global _instance
-    if _instance is None:
-        _instance = MXFP4NonGatedStreamPrefill(method, layer)
-    return _instance
+    if _holder.instance is None:
+        _holder.instance = MXFP4NonGatedStreamPrefill(method, layer)
+    return _holder.instance
 
 
 def stream_prefill_for(method, layer, num_tokens: int) -> Optional[MXFP4NonGatedStreamPrefill]:
-    global _instance, _failed
-    if _failed or kt_stream_threshold.START <= 0:
-        return None
-    if num_tokens < kt_stream_threshold.get():
-        return None
-    if torch.cuda.is_current_stream_capturing():
-        return None
-    if _instance is None:
-        try:
-            _instance = MXFP4NonGatedStreamPrefill(method, layer)
-        except Exception:
-            _failed = True
-            import traceback
-            print("[kt-stream-mxfp4-ng] init failed:\n" + traceback.format_exc(), flush=True)
-            raise
-    return _instance
+    return _holder.get(method, layer, num_tokens)

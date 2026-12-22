@@ -122,6 +122,7 @@ def _bind_kv_slots_to_req(
     eos_token_id: int,
     kv_pool: Any = None,
     device: Any = None,
+    free_slots: Optional[torch.Tensor] = None,
 ) -> bool:
     """Attach pre-allocated KV slots to SGLang Req.kv and prepend placeholder token IDs."""
     owned_by_req_kv = False
@@ -131,8 +132,9 @@ def _bind_kv_slots_to_req(
             if kv_info.req_pool_idx is None:
                 rows = req_pool.alloc([req])
                 if not rows:
-                    if hasattr(alloc, "free"):
-                        alloc.free(kv_slots)
+                    to_free = free_slots if free_slots is not None else kv_slots
+                    if to_free is not None and hasattr(alloc, "free"):
+                        alloc.free(to_free)
                     raise MemtError(503, "req_pool_exhausted", "Insufficient ReqToTokenPool rows for memt mount.")
             row_idx = int(kv_info.req_pool_idx)
             req_pool.req_to_token[row_idx, :M] = kv_slots.to(
@@ -393,13 +395,8 @@ class Dsv4CompressedMLABackend(MemtBackend):
             adapter_sha256=staged["adapter_sha256"],
         )
 
-    def finish_commit(self, controller, sess) -> Optional[Dict[str, Any]]:
-        if not sess.dsv41_layers:
-            raise MemtError(500, "commit_empty_state", "Commit session captured no DSV41 latent state.")
-        tp_rank, _tp_size = controller.tp_rank_and_size()
-        if tp_rank != 0:
-            return None
-        meta = MemtV2Meta(
+    def _build_commit_meta(self, controller, sess) -> MemtV2Meta:
+        return MemtV2Meta(
             project_id=sess.project_id,
             chapter_id=sess.chapter_id,
             base_model_id=sess.base_model_id,
@@ -417,18 +414,29 @@ class Dsv4CompressedMLABackend(MemtBackend):
             pinned_terms_sha256=sess.pinned_terms_sha256,
             budget=sess.budget,
         )
-        manifest = save_dsv41_memt_v2_snapshot(sess.out_dir, meta, sess.dsv41_layers)
-        elapsed_ms = int((time.perf_counter() - sess.started_at) * 1000)
+
+    @staticmethod
+    def _commit_response(sess, manifest: Dict[str, Any], kv_section: str) -> Dict[str, Any]:
         return {
             "status": "ok",
             "snapshot_path": sess.out_key,
             "snapshot_sha256": manifest["snapshot_sha256"],
             "memt_adapter_sha256": manifest["memt_adapter_sha256"],
             "committed_tokens": manifest["committed_tokens"],
-            "prefix_tokens": manifest["dsv41_sparse_kv"]["kept_tokens"],
-            "elapsed_ms": elapsed_ms,
+            "prefix_tokens": manifest[kv_section]["kept_tokens"],
+            "elapsed_ms": int((time.perf_counter() - sess.started_at) * 1000),
             "manifest": manifest,
         }
+
+    def finish_commit(self, controller, sess) -> Optional[Dict[str, Any]]:
+        if not sess.dsv41_layers:
+            raise MemtError(500, "commit_empty_state", "Commit session captured no DSV41 latent state.")
+        tp_rank, _tp_size = controller.tp_rank_and_size()
+        if tp_rank != 0:
+            return None
+        meta = self._build_commit_meta(controller, sess)
+        manifest = save_dsv41_memt_v2_snapshot(sess.out_dir, meta, sess.dsv41_layers)
+        return self._commit_response(sess, manifest, "dsv41_sparse_kv")
 
 
 # ---------------------------------------------------------------------------
@@ -616,24 +624,7 @@ class QsaGdnBackend(MemtBackend):
             eos_id = self.derive_eos_token_id(controller.model_runner)
             ple_ng = torch.tensor([eos_id, eos_id], dtype=torch.int64)
 
-        meta = MemtV2Meta(
-            project_id=sess.project_id,
-            chapter_id=sess.chapter_id,
-            base_model_id=sess.base_model_id,
-            base_model_config_sha256=sess.base_model_config_sha256,
-            source_final_sha256=sess.source_final_sha256,
-            committed_tokens=sess.committed_tokens,
-            arch_signature=sess.arch_signature,
-            weight_quant_mode=sess.weight_quant_mode,
-            rope_mode="prefix_compact",
-            chunk_size=sess.chunk_size,
-            parent_snapshot_sha256=sess.parent_snapshot_sha256,
-            memt_adapter_id="none",
-            memt_adapter_sha256=controller.active_adapter_sha256(),
-            pinned_terms=sess.normalized_pinned,
-            pinned_terms_sha256=sess.pinned_terms_sha256,
-            budget=sess.budget,
-        )
+        meta = Dsv4CompressedMLABackend._build_commit_meta(self, controller, sess)
         manifest = save_memt_v2_snapshot(
             sess.out_dir,
             meta,
@@ -651,17 +642,7 @@ class QsaGdnBackend(MemtBackend):
             ple_short_conv=sess.ple_short_conv,
             ple_ngram_context=ple_ng,
         )
-        elapsed_ms = int((time.perf_counter() - sess.started_at) * 1000)
-        return {
-            "status": "ok",
-            "snapshot_path": sess.out_key,
-            "snapshot_sha256": manifest["snapshot_sha256"],
-            "memt_adapter_sha256": manifest["memt_adapter_sha256"],
-            "committed_tokens": manifest["committed_tokens"],
-            "prefix_tokens": manifest["qsa_sparse_kv"]["kept_tokens"],
-            "elapsed_ms": elapsed_ms,
-            "manifest": manifest,
-        }
+        return Dsv4CompressedMLABackend._commit_response(sess, manifest, "qsa_sparse_kv")
 
 
 # ---------------------------------------------------------------------------
@@ -958,24 +939,7 @@ class StandardMHABackend(MemtBackend):
         else:
             full_k, full_v = local_k.cpu(), local_v.cpu()
 
-        meta = MemtV2Meta(
-            project_id=sess.project_id,
-            chapter_id=sess.chapter_id,
-            base_model_id=sess.base_model_id,
-            base_model_config_sha256=sess.base_model_config_sha256,
-            source_final_sha256=sess.source_final_sha256,
-            committed_tokens=sess.committed_tokens,
-            arch_signature=sess.arch_signature,
-            weight_quant_mode=sess.weight_quant_mode,
-            rope_mode="prefix_compact",
-            chunk_size=sess.chunk_size,
-            parent_snapshot_sha256=sess.parent_snapshot_sha256,
-            memt_adapter_id="none",
-            memt_adapter_sha256=controller.active_adapter_sha256(),
-            pinned_terms=sess.normalized_pinned,
-            pinned_terms_sha256=sess.pinned_terms_sha256,
-            budget=sess.budget,
-        )
+        meta = Dsv4CompressedMLABackend._build_commit_meta(self, controller, sess)
         manifest = save_mha_memt_v2_snapshot(
             sess.out_dir,
             meta,
@@ -986,17 +950,7 @@ class StandardMHABackend(MemtBackend):
             mha_block_flags=local_fl.cpu(),
             mha_block_pin_term_idx=local_pin_idx.cpu(),
         )
-        elapsed_ms = int((time.perf_counter() - sess.started_at) * 1000)
-        return {
-            "status": "ok",
-            "snapshot_path": sess.out_key,
-            "snapshot_sha256": manifest["snapshot_sha256"],
-            "memt_adapter_sha256": manifest["memt_adapter_sha256"],
-            "committed_tokens": manifest["committed_tokens"],
-            "prefix_tokens": manifest["mha_sparse_kv"]["kept_tokens"],
-            "elapsed_ms": elapsed_ms,
-            "manifest": manifest,
-        }
+        return Dsv4CompressedMLABackend._commit_response(sess, manifest, "mha_sparse_kv")
 
 
 # ---------------------------------------------------------------------------

@@ -50,39 +50,6 @@ ROW_STEP = int(os.environ.get("KT_GPU_STREAM_ROW_STEP", "2048") or 0)
 ROW_BLOCK = int(os.environ.get("KT_GPU_STREAM_ROW_BLOCK", "0") or 0)
 
 
-def _block_rows(T: int) -> int:
-    return min(T, ROW_BLOCK) if ROW_BLOCK > 0 else T
-
-
-def _chunk_rows() -> int:
-    try:
-        from sglang.srt.runtime_context import get_server_args
-
-        return int(get_server_args().chunked_prefill_size or 0)
-    except Exception:
-        return 0
-
-
-def _scratch_empty(shape, dtype, device, per_chunk=False):
-    try:
-        from sglang.srt.layers.moe import kt_lend
-
-        return kt_lend.scratch_empty(shape, dtype, device, per_chunk=per_chunk)
-    except ImportError:
-        return torch.empty(shape, dtype=dtype, device=device)
-
-
-def _scratch_region():
-    try:
-        from sglang.srt.layers.moe import kt_lend
-
-        return kt_lend.scratch_region()
-    except ImportError:
-        import contextlib
-
-        return contextlib.nullcontext()
-
-
 from yuzuri.tree.srt.layers.moe import _kt_stream_engine as engine
 from yuzuri.tree.srt.layers.moe._kt_common import (
     align64 as _align64,
@@ -90,6 +57,11 @@ from yuzuri.tree.srt.layers.moe._kt_common import (
     next_power_of_2,
     stream_group_graph,
 )
+
+_block_rows = lambda T: engine.block_rows(T, ROW_BLOCK)
+_chunk_rows = engine.chunk_rows
+_scratch_empty = engine.scratch_empty
+_scratch_region = engine.scratch_region
 
 _log = _make_logger("kt-stream-gguf", timestamp=True)
 
@@ -175,16 +147,7 @@ def preallocate(layer):
     w13 = _scratch_empty((G, 2 * N, K), torch.bfloat16, device)
     w2 = _scratch_empty((G, K, N), torch.bfloat16, device)
     T = _chunk_rows()
-    gin = None
-    if T > 0:
-        topk, f32 = layer.top_k, torch.float32
-        gin = {
-            "x": _scratch_empty((T, K), torch.bfloat16, device, per_chunk=True),
-            "ids": _scratch_empty((T, topk), torch.int32, device, per_chunk=True),
-            "w": _scratch_empty((T, topk), f32, device, per_chunk=True),
-            "acc": _scratch_empty((T, K), torch.bfloat16, device, per_chunk=True),
-            "out": _scratch_empty((T, K), torch.bfloat16, device, per_chunk=True),
-        }
+    gin = engine.alloc_graph_inputs(T, K, layer.top_k, device) if T > 0 else None
     _prealloc[key] = {"slots": slots, "w13": w13, "w2": w2, "T": T, "gin": gin}
     mb = (sum(geo.strides) * G * 2 + (w13.numel() + w2.numel()) * 2
           + (sum(t.numel() * t.element_size() for t in gin.values()) if gin else 0)) / 1e6
@@ -195,11 +158,6 @@ class KTStreamPrefillGGUF:
     """Process-wide (per rank) streaming state, shared by every MoE layer."""
 
     def __init__(self, method, layer):
-        from flashinfer.fused_moe import cutlass_fused_moe
-        from flashinfer.fused_moe.core import ActivationType
-        from sglang.srt.environ import envs
-        from sglang.srt.layers.moe.moe_runner.flashinfer_cutlass import _activation_type
-
         self.rank = get_tensor_model_parallel_rank()
         self.world = get_tensor_model_parallel_world_size()
         self.device = torch.device(f"cuda:{torch.cuda.current_device()}")
@@ -208,9 +166,6 @@ class KTStreamPrefillGGUF:
         self.G = GROUP_SIZE
         self.top_k = layer.top_k
         self.path = method.kt_config.weight_path
-        # KT_GGUF_STREAM_EP (on with more than one rank): every rank streams whole experts, a contiguous share of
-        # them, instead of a slice of every expert. A GGUF block of 256 values cannot be cut, and V4.1's
-        # intermediate 2304 split in two is 1152; the MoE output's all-reduce adds the shares as it adds slices.
         self.ep = self.world > 1 and os.environ.get("KT_GGUF_STREAM_EP", "1") == "1"
         if self.ep:
             self.N = self.N * self.world
@@ -221,20 +176,7 @@ class KTStreamPrefillGGUF:
         self._layer_types = geo.types
         self._part_bytes = geo.part_bytes
         self._strides = geo.strides
-        self._tp_size, self._tp_rank = layer.moe_tp_size, layer.moe_tp_rank
-        self._ep_size, self._ep_rank = layer.moe_ep_size, layer.moe_ep_rank
-        self.transfer_stream = torch.cuda.Stream(device=self.device)
-        self._cutlass_fused_moe = cutlass_fused_moe
-        self._activation_type = _activation_type(layer.moe_runner_config)
-        assert self._activation_type == ActivationType.Swiglu, self._activation_type
-        self._use_fused_finalize = envs.SGLANG_FLASHINFER_MOE_FUSED_FINALIZE.get()
-        self._workspace = None
-        self._workspace_tokens = 0
-        self._graphs = {}
-        self._graph_use = {}
-        self._gin = {}
-        self._capture_stream = torch.cuda.Stream(device=self.device)
-        self._graph_pool = torch.cuda.graph_pool_handle()
+        engine.init_cutlass_runner(self, layer, require_swiglu=True)
         # layer_idx -> pinned banks [3][E, part bytes]
         self._banks: Dict[int, list] = {}
         pre = _prealloc.get(self.device.index)
@@ -247,7 +189,6 @@ class KTStreamPrefillGGUF:
             self.w2_bf16 = torch.empty((self.G, self.K, self.N), dtype=torch.bfloat16, device=self.device)
             self._pre_T, self._pre_gin = 0, None
         strides = self._strides
-        self.calls = 0
         mb = (sum(strides) * self.G * 2 + (self.w13_bf16.numel() + self.w2_bf16.numel()) * 2) / 1e6
         _log(f"rank {self.rank}: streamed GGUF prefill above {STREAM_THRESHOLD} tokens, G={self.G}, "
              f"N={self.N} K={self.K} E={self.E}, {len(self._kt_layers)} layers, device buffers {mb:.0f} MB")
@@ -446,15 +387,8 @@ class KTStreamPrefillGGUF:
                     self._graphs.clear()
                     self._graph_use.clear()
                     self._own_gin = own = None
-                kk, f32, bf = physical_ids.shape[1], torch.float32, torch.bfloat16
                 with _scratch_region():
-                    own = {
-                        "x": torch.empty((T, self.K), dtype=bf, device=self.device),
-                        "ids": torch.empty((T, kk), dtype=torch.int32, device=self.device),
-                        "w": torch.empty((T, kk), dtype=f32, device=self.device),
-                        "acc": torch.empty((T, self.K), dtype=bf, device=self.device),
-                        "out": torch.empty((T, self.K), dtype=bf, device=self.device),
-                    }
+                    own = engine.alloc_graph_inputs(T, self.K, physical_ids.shape[1], self.device, per_chunk=False)
                 self._own_gin, self._own_T = own, T
                 _log(f"rank{self.rank} graph inputs for {T} rows: "
                      f"{sum(v.numel() * v.element_size() for v in own.values()) >> 20} MiB in the lend scratch")
@@ -534,37 +468,20 @@ class KTStreamPrefillGGUF:
         return g["acc"] if rows == T else g["acc"][:rows]
 
 
-_instance: Optional[KTStreamPrefillGGUF] = None
-_failed = False
+def _after_early(inst, t0):
+    inst.build_all_banks()
+    _log(f"rank {inst.rank}: GGUF streamer built at load time in {time.time() - t0:.0f} s")
+
+
+_holder = engine.StreamHolder(
+    KTStreamPrefillGGUF, _log, threshold_mod=kt_stream_threshold,
+    after_early=_after_early, rank_fn=get_tensor_model_parallel_rank,
+)
 
 
 def stream_prefill_init_early(method, layer) -> None:
-    global _instance, _failed
-    if not EARLY_INIT or STREAM_THRESHOLD <= 0 or _failed or _instance is not None:
-        return
-    t0 = time.time()
-    try:
-        _instance = KTStreamPrefillGGUF(method, layer)
-        _instance.build_all_banks()
-    except Exception:
-        _failed = True
-        _log("early init failed:\n" + traceback.format_exc())
-        raise
-    _log(f"rank {_instance.rank}: GGUF streamer built at load time in {time.time() - t0:.0f} s")
+    _holder.init_early(method, layer, enabled=EARLY_INIT)
 
 
 def stream_prefill_for(method, layer, num_tokens: int) -> Optional[KTStreamPrefillGGUF]:
-    global _instance, _failed
-    if STREAM_THRESHOLD <= 0 or _failed:
-        return None
-    if num_tokens < kt_stream_threshold.get() or torch.cuda.is_current_stream_capturing():
-        return None
-    if _instance is None:
-        _log(f"rank {get_tensor_model_parallel_rank()}: first qualifying call, layer {method.kt_config.layer_idx}, tokens={num_tokens}")
-        try:
-            _instance = KTStreamPrefillGGUF(method, layer)
-        except Exception:
-            _failed = True
-            _log("init failed:\n" + traceback.format_exc())
-            raise
-    return _instance
+    return _holder.get(method, layer, num_tokens)

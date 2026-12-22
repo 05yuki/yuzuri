@@ -248,34 +248,9 @@ def _install(m):
             _STATS["kept"][held][1] += rows * cols * 2
             return
 
-        from yuzuri.tree.srt.layers.quantization import p12_runtime
-
-        sm, ex, rowptr, ecol, ev, base, n_esc = p12_runtime.pack_linear_bf16_gpu(w.data)
-        dev = w.device
-        orig_dtype = w.dtype
-
-        # Register bulk planes as nn.Parameter so kt_lend automatically lends/restores them.
-        layer.register_parameter("p12_sm", nn.Parameter(sm, requires_grad=False))
-        layer.register_parameter("p12_ex", nn.Parameter(ex, requires_grad=False))
-        # Small CSR escape metadata stays resident as non-persistent buffers.
-        layer.register_buffer("p12_rowptr", rowptr, persistent=False)
-        layer.register_buffer("p12_ecol", ecol, persistent=False)
-        layer.register_buffer("p12_ev", ev, persistent=False)
-        layer._p12_base = int(base)
-        layer._p12_shape = (int(rows), int(cols))
-        layer._p12_packed = True
-
-        # Free the original BF16 weight storage while keeping layer.weight.dtype / .device valid.
-        w.data = torch.empty((0,), dtype=orig_dtype, device=dev)
-        torch.cuda.empty_cache()  # the BF16 rows' segment goes back before anything lasting is put in it
-
-        bf16_b = rows * cols * 2
-        p12_b = sm.nbytes + ex.nbytes + rowptr.nbytes + ecol.nbytes + ev.nbytes
-        _STATS["layers"] += 1
-        _STATS["bf16_bytes"] += bf16_b
-        _STATS["p12_bytes"] += p12_b
-        _STATS["esc"] += n_esc
-        _STATS["elems"] += rows * cols
+        _pack_and_register_p12(layer, w.data)
+        w.data = torch.empty((0,), dtype=w.dtype, device=w.device)
+        torch.cuda.empty_cache()
 
     def _make_process(orig):
         def process_weights_after_loading(self, layer):
@@ -343,57 +318,50 @@ def _install(m):
     wrap(cls, "apply", ["self", "layer", "x", "bias"], _make_apply)
 
 
+def _pack_and_register_p12(mod, w_src, *, prefix: str = "p12_", attr_prefix: str = "_p12_"):
+    import torch.nn as nn
+    from yuzuri.tree.srt.layers.quantization import p12_runtime
+
+    rows, cols = w_src.shape
+    sm, ex, rowptr, ecol, ev, base, n_esc = p12_runtime.pack_linear_bf16_gpu(w_src)
+    mod.register_parameter(f"{prefix}sm", nn.Parameter(sm, requires_grad=False))
+    mod.register_parameter(f"{prefix}ex", nn.Parameter(ex, requires_grad=False))
+    mod.register_buffer(f"{prefix}rowptr", rowptr, persistent=False)
+    mod.register_buffer(f"{prefix}ecol", ecol, persistent=False)
+    mod.register_buffer(f"{prefix}ev", ev, persistent=False)
+    setattr(mod, f"{attr_prefix}base", int(base))
+    setattr(mod, f"{attr_prefix}shape", (int(rows), int(cols)))
+    setattr(mod, f"{attr_prefix}packed", True)
+    _STATS["layers"] += 1
+    _STATS["bf16_bytes"] += rows * cols * 2
+    _STATS["p12_bytes"] += sm.nbytes + ex.nbytes + rowptr.nbytes + ecol.nbytes + ev.nbytes
+    _STATS["esc"] += n_esc
+    _STATS["elems"] += rows * cols
+
+
 def _pack_one_fused_in_proj(mod) -> bool:
     import torch
-    import torch.nn as nn
 
-    if getattr(mod, "_p12_fused_packed", False):
-        return False
-    if getattr(mod, "_fused_in_proj_fp8_scale", None) is not None:
+    if getattr(mod, "_p12_fused_packed", False) or getattr(mod, "_fused_in_proj_fp8_scale", None) is not None:
         return False
     fw = getattr(mod, "_fused_in_proj_weight", None)
     if not (
-        fw is not None
-        and isinstance(fw, torch.Tensor)
-        and fw.is_cuda
-        and fw.dim() == 2
-        and fw.dtype == torch.bfloat16
-        and fw.shape[1] % 16 == 0
-        and hasattr(mod, "in_proj_qkvz")
-        and hasattr(mod, "in_proj_ba")
+        isinstance(fw, torch.Tensor)
+        and fw.is_cuda and fw.dim() == 2 and fw.dtype == torch.bfloat16 and fw.shape[1] % 16 == 0
+        and hasattr(mod, "in_proj_qkvz") and hasattr(mod, "in_proj_ba")
         and getattr(mod, "_fused_in_proj_qkvz_width", 0) > 0
     ):
         return False
 
-    from yuzuri.tree.srt.layers.quantization import p12_runtime
-
-    rows, cols = fw.shape
     dev = fw.device
-    sm, ex, rowptr, ecol, ev, base, n_esc = p12_runtime.pack_linear_bf16_gpu(fw)
-    mod.register_parameter("p12_fused_sm", nn.Parameter(sm, requires_grad=False))
-    mod.register_parameter("p12_fused_ex", nn.Parameter(ex, requires_grad=False))
-    mod.register_buffer("p12_fused_rowptr", rowptr, persistent=False)
-    mod.register_buffer("p12_fused_ecol", ecol, persistent=False)
-    mod.register_buffer("p12_fused_ev", ev, persistent=False)
-    mod._p12_fused_base = int(base)
-    mod._p12_fused_shape = (int(rows), int(cols))
-    mod._p12_fused_packed = True
-
-    # Detach fused tensor and both child alias views so the BF16 storage returns to CUDA immediately.
+    _pack_and_register_p12(mod, fw, prefix="p12_fused_", attr_prefix="_p12_fused_")
     mod._fused_in_proj_weight = None
     mod.in_proj_qkvz.weight.data = torch.empty((0,), dtype=torch.bfloat16, device=dev)
     mod.in_proj_ba.weight.data = torch.empty((0,), dtype=torch.bfloat16, device=dev)
     del fw
     torch.cuda.empty_cache()
 
-    bf16_b = rows * cols * 2
-    p12_b = sm.nbytes + ex.nbytes + rowptr.nbytes + ecol.nbytes + ev.nbytes
-    _STATS["layers"] += 1
     _STATS["gdn_fused"] += 1
-    _STATS["bf16_bytes"] += bf16_b
-    _STATS["p12_bytes"] += p12_b
-    _STATS["esc"] += n_esc
-    _STATS["elems"] += rows * cols
     cls_prefix = f"{type(mod).__name__}."
     kept = _STATS.get("kept", {})
     for k in [k for k in kept if k.startswith(cls_prefix)]:
@@ -403,63 +371,34 @@ def _pack_one_fused_in_proj(mod) -> bool:
 
 def _pack_one_gated_residual(mod) -> bool:
     import torch
-    import torch.nn as nn
 
     if type(mod).__name__ != "GatedResidual":
         return False
     wd_lin = getattr(mod, "input_mix_weight_down", None)
     wu_lin = getattr(mod, "input_mix_weight_up", None)
-    if wd_lin is None or wu_lin is None:
+    if wd_lin is None or wu_lin is None or getattr(wd_lin, "_p12_packed", False) or getattr(wu_lin, "_p12_packed", False):
         return False
-    if getattr(wd_lin, "_p12_packed", False) or getattr(wu_lin, "_p12_packed", False):
-        return False
-    wd = getattr(wd_lin, "weight", None)
-    wu = getattr(wu_lin, "weight", None)
-    if wd is None or wu is None:
-        return False
-    if not (
-        wd.is_cuda and wu.is_cuda
-        and wd.dtype == torch.bfloat16 and wu.dtype == torch.bfloat16
-        and wd.dim() == 2 and wu.dim() == 2
-        and wd.shape[1] % 16 == 0 and wu.shape[1] % 16 == 0
+    wd, wu = getattr(wd_lin, "weight", None), getattr(wu_lin, "weight", None)
+    if wd is None or wu is None or not (
+        wd.is_cuda and wu.is_cuda and wd.dtype == torch.bfloat16 and wu.dtype == torch.bfloat16
+        and wd.dim() == 2 and wu.dim() == 2 and wd.shape[1] % 16 == 0 and wu.shape[1] % 16 == 0
     ):
         return False
-
-    from yuzuri.tree.srt.layers.quantization import p12_runtime
 
     use_hc_cuda = _get_hc_cuda_lib() is not None
     hc_cnt = int(getattr(mod, "hc_count", None) or getattr(mod, "hc", 4) or 4)
     for is_up, (lin, w) in enumerate(((wd_lin, wd), (wu_lin, wu))):
         rows, cols = w.shape
-        dev = w.device
-        orig_dtype = w.dtype
-        w_src = w.data
-        contig_up = False
+        dev, orig_dtype = w.device, w.dtype
+        w_src, contig_up = w.data, False
         if is_up == 1 and use_hc_cuda and hc_cnt == 4 and rows % hc_cnt == 0 and cols % 16 == 0:
-            hs_dim = rows // hc_cnt
-            w_src = w_src.view(hc_cnt, hs_dim, cols).transpose(0, 1).contiguous().view(rows, cols)
+            w_src = w_src.view(hc_cnt, rows // hc_cnt, cols).transpose(0, 1).contiguous().view(rows, cols)
             contig_up = True
-        sm, ex, rowptr, ecol, ev, base, n_esc = p12_runtime.pack_linear_bf16_gpu(w_src)
+        _pack_and_register_p12(lin, w_src)
         lin._p12_hc_contig = contig_up
-        lin.register_parameter("p12_sm", nn.Parameter(sm, requires_grad=False))
-        lin.register_parameter("p12_ex", nn.Parameter(ex, requires_grad=False))
-        lin.register_buffer("p12_rowptr", rowptr, persistent=False)
-        lin.register_buffer("p12_ecol", ecol, persistent=False)
-        lin.register_buffer("p12_ev", ev, persistent=False)
-        lin._p12_base = int(base)
-        lin._p12_shape = (int(rows), int(cols))
-        lin._p12_packed = True
         w.data = torch.empty((0,), dtype=orig_dtype, device=dev)
         w._p12_hc_mod = lin
         torch.cuda.empty_cache()
-
-        bf16_b = rows * cols * 2
-        p12_b = sm.nbytes + ex.nbytes + rowptr.nbytes + ecol.nbytes + ev.nbytes
-        _STATS["layers"] += 1
-        _STATS["bf16_bytes"] += bf16_b
-        _STATS["p12_bytes"] += p12_b
-        _STATS["esc"] += n_esc
-        _STATS["elems"] += rows * cols
 
     _STATS["hc_mix"] += 1
     return True
@@ -554,28 +493,9 @@ def _pack_lm_head(model) -> None:
     if cols % 16 != 0 or rows * cols < 131072:
         return
 
-    from yuzuri.tree.srt.layers.quantization import p12_runtime
-
-    sm, ex, rowptr, ecol, ev, base, n_esc = p12_runtime.pack_linear_bf16_gpu(w.data)
-    dev = w.device
-    lm_head.register_parameter("p12_sm", nn.Parameter(sm, requires_grad=False))
-    lm_head.register_parameter("p12_ex", nn.Parameter(ex, requires_grad=False))
-    lm_head.register_buffer("p12_rowptr", rowptr, persistent=False)
-    lm_head.register_buffer("p12_ecol", ecol, persistent=False)
-    lm_head.register_buffer("p12_ev", ev, persistent=False)
-    lm_head._p12_base = int(base)
-    lm_head._p12_shape = (int(rows), int(cols))
-    lm_head._p12_packed = True
-    w.data = torch.empty((0,), dtype=w.dtype, device=dev)
-    torch.cuda.empty_cache()  # the BF16 rows' segment goes back before anything lasting is put in it
-
-    bf16_b = rows * cols * 2
-    p12_b = sm.nbytes + ex.nbytes + rowptr.nbytes + ecol.nbytes + ev.nbytes
-    _STATS["layers"] += 1
-    _STATS["bf16_bytes"] += bf16_b
-    _STATS["p12_bytes"] += p12_b
-    _STATS["esc"] += n_esc
-    _STATS["elems"] += rows * cols
+    _pack_and_register_p12(lm_head, w.data)
+    w.data = torch.empty((0,), dtype=w.dtype, device=w.device)
+    torch.cuda.empty_cache()
 
 
 def _install_qwen35(m):

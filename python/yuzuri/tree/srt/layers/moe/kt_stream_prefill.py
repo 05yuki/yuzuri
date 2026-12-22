@@ -35,7 +35,6 @@ GRAPH_KEEP = int(os.environ.get("KT_STREAM_GRAPH_KEEP", "8"))
 # KT_STREAM_GIN_STEP: under the prefill lend the graphs' shared input and output
 # buffers grow in steps of this many rows (0: sized for the launch chunk at once)
 GIN_STEP = int(os.environ.get("KT_STREAM_GIN_STEP", "4096") or 0)
-from multiprocessing import shared_memory
 from typing import Dict, List, Optional
 
 import torch
@@ -49,21 +48,7 @@ from sglang.srt.layers.moe import kt_stream_threshold  # noqa: E402
 # on or off, and the length before one is measured; the length in force is kt_stream_threshold.get()
 STREAM_THRESHOLD = kt_stream_threshold.START
 GROUP_SIZE = int(os.environ.get("KT_GPU_STREAM_GROUP", "32") or 32)
-HOST_BUFFERS = int(os.environ.get("KT_GPU_STREAM_HOST_BUFS", "3") or 3)
 TIMING = os.environ.get("KT_GPU_STREAM_TIMING") == "1"
-# KT_GPU_STREAM_PROFILE=<n>: cProfile the n-th layer call and print it.
-PROFILE = int(os.environ.get("KT_GPU_STREAM_PROFILE", "0") or 0)
-NOMOE = os.environ.get("KT_GPU_STREAM_NOMOE") == "1"
-# KT_WRITE_UP_FIRST=1 (read by the patched kt-kernel writer too): w13 arrives
-# as [up; gate], the CUTLASS order, so a group is one contiguous copy and the
-# scales need no half swap.
-UP_FIRST = os.environ.get("KT_WRITE_UP_FIRST") == "1"
-SYNC_DMA = os.environ.get("KT_GPU_STREAM_SYNC_DMA") == "1"
-# KT_GPU_STREAM_GRAPH=1: capture each group's scale prep + MoE into a CUDA
-# graph. While our own DMA saturates the PCIe link every kernel launch costs
-# ~250 us of host time instead of 8 (measured 09-13 with a memhog and with a
-# DMA backlog), and a group is ~30 launches: 5-11 ms per group, the whole
-# non-overlap. One graph launch per group instead.
 USE_GRAPH = os.environ.get("KT_GPU_STREAM_GRAPH", "1") == "1"
 # KT_GPU_STREAM_W16=1: dequantize each streamed group to bf16 on the GPU and
 # run the bf16 CUTLASS MoE on bf16 activations, instead of the SM120
@@ -192,10 +177,6 @@ DROP_CACHE = os.environ.get("KT_GPU_STREAM_DROP_CACHE", "")
 # layer at a time.
 PIN_SERIAL = os.environ.get("KT_GPU_STREAM_PIN_SERIAL", "0") == "1"
 
-# kt-kernel writer order per expert: [gate; up] rows for w13, both bf16 scales.
-_HOST_NAMES = ("w13_weight", "w13_weight_scale", "w2_weight", "w2_weight_scale")
-
-
 _log = _make_logger("kt-stream")
 
 
@@ -315,11 +296,10 @@ def _mxfp4_dequant(packed: torch.Tensor, packed_stride: int, scales_f32: torch.T
 def _mxfp4_blocks_kernel(
     packed_ptr, scale_ptr, out_ptr,
     n_blocks, nb, packed_stride, scale_stride, out_stride, in_rs, s_rs, out_rs,
-    BB: tl.constexpr,
+    BB: tl.constexpr, IS_E8M0: tl.constexpr,
 ):
-    """kt-kernel's MXFP4 (e2m1 pairs, low nibble first, in_rs bytes a row; an fp32 power-of-two scale per 32
-    values, s_rs a row) to ggml block_mxfp4 (the scale's E8M0 byte, then 16 bytes holding values j and j + 16 in
-    their low and high nibbles, out_rs bytes a row), BB blocks per program_id(0), one expert per program_id(1)."""
+    """kt-kernel's MXFP4 (e2m1 pairs, low nibble first, in_rs bytes a row; fp32 or uint8 E8M0 scale per 32
+    values, s_rs a row) to ggml block_mxfp4 (E8M0 byte + 16 nibble-pair bytes, out_rs bytes a row)."""
     e = tl.program_id(1)
     blk = tl.program_id(0) * BB + tl.arange(0, BB)
     m = blk < n_blocks
@@ -331,63 +311,35 @@ def _mxfp4_blocks_kernel(
     lo = tl.load(src[:, None] + (j // 2)[None, :], mask=m[:, None], other=0).to(tl.int32)
     hi = tl.load(src[:, None] + (8 + j // 2)[None, :], mask=m[:, None], other=0).to(tl.int32)
     qs = ((lo >> sh[None, :]) & 15) | (((hi >> sh[None, :]) & 15) << 4)
-    sc = tl.load(scale_ptr + e * scale_stride + row * s_rs + kb, mask=m, other=1.0)
-    ex = (sc.to(tl.int32, bitcast=True) >> 23) & 255
+    s_off = scale_ptr + e * scale_stride + row * s_rs + kb
+    if IS_E8M0:
+        ex = tl.load(s_off, mask=m, other=127)
+    else:
+        sc = tl.load(s_off, mask=m, other=1.0)
+        ex = (sc.to(tl.int32, bitcast=True) >> 23) & 255
     dst = out_ptr + e * out_stride + row * out_rs + kb * 17
     tl.store(dst, ex.to(tl.uint8), mask=m)
     tl.store(dst[:, None] + 1 + j[None, :], qs.to(tl.uint8), mask=m[:, None])
 
 
-def _mxfp4_blocks(packed: torch.Tensor, packed_stride: int, scales_f32: torch.Tensor, scale_stride: int,
-                  out: torch.Tensor, n: int, rows: int, cols: int, in_cols: int = 0, col_off: int = 0):
-    """n experts of [rows, cols] from the raw slot tensors (strides in bytes / floats; rows of in_cols values,
-    cols when 0, of which columns col_off.. are taken) into out [n, rows, >= cols / 32 * 17] uint8 (ggml
+def _mxfp4_blocks(packed: torch.Tensor, packed_stride: int, scales: torch.Tensor, scale_stride: int,
+                  out: torch.Tensor, n: int, rows: int, cols: int, in_cols: int = 0, col_off: int = 0,
+                  *, is_e8m0: bool = False):
+    """n experts of [rows, cols] from the raw slot tensors into out [n, rows, >= cols / 32 * 17] uint8 (ggml
     block_mxfp4 rows at out's row stride)."""
     in_cols = in_cols or cols
     nb = cols // 32
     n_blocks = rows * nb
     BB = 64
     _mxfp4_blocks_kernel[(triton.cdiv(n_blocks, BB), n)](
-        packed[:, col_off // 2:], scales_f32[:, col_off // 32:], out, n_blocks, nb, packed_stride, scale_stride,
-        out.stride(0), in_cols // 2, in_cols // 32, out.stride(1), BB=BB,
+        packed[:, col_off // 2:], scales[:, col_off // 32:], out, n_blocks, nb, packed_stride, scale_stride,
+        out.stride(0), in_cols // 2, in_cols // 32, out.stride(1), BB=BB, IS_E8M0=is_e8m0,
     )
-
-
-@triton.jit
-def _mxfp4_blocks_e8m0_kernel(
-    packed_ptr, scale_e8m0_ptr, out_ptr,
-    n_blocks, nb, packed_stride, scale_stride, out_stride, in_rs, s_rs, out_rs,
-    BB: tl.constexpr,
-):
-    """Same as _mxfp4_blocks_kernel, reading 1-byte E8M0 scale exponents directly instead of fp32."""
-    e = tl.program_id(1)
-    blk = tl.program_id(0) * BB + tl.arange(0, BB)
-    m = blk < n_blocks
-    row = blk // nb
-    kb = blk % nb
-    src = packed_ptr + e * packed_stride + row * in_rs + kb * 16
-    j = tl.arange(0, 16)
-    sh = (j % 2) * 4
-    lo = tl.load(src[:, None] + (j // 2)[None, :], mask=m[:, None], other=0).to(tl.int32)
-    hi = tl.load(src[:, None] + (8 + j // 2)[None, :], mask=m[:, None], other=0).to(tl.int32)
-    qs = ((lo >> sh[None, :]) & 15) | (((hi >> sh[None, :]) & 15) << 4)
-    ex = tl.load(scale_e8m0_ptr + e * scale_stride + row * s_rs + kb, mask=m, other=127)
-    dst = out_ptr + e * out_stride + row * out_rs + kb * 17
-    tl.store(dst, ex.to(tl.uint8), mask=m)
-    tl.store(dst[:, None] + 1 + j[None, :], qs.to(tl.uint8), mask=m[:, None])
 
 
 def _mxfp4_blocks_e8m0(packed: torch.Tensor, packed_stride: int, scales_u8: torch.Tensor, scale_stride: int,
                        out: torch.Tensor, n: int, rows: int, cols: int, in_cols: int = 0, col_off: int = 0):
-    """Bit-identical to _mxfp4_blocks, taking 1-byte uint8 E8M0 scales instead of fp32."""
-    in_cols = in_cols or cols
-    nb = cols // 32
-    n_blocks = rows * nb
-    BB = 64
-    _mxfp4_blocks_e8m0_kernel[(triton.cdiv(n_blocks, BB), n)](
-        packed[:, col_off // 2:], scales_u8[:, col_off // 32:], out, n_blocks, nb, packed_stride, scale_stride,
-        out.stride(0), in_cols // 2, in_cols // 32, out.stride(1), BB=BB,
-    )
+    _mxfp4_blocks(packed, packed_stride, scales_u8, scale_stride, out, n, rows, cols, in_cols, col_off, is_e8m0=True)
 
 
 @triton.jit
@@ -474,108 +426,19 @@ def _uses_e8m0_arenas(parts_by_layer, segments, hidden_size, mmq):
     return bool(layout)
 
 
-def _open_shm(name: str, timeout_s: float = 600.0) -> shared_memory.SharedMemory:
-    t0 = time.time()
-    while True:
-        try:
-            return shared_memory.SharedMemory(name=name)
-        except FileNotFoundError:
-            if time.time() - t0 > timeout_s:
-                raise
-            time.sleep(0.01)
-
-
-class _Flags:
-    """Shared int64 block: [opened, write_seq, ready[world], consumed[world]].
-    Rank 0 creates it; the group handshake is plain stores and polls on it."""
-
-    def __init__(self, uid: str, rank: int, world: int):
-        self.world = world
-        n = 2 + 2 * world
-        nbytes = 8 * n
-        if rank == 0:
-            self.shm = shared_memory.SharedMemory(name=f"kt_stream_flags_{uid}", create=True, size=nbytes)
-            ctypes.memset(ctypes.addressof(ctypes.c_char.from_buffer(self.shm.buf)), 0, nbytes)
-        else:
-            self.shm = _open_shm(f"kt_stream_flags_{uid}")
-        self.arr = (ctypes.c_int64 * n).from_buffer(self.shm.buf)
-
-    def set(self, i: int, v: int):
-        self.arr[i] = v
-
-    def get(self, i: int) -> int:
-        return self.arr[i]
-
-    def wait_ge(self, i: int, v: int, what: str):
-        t0 = time.time()
-        while self.arr[i] < v:
-            time.sleep(0.0001)
-            if peer_gone(t0):
-                raise RuntimeError(f"kt-stream: waited 600 s for {what} (flag {i} >= {v}, is {self.arr[i]})")
-
-    # layout helpers
-    OPENED = 0
-    WRITE_SEQ = 1
-
-    def ready_idx(self, r: int) -> int:
-        return 2 + r
-
-    def consumed_idx(self, r: int) -> int:
-        return 2 + self.world + r
-
-
-class _HostGroup:
-    """One pinned shared-memory buffer per weight name holding G experts, in
-    kt-kernel's writer layout. Created by every rank, opened by rank 0."""
-
-    def __init__(self, index: int, shapes: Dict[str, tuple], dtypes, uid: str, rank: int):
-        self.index = index
-        self.shm: Dict[str, shared_memory.SharedMemory] = {}
-        self.tensors: Dict[str, torch.Tensor] = {}
-        self.nbytes: Dict[str, int] = {}
-        for name in _HOST_NAMES:
-            shape = shapes[name]
-            numel = 1
-            for s in shape:
-                numel *= s
-            nbytes = numel * torch.empty((), dtype=dtypes[name]).element_size()
-            shm = shared_memory.SharedMemory(
-                name=f"kt_stream_{name}_h{index}_r{rank}_{uid}", create=True, size=nbytes
-            )
-            t = torch.frombuffer(shm.buf, dtype=dtypes[name]).reshape(shape)
-            rc = torch.cuda.cudart().cudaHostRegister(t.data_ptr(), nbytes, 0)
-            if int(rc) != 0:
-                raise RuntimeError(f"cudaHostRegister({name}) failed: {int(rc)}")
-            self.shm[name] = shm
-            self.tensors[name] = t
-            self.nbytes[name] = nbytes
-        # Fenced by the transfer stream after the last DMA out of this buffer.
-        self.free_event = torch.cuda.Event()
-        self.used = False
-        # Filled by rank 0: pointer of each rank's copy of this buffer.
-        self.rank_ptrs: Dict[str, List[int]] = {}
-        self.opened: List[shared_memory.SharedMemory] = []
-
-
 class _DeviceSlot:
-    """G experts in the SM120 CUTLASS layout plus raw scale landing pads
-    (bf16 from the kt-kernel writer, fp32 straight from its storage)."""
+    """G experts in the SM120 CUTLASS layout plus zero-copy raw arena staging pads."""
 
-    def __init__(self, G: int, N: int, K: int, device, raw_dtype=torch.bfloat16):
+    def __init__(self, G: int, N: int, K: int, device):
         u8 = torch.uint8
         if not W16:
             self.w13_weight = torch.empty((G, 2 * N, K // 2), dtype=u8, device=device)
             self.w2_weight = torch.empty((G, K, N // 2), dtype=u8, device=device)
-            if raw_dtype is not None:
-                self.w13_scale_raw = torch.empty((G, 2 * N, K // 32), dtype=raw_dtype, device=device)
-                self.w2_scale_raw = torch.empty((G, K, N // 32), dtype=raw_dtype, device=device)
             self.w13_weight_scale = torch.empty((G, 2 * N, K // 32), dtype=u8, device=device)
             self.w2_weight_scale = torch.empty((G, K, N // 32), dtype=u8, device=device)
         self.dma_done = torch.cuda.Event()
         self.compute_done = torch.cuda.Event()
         self.compute_used = False
-        # Zero-copy: the group's gate/up/down blocks exactly as kt-kernel
-        # stores them (packed weights then fp32 or e8m0 scales, 64-aligned stride).
         self.raw = None
         self.raw_s = None
         self.raw_e = None
@@ -614,14 +477,14 @@ class KTStreamPrefill:
 
         from collections import deque
 
-        self._mmq_mode = MMQ and ZEROCOPY and W16 and not NOMOE
+        if not ZEROCOPY:
+            raise RuntimeError("KT_GPU_STREAM_PREFILL requires KT_GPU_STREAM_ZEROCOPY=1 (with KT_EXPERT_SHM=1)")
+        if not USE_GRAPH:
+            raise RuntimeError("KT_GPU_STREAM_PREFILL requires KT_GPU_STREAM_GRAPH=1")
+        self._mmq_mode = MMQ and W16
         self.num_slots = PREFETCH_SLOTS if (self._mmq_mode and not MXC) else 2
         with kt_lend.scratch_region():
-            self.slots = [
-                _DeviceSlot(self.G, self.N, self.K, self.device,
-                            raw_dtype=None if ZEROCOPY else torch.bfloat16)
-                for _ in range(self.num_slots)
-            ]
+            self.slots = [_DeviceSlot(self.G, self.N, self.K, self.device) for _ in range(self.num_slots)]
         self._free_slots = deque(range(self.num_slots))
         self._prefetched = {}
         self._sb_e8m0 = {}
@@ -706,54 +569,25 @@ class KTStreamPrefill:
             self._clamp_counts = torch.zeros((n_layers, 4), dtype=torch.int64, device=self.device)
             self._clamp_lid = torch.zeros((1,), dtype=torch.int64, device=self.device)
         self.global_scale = torch.ones(self.G, dtype=torch.float32, device=self.device)
-        self.transfer_stream = torch.cuda.Stream(device=self.device)
-        self.seq = 0  # global group counter, shared meaning across ranks
-        # Zero-copy: per layer the three host arena tensors of this rank's
-        # part, and one DMA graph per (layer, group).
-        self._arenas = {}
-        self._arena_parts = {}  # layer_idx -> the parts' arenas (see _map_expert_arenas)
-        self._registered = set()
-        self._segs = [(0, 0, self.N, 0, self.N)]
-        self._seg_whole = True
-        # The SGLang runner wrapper around cutlass_fused_moe costs ~11 ms of
-        # host time per call in the server (symmetric-memory output
-        # allocation and the FusedOpPool dispatch); the kernel itself is
-        # 0.2 ms to enqueue. Call FlashInfer directly with a persistent
-        # output buffer and one MXFP8 quantization of x per layer.
-        from flashinfer.fused_moe import cutlass_fused_moe
+        engine.init_cutlass_runner(self, layer)
         from flashinfer.fused_moe.core import ActivationType
-        from sglang.srt.environ import envs
 
-        self._cutlass_fused_moe = cutlass_fused_moe
         self._activation_type = (
             ActivationType.SwigluStep if self.use_swiglu_step else ActivationType.Swiglu
         )
-        self._use_fused_finalize = envs.SGLANG_FLASHINFER_MOE_FUSED_FINALIZE.get()
         self._out_full = None  # [tokens, K] bf16 scratch, grown on demand
         self._out = None
-        # Without a caller-provided workspace the runner allocates ~244 MB per
-        # call through the caching allocator; beside the 1M pool that meant a
-        # cudaFree-class device sync per group (11 ms, the DMA in flight),
-        # which serialised the pipeline (cProfile 09-13 evening).
-        self._workspace = None
-        self._workspace_tokens = 0
-        # Graph mode: persistent inputs per token count and one graph per
-        # (token count, group index).
-        self._graphs = {}
-        self._graph_use = {}  # row count -> None, least recently used first
-        self._gin = {}
-        self._gin_base = {}  # buffer name -> flat uint8 base (SHARED_INPUTS)
-        self._capture_stream = torch.cuda.Stream(device=self.device)
-        # The groups never run concurrently: one mempool for every graph so
-        # their temporaries (scale conversions, local ids) share storage.
-        self._graph_pool = torch.cuda.graph_pool_handle()
+        self.seq = 0
+        self._arenas = {}
+        self._arena_parts = {}
+        self._registered = set()
+        self._segs = [(0, 0, self.N, 0, self.N)]
+        self._seg_whole = True
         self._mxc = None
-        if ZEROCOPY and MXC:
+        if MXC:
             self._map_expert_cache()
-        elif ZEROCOPY:
-            self._map_expert_arenas(method)
         else:
-            self._make_host_buffers()
+            self._map_expert_arenas(method)
         self._arena_e8m0 = _uses_e8m0_arenas(
             self._arena_parts, self._segs, self.K, self._mmq_mode
         )
@@ -802,8 +636,7 @@ class KTStreamPrefill:
         self.calls = 0
         _log(
             f"rank {self.rank}: streamed prefill on above {STREAM_THRESHOLD} tokens, G={self.G}, "
-            + ("zero-copy from kt-kernel's expert arenas, " if ZEROCOPY else
-               f"{HOST_BUFFERS} host buffers x {sum(self.hosts[0].nbytes.values())/1e6:.0f} MB, ")
+            "zero-copy from kt-kernel's expert arenas, "
             + (f"{self.num_slots} packed DMA slots x {self.G * (3 * self.N * self.K // 2) / 1e6:.0f} MB"
                + (", 2/4-bit packed E8M0 scales" if self._use_scale_pack else
                   ", 1-byte E8M0 scales" if self._use_scale_bytes else "")
@@ -1332,212 +1165,8 @@ class KTStreamPrefill:
             slot.dma_done.record(self.transfer_stream)
         stats["dma_enq"] += time.perf_counter() - t0
 
-    # -- host buffers -------------------------------------------------------
-
-    def _make_host_buffers(self):
-        G, N, K = self.G, self.N, self.K
-        shapes = {
-            "w13_weight": (G, 2 * N, K // 2),
-            "w13_weight_scale": (G, 2 * N, K // 32),
-            "w2_weight": (G, K, N // 2),
-            "w2_weight_scale": (G, K, N // 32),
-        }
-        dtypes = {
-            "w13_weight": torch.uint8,
-            "w13_weight_scale": torch.bfloat16,
-            "w2_weight": torch.uint8,
-            "w2_weight_scale": torch.bfloat16,
-        }
-        # The TP schedulers are children of one launcher: its pid names the
-        # segments without a collective.
-        uid = f"{os.getppid()}"
-        self.flags = _Flags(uid, self.rank, self.world)
-        self.hosts = [
-            _HostGroup(i, shapes, dtypes, uid, self.rank) for i in range(HOST_BUFFERS)
-        ]
-        self.flags.set(self.flags.ready_idx(self.rank), 1)
-        if self.rank == 0:
-            for r in range(self.world):
-                self.flags.wait_ge(self.flags.ready_idx(r), 1, f"rank {r} host buffers")
-            for h in self.hosts:
-                for name in _HOST_NAMES:
-                    ptrs = []
-                    for r in range(self.world):
-                        if r == self.rank:
-                            ptrs.append(h.tensors[name].data_ptr())
-                        else:
-                            shm = _open_shm(f"kt_stream_{name}_h{h.index}_r{r}_{uid}")
-                            h.opened.append(shm)
-                            ptrs.append(ctypes.addressof(ctypes.c_char.from_buffer(shm.buf)))
-                    h.rank_ptrs[name] = ptrs
-            self.flags.set(self.flags.OPENED, 1)
-            try:
-                self.flags.shm.unlink()
-            except FileNotFoundError:
-                pass
-        else:
-            self.flags.wait_ge(self.flags.OPENED, 1, "rank 0 to open the host buffers")
-        for h in self.hosts:
-            for shm in h.shm.values():
-                try:
-                    shm.unlink()
-                except FileNotFoundError:
-                    pass
-
-    # -- one group ----------------------------------------------------------
-
-    def _write_group(self, method, host: _HostGroup, experts: List[int]):
-        """Rank 0: kt-kernel copies each expert of the group into every rank's
-        copy of ``host`` (CPU tp part i feeds GPU rank i)."""
-        w = method.wrapper
-        per = {name: host.nbytes[name] // self.G for name in _HOST_NAMES}
-        for j, e in enumerate(experts):
-            w.submit_write_weight_scale_to_buffer(
-                self.world,
-                e,
-                [p + j * per["w13_weight"] for p in host.rank_ptrs["w13_weight"]],
-                [p + j * per["w13_weight_scale"] for p in host.rank_ptrs["w13_weight_scale"]],
-                [p + j * per["w2_weight"] for p in host.rank_ptrs["w2_weight"]],
-                [p + j * per["w2_weight_scale"] for p in host.rank_ptrs["w2_weight_scale"]],
-            )
-        w.sync_write_weight_scale_to_buffer()
-
-    def _stage(self, method, gi: int, experts: List[int], stats):
-        """Group ``gi`` of this layer, global sequence ``self.seq`` (1-based)."""
-        self.seq += 1
-        seq = self.seq
-        host = self.hosts[seq % HOST_BUFFERS]
-        slot = self.slots[gi % 2]
-        n = len(experts)
-        N = self.N
-        f = self.flags
-        # This host buffer last carried seq - HOST_BUFFERS; our DMA out of it
-        # must be done before anyone overwrites it. Publish that.
-        t0 = time.perf_counter()
-        if host.used:
-            host.free_event.synchronize()
-        f.set(f.consumed_idx(self.rank), seq - HOST_BUFFERS)
-        if self.rank == 0:
-            for r in range(self.world):
-                f.wait_ge(f.consumed_idx(r), seq - HOST_BUFFERS, f"rank {r} to release host buffer")
-        t1 = time.perf_counter()
-        stats["hostwait"] += t1 - t0
-        if self.rank == 0:
-            self._write_group(method, host, experts)
-            f.set(f.WRITE_SEQ, seq)
-        else:
-            f.wait_ge(f.WRITE_SEQ, seq, f"rank 0 to write group seq {seq}")
-        t2 = time.perf_counter()
-        stats["write"] += t2 - t1
-        with torch.cuda.stream(self.transfer_stream):
-            if slot.compute_used:
-                self.transfer_stream.wait_event(slot.compute_done)
-            hw13 = host.tensors["w13_weight"]
-            if UP_FIRST:
-                slot.w13_weight[:n].copy_(hw13[:n], non_blocking=True)
-            else:
-                # [gate; up] on the host -> [up; gate] in the slot.
-                for j in range(n):
-                    slot.w13_weight[j, N:].copy_(hw13[j, :N], non_blocking=True)
-                    slot.w13_weight[j, :N].copy_(hw13[j, N:], non_blocking=True)
-            slot.w2_weight[:n].copy_(host.tensors["w2_weight"][:n], non_blocking=True)
-            slot.w13_scale_raw[:n].copy_(host.tensors["w13_weight_scale"][:n], non_blocking=True)
-            slot.w2_scale_raw[:n].copy_(host.tensors["w2_weight_scale"][:n], non_blocking=True)
-            host.free_event.record(self.transfer_stream)
-            host.used = True
-            slot.dma_done.record(self.transfer_stream)
-        stats["dma_enq"] += time.perf_counter() - t2
-
-    def _compute(self, layer, gi: int, base: int, n: int, xq, sf, topk_weights, ids, acc, stats):
-        from flashinfer import block_scale_interleave
-
-        slot = self.slots[gi % 2]
-        N = self.N
-        t0 = time.perf_counter()
-        cur = torch.cuda.current_stream(self.device)
-        if SYNC_DMA:
-            # Diagnostic: host-wait for this group's DMA before launching.
-            slot.dma_done.synchronize()
-            stats["hostwait"] += time.perf_counter() - t0
-            t0 = time.perf_counter()
-        cur.wait_event(slot.dma_done)
-        # Scales: swap halves, bf16 -> ue8m0, interleave as the resident prepare does.
-        raw13 = slot.w13_scale_raw[:n]
-        if UP_FIRST:
-            s13 = _bf16_to_ue8m0(raw13)
-        else:
-            s13 = torch.empty_like(slot.w13_weight_scale[:n])
-            s13[:, :N] = _bf16_to_ue8m0(raw13[:, N:])
-            s13[:, N:] = _bf16_to_ue8m0(raw13[:, :N])
-        slot.w13_weight_scale[:n].copy_(block_scale_interleave(s13).reshape_as(s13))
-        s2 = _bf16_to_ue8m0(slot.w2_scale_raw[:n])
-        slot.w2_weight_scale[:n].copy_(block_scale_interleave(s2).reshape_as(s2))
-        local = torch.where((ids >= base) & (ids < base + n), ids - base, torch.full_like(ids, -1)).to(torch.int32)
-        t1 = time.perf_counter()
-        # The same call fused_experts_none_to_flashinfer_mxfp4 makes for the
-        # resident experts (SM120 MXFP8 x MXFP4), on the slot's n experts.
-        out = self._out
-        gscale = self.global_scale[:n]
-        if NOMOE:
-            # Diagnostic: skip FlashInfer, touch the slot with a trivial kernel
-            # on the compute stream instead (output is wrong on purpose).
-            acc.add_(slot.w13_weight[0, 0, :1].to(torch.bfloat16).sum())
-            slot.compute_done.record(cur)
-            slot.compute_used = True
-            stats["prep_enq"] += time.perf_counter() - t0
-            return
-        self._cutlass_fused_moe(
-            input=xq,
-            token_selected_experts=local,
-            token_final_scales=topk_weights,
-            fc1_expert_weights=slot.w13_weight[:n].view(torch.int64),
-            fc2_expert_weights=slot.w2_weight[:n].view(torch.int64),
-            output_dtype=torch.bfloat16,
-            quant_scales=[
-                slot.w13_weight_scale[:n].view(torch.int32),
-                gscale,
-                slot.w2_weight_scale[:n].view(torch.int32),
-                gscale,
-            ],
-            input_sf=sf,
-            fc1_expert_biases=None,
-            fc2_expert_biases=None,
-            swiglu_alpha=None if self.swiglu_alpha is None else self.swiglu_alpha[:n],
-            swiglu_beta=None if self.swiglu_beta is None else self.swiglu_beta[:n],
-            swiglu_limit=None if self.swiglu_limit is None else self.swiglu_limit[:n],
-            tp_size=layer.moe_tp_size,
-            tp_rank=layer.moe_tp_rank,
-            ep_size=layer.moe_ep_size,
-            ep_rank=layer.moe_ep_rank,
-            use_w4_group_scaling=False,
-            use_mxfp8_act_scaling=True,
-            activation_type=self._activation_type,
-            tune_max_num_tokens=self._tune_tokens,
-            output=out,
-            use_fused_finalize=self._use_fused_finalize,
-            workspace_buffer=self._workspace,
-        )
-        acc.add_(out)
-        slot.compute_done.record(cur)
-        slot.compute_used = True
-        t2 = time.perf_counter()
-        stats["prep_enq"] += t1 - t0
-        stats["moe_enq"] += t2 - t1
-
     def _cutlass_rows(self, **kw):
-        """the CUTLASS MoE over blocks of
-        KT_GPU_STREAM_ROW_BLOCK rows (input, ids, weights and output cut alike)."""
-        rows = kw["input"].shape[0]
-        step = _block_rows(rows)
-        if step >= rows:
-            return self._cutlass_fused_moe(**kw)
-        for r0 in range(0, rows, step):
-            r1 = min(rows, r0 + step)
-            part = dict(kw)
-            for k in ("input", "token_selected_experts", "token_final_scales", "output"):
-                part[k] = kw[k][r0:r1]
-            self._cutlass_fused_moe(**part)
-        return kw["output"]
+        return engine.cutlass_rows(self, ROW_BLOCK, **kw)
 
     # -- KT_GPU_STREAM_MMQ: block_mxfp4 groups through llama.cpp's MMQ ----------------------------------
 
@@ -1776,36 +1405,22 @@ class KTStreamPrefill:
             if self._clamp_counts is not None:
                 self._count_clamp(xq, local, n)
             return
-        if ZEROCOPY:
-            # raw[0]=gate, raw[1]=up, raw[2]=down packed weights; raw_s the
-            # fp32 group scales in the same order. Weights go to the CUTLASS
-            # [up; gate] rows, scales become e8m0 bytes and get interleaved.
-            w13_bytes = N * K // 2
-            w13_s = N * (K // 32)
-            w2_bytes = K * N // 2
-            w2_s = K * (N // 32)
-            raw = slot.raw[:, :n]
-            raw_s = slot.raw_s[:, :n]
-            slot.w13_weight[:n, :N].copy_(raw[1, :, :w13_bytes].view(n, N, K // 2))
-            slot.w13_weight[:n, N:].copy_(raw[0, :, :w13_bytes].view(n, N, K // 2))
-            s13 = torch.empty_like(slot.w13_weight_scale[:n])
-            s13[:, :N] = _bf16_to_ue8m0(raw_s[1, :, :4 * w13_s].view(torch.float32).view(n, N, K // 32))
-            s13[:, N:] = _bf16_to_ue8m0(raw_s[0, :, :4 * w13_s].view(torch.float32).view(n, N, K // 32))
-            slot.w13_weight_scale[:n].copy_(block_scale_interleave(s13).reshape_as(s13))
-            slot.w2_weight[:n].copy_(raw[2, :, :w2_bytes].view(n, K, N // 2))
-            s2 = _bf16_to_ue8m0(raw_s[2, :, :4 * w2_s].view(torch.float32).view(n, K, N // 32))
-            slot.w2_weight_scale[:n].copy_(block_scale_interleave(s2).reshape_as(s2))
-        else:
-            raw13 = slot.w13_scale_raw[:n]
-            if UP_FIRST:
-                s13 = _bf16_to_ue8m0(raw13)
-            else:
-                s13 = torch.empty_like(slot.w13_weight_scale[:n])
-                s13[:, :N] = _bf16_to_ue8m0(raw13[:, N:])
-                s13[:, N:] = _bf16_to_ue8m0(raw13[:, :N])
-            slot.w13_weight_scale[:n].copy_(block_scale_interleave(s13).reshape_as(s13))
-            s2 = _bf16_to_ue8m0(slot.w2_scale_raw[:n])
-            slot.w2_weight_scale[:n].copy_(block_scale_interleave(s2).reshape_as(s2))
+        # raw[0]=gate, raw[1]=up, raw[2]=down packed weights; raw_s the fp32 group scales.
+        w13_bytes = N * K // 2
+        w13_s = N * (K // 32)
+        w2_bytes = K * N // 2
+        w2_s = K * (N // 32)
+        raw = slot.raw[:, :n]
+        raw_s = slot.raw_s[:, :n]
+        slot.w13_weight[:n, :N].copy_(raw[1, :, :w13_bytes].view(n, N, K // 2))
+        slot.w13_weight[:n, N:].copy_(raw[0, :, :w13_bytes].view(n, N, K // 2))
+        s13 = torch.empty_like(slot.w13_weight_scale[:n])
+        s13[:, :N] = _bf16_to_ue8m0(raw_s[1, :, :4 * w13_s].view(torch.float32).view(n, N, K // 32))
+        s13[:, N:] = _bf16_to_ue8m0(raw_s[0, :, :4 * w13_s].view(torch.float32).view(n, N, K // 32))
+        slot.w13_weight_scale[:n].copy_(block_scale_interleave(s13).reshape_as(s13))
+        slot.w2_weight[:n].copy_(raw[2, :, :w2_bytes].view(n, K, N // 2))
+        s2 = _bf16_to_ue8m0(raw_s[2, :, :4 * w2_s].view(torch.float32).view(n, K, N // 32))
+        slot.w2_weight_scale[:n].copy_(block_scale_interleave(s2).reshape_as(s2))
         local = torch.where((ids32 >= base) & (ids32 < base + n), ids32 - base, torch.full_like(ids32, -1))
         gscale = self.global_scale[:n]
         self._cutlass_fused_moe(
@@ -2032,7 +1647,7 @@ class KTStreamPrefill:
         T = x.shape[0]
         acc = torch.zeros((T, self.K), dtype=torch.bfloat16, device=x.device)
         # MMQ mode: no bf16 MoE output and no CUTLASS workspace (both chunk-sized)
-        mmq_mode = MMQ and ZEROCOPY and W16 and not NOMOE
+        mmq_mode = MMQ and W16
         if not mmq_mode and (self._out_full is None or self._out_full.shape[0] < T):
             from sglang.srt.layers.moe import kt_lend
 
@@ -2121,101 +1736,56 @@ class KTStreamPrefill:
         # Both non-MMQ paths index DMA and compute buffers with gi % 2.
         if len(self.slots) != 2:
             raise RuntimeError("non-MMQ streaming requires exactly two DMA slots")
-        if USE_GRAPH and not NOMOE:
-            g = self._graph_inputs(T, x, physical_ids, topk_weights)
-            cur = torch.cuda.current_stream(self.device)
-            layer_idx = method.kt_config.layer_idx
+        g = self._graph_inputs(T, x, physical_ids, topk_weights)
+        cur = torch.cuda.current_stream(self.device)
+        layer_idx = method.kt_config.layer_idx
 
-            def stage(i, experts):
-                if ZEROCOPY:
-                    self._stage_zc(layer_idx, i, experts, stats)
-                else:
-                    self._stage(method, i, experts, stats)
+        def stage(i, experts):
+            self._stage_zc(layer_idx, i, experts, stats)
 
-            for gi, experts, slot in engine.staged_groups(self.slots, groups, stage):
-                if gi == 0 and self._clamp_counts is not None:
-                    self._clamp_lid.fill_(layer_idx)
-                graph = self._graph_for(layer, T, gi, experts[0], len(experts), g)
-                engine.replay(slot, cur, graph, stats, "moe_enq")
-                if REFCHECK and layer_idx in REFCHECK_LAYERS and gi < REFCHECK_GROUPS:
-                    cur.synchronize()
-                    try:
-                        self._reference_check(layer_idx, gi, experts[0], len(experts), x, g["ids"], g["w"], g["out"])
-                    except Exception as exc:  # diagnostics must not take the server down
-                        _log(f"rank{self.rank} refcheck failed: {exc!r}")
-            if REFCHECK and CPUCHECK and layer_idx in REFCHECK_LAYERS:
-                # Whole-layer check against kt-kernel's CPU experts on the same
-                # input: all-reduce the streamed partial sums (both ranks take
-                # part), then rank 0 runs the CPU path and compares. Only
-                # meaningful with --kt-max-deferred-experts-per-token 0, since
-                # deferral moves 4 of 6 experts into the next layer's output.
-                from sglang.srt.distributed import tensor_model_parallel_all_reduce
+        for gi, experts, slot in engine.staged_groups(self.slots, groups, stage):
+            if gi == 0 and self._clamp_counts is not None:
+                self._clamp_lid.fill_(layer_idx)
+            graph = self._graph_for(layer, T, gi, experts[0], len(experts), g)
+            engine.replay(slot, cur, graph, stats, "moe_enq")
+            if REFCHECK and layer_idx in REFCHECK_LAYERS and gi < REFCHECK_GROUPS:
+                cur.synchronize()
+                try:
+                    self._reference_check(layer_idx, gi, experts[0], len(experts), x, g["ids"], g["w"], g["out"])
+                except Exception as exc:  # diagnostics must not take the server down
+                    _log(f"rank{self.rank} refcheck failed: {exc!r}")
+        if REFCHECK and CPUCHECK and layer_idx in REFCHECK_LAYERS:
+            from sglang.srt.distributed import tensor_model_parallel_all_reduce
 
-                cur.synchronize()
-                full = tensor_model_parallel_all_reduce(g["acc"].clone())
-                cur.synchronize()
-                if self.rank == 0 and method.wrapper is not None:
-                    # the wrapper masked dispatch_output's ids to -1 in place
-                    # (no resident experts); hand the CPU path the real ids.
-                    do = dispatch_output._replace(
-                        topk_output=dispatch_output.topk_output._replace(topk_ids=physical_ids)
-                    )
-                    method.submit(layer, do)
-                    cpu = method.sync(x)
-                    cur.synchronize()
-                    a_ = full.float()
-                    c_ = cpu.float()
-                    cos = torch.nn.functional.cosine_similarity(a_.flatten(), c_.flatten(), dim=0).item()
-                    rel = ((a_ - c_).norm() / c_.norm().clamp(min=1e-6)).item()
-                    ratio = (a_.norm() / c_.norm().clamp(min=1e-6)).item()
-                    # per-token worst
-                    tok_rel = ((a_ - c_).norm(dim=1) / c_.norm(dim=1).clamp(min=1e-6))
-                    _log(f"rank0 cpucheck layer{layer_idx} T={T}: cos={cos:.5f} rel={rel:.4f} "
-                         f"|stream|/|cpu|={ratio:.4f} worst-token rel={tok_rel.max().item():.3f} "
-                         f"at {int(tok_rel.argmax())} median rel={tok_rel.median().item():.4f}")
-            self.calls += 1
-            if TIMING:
-                cur.synchronize()
-                _log(
-                    f"rank{self.rank} layer{method.kt_config.layer_idx} "
-                    f"tokens={T} groups={len(groups)} write={stats['write']*1e3:.0f}ms "
-                    f"hostwait={stats['hostwait']*1e3:.0f}ms dma_enq={stats['dma_enq']*1e3:.0f}ms "
-                    f"graph_enq={stats['moe_enq']*1e3:.0f}ms "
-                    f"total={(time.perf_counter()-t0)*1e3:.0f}ms"
+            cur.synchronize()
+            full = tensor_model_parallel_all_reduce(g["acc"].clone())
+            cur.synchronize()
+            if self.rank == 0 and method.wrapper is not None:
+                do = dispatch_output._replace(
+                    topk_output=dispatch_output.topk_output._replace(topk_ids=physical_ids)
                 )
-            if self._clamp_counts is not None and layer_idx == (getattr(method.kt_config, "num_layers", None) or 0) - 1:
-                self._report_clamp()
-            # The caller adds this before the next layer zeroes it (same stream).
-            return g["acc"]
-        prof = None
-        if PROFILE and self.calls == PROFILE:
-            from torch.profiler import ProfilerActivity, profile
-
-            prof = profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA])
-            prof.__enter__()
-
-        def stage_eager(i, experts):
-            self._stage(method, i, experts, stats)
-
-        for gi, experts, _ in engine.staged_groups(self.slots, groups, stage_eager):
-            self._compute(layer, gi, experts[0], len(experts), xq, sf, topk_weights, ids, acc, stats)
-        if prof is not None:
-            prof.__exit__(None, None, None)
-            table = prof.key_averages().table(sort_by="self_cpu_time_total", row_limit=30, max_name_column_width=60)
-            _log(f"rank{self.rank} torch.profiler of layer call {self.calls} (CPU self time):" + chr(10) + table)
-            table = prof.key_averages().table(sort_by="cuda_time_total", row_limit=15, max_name_column_width=60)
-            _log(f"rank{self.rank} torch.profiler of layer call {self.calls} (CUDA time):" + chr(10) + table)
+                method.submit(layer, do)
+                cpu = method.sync(x)
+                cur.synchronize()
+                a_, c_ = full.float(), cpu.float()
+                cos = torch.nn.functional.cosine_similarity(a_.flatten(), c_.flatten(), dim=0).item()
+                rel = ((a_ - c_).norm() / c_.norm().clamp(min=1e-6)).item()
+                ratio = (a_.norm() / c_.norm().clamp(min=1e-6)).item()
+                tok_rel = ((a_ - c_).norm(dim=1) / c_.norm(dim=1).clamp(min=1e-6))
+                _log(f"rank0 cpucheck layer{layer_idx} T={T}: cos={cos:.5f} rel={rel:.4f} "
+                     f"|stream|/|cpu|={ratio:.4f} worst-token rel={tok_rel.max().item():.3f} "
+                     f"at {int(tok_rel.argmax())} median rel={tok_rel.median().item():.4f}")
         self.calls += 1
         if TIMING:
-            torch.cuda.current_stream(self.device).synchronize()
+            cur.synchronize()
             _log(
                 f"rank{self.rank} layer{method.kt_config.layer_idx} "
-                f"tokens={x.shape[0]} groups={len(groups)} write={stats['write']*1e3:.0f}ms "
-                f"hostwait={stats['hostwait']*1e3:.0f}ms dma_enq={stats['dma_enq']*1e3:.0f}ms "
-                f"prep_enq={stats['prep_enq']*1e3:.0f}ms moe_enq={stats['moe_enq']*1e3:.0f}ms "
-                f"total={(time.perf_counter()-t0)*1e3:.0f}ms"
+                f"tokens={T} groups={len(groups)} dma_enq={stats['dma_enq']*1e3:.0f}ms "
+                f"graph_enq={stats['moe_enq']*1e3:.0f}ms total={(time.perf_counter()-t0)*1e3:.0f}ms"
             )
-        return acc
+        if self._clamp_counts is not None and layer_idx == (getattr(method.kt_config, "num_layers", None) or 0) - 1:
+            self._report_clamp()
+        return g["acc"]
 
 
 _instance: Optional[KTStreamPrefill] = None
@@ -2346,8 +1916,8 @@ def stream_prefill_init_early(method, layer) -> None:
         from sglang.srt.layers.moe import kt_stream_prefill_nvfp4
 
         kt_stream_prefill_nvfp4.stream_prefill_init_early(method, layer)
-        if kt_stream_prefill_nvfp4._instance is not None:
-            _instance = kt_stream_prefill_nvfp4._instance
+        if kt_stream_prefill_nvfp4._holder.instance is not None:
+            _instance = kt_stream_prefill_nvfp4._holder.instance
         return
     if method.kt_config.method == "BF16":
         # KT_GPU_STREAM_EARLY_INIT=1: the bf16 streamer is built and every layer's arenas pinned at

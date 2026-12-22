@@ -978,6 +978,75 @@ def verify_manifest_self_hash(manifest: Dict[str, Any]) -> None:
         )
 
 
+def _manifest_header(meta: MemtV2Meta) -> Dict[str, Any]:
+    return {
+        "format_version": FORMAT_VERSION,
+        "project_id": meta.project_id,
+        "chapter_id": meta.chapter_id,
+        "base_model_id": meta.base_model_id,
+        "base_model_config_sha256": meta.base_model_config_sha256,
+        "arch_signature": meta.arch_signature,
+        "weight_quant_mode": meta.weight_quant_mode,
+        "rope_mode": meta.rope_mode,
+        "memt_adapter_id": meta.memt_adapter_id,
+        "memt_adapter_sha256": meta.memt_adapter_sha256,
+        "parent_snapshot_sha256": meta.parent_snapshot_sha256,
+        "source_final_sha256": meta.source_final_sha256,
+        "marker_stripped": True,
+        "committed_tokens": int(meta.committed_tokens),
+        "chunk_size": int(meta.chunk_size),
+    }
+
+
+def _atomic_write_snapshot(
+    out_path: Path,
+    tensor_files: Sequence[Tuple[str, Dict[str, torch.Tensor]]],
+    build_body,
+    *,
+    fsync_files: bool = True,
+) -> Dict[str, Any]:
+    from safetensors.torch import save_file
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_dir = Path(tempfile.mkdtemp(prefix=f".{out_path.name}.tmp.", dir=str(out_path.parent)))
+    try:
+        shas: Dict[str, str] = {}
+        written: List[Path] = []
+        for fname, tensors in tensor_files:
+            fpath = tmp_dir / fname
+            save_file(tensors, str(fpath))
+            shas[fname] = sha256_file(fpath)
+            written.append(fpath)
+        manifest_body = build_body(shas)
+        manifest = dict(manifest_body, snapshot_sha256=compute_snapshot_sha256(manifest_body))
+        manifest_file = tmp_dir / "manifest.json"
+        manifest_file.write_text(
+            json.dumps(manifest, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        if fsync_files:
+            for p in (*written, manifest_file):
+                with p.open("rb") as fh:
+                    os.fsync(fh.fileno())
+        backup_dir: Optional[Path] = None
+        if out_path.exists():
+            backup_dir = Path(tempfile.mkdtemp(prefix=f".{out_path.name}.old.", dir=str(out_path.parent)))
+            os.rmdir(backup_dir)
+            os.replace(out_path, backup_dir)
+        try:
+            os.replace(tmp_dir, out_path)
+        except Exception:
+            if backup_dir is not None and backup_dir.exists() and not out_path.exists():
+                os.replace(backup_dir, out_path)
+            raise
+        if backup_dir is not None and backup_dir.exists():
+            shutil.rmtree(backup_dir, ignore_errors=True)
+        return manifest
+    except Exception:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        raise
+
+
 def save_memt_v2_snapshot(
     out_dir: str | Path,
     meta: MemtV2Meta,
@@ -995,24 +1064,12 @@ def save_memt_v2_snapshot(
     ple_short_conv: Optional[torch.Tensor] = None,
     ple_ngram_context: Optional[torch.Tensor] = None,
 ) -> Dict[str, Any]:
-    """Atomically write a memt-v2 snapshot directory and return its manifest.
-
-    Expected shapes (TP-agnostic):
-      gdn_temporal:       [L_gdn, H_v, dv, dk]
-      conv_q / k / v:     [L_gdn, C_q/k/v, 3]
-      qsa_k_pre / qsa_v:  [L_qsa, H_kv, M, D] (M divisible by block_size=4)
-      qsa_bk_pre:         [L_qsa, M//4, d_ix]
-      qsa_block_orig_pos: [L_qsa, M//4] or [M//4] int64
-      qsa_block_scores:   [L_qsa, M//4] or [M//4] float32
-    """
+    """Atomically write a memt-v2 snapshot directory and return its manifest."""
     assert_valid_project_id(meta.project_id)
     assert_valid_chapter_id(meta.chapter_id)
     import torch
-    from safetensors.torch import save_file
 
     out_path = Path(out_dir)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-
     bs = meta.budget.block_size
     assert qsa_k_pre.ndim == 4 and qsa_v.shape == qsa_k_pre.shape, (
         f"qsa_k_pre/qsa_v shape mismatch: {tuple(qsa_k_pre.shape)} vs {tuple(qsa_v.shape)}"
@@ -1024,7 +1081,6 @@ def save_memt_v2_snapshot(
         f"qsa_bk_pre expected [{L_qsa}, {nb}, d_ix], got {tuple(qsa_bk_pre.shape)}"
     )
 
-    # 1. Pack GDN + PLE tensors
     gdn_q, gdn_sc = quantize_gdn_state(gdn_temporal)
     gdn_tensors: Dict[str, torch.Tensor] = {
         "gdn.qdata": gdn_q.cpu().contiguous(),
@@ -1040,7 +1096,6 @@ def save_memt_v2_snapshot(
         assert ple_ngram_context.shape == (FLASH_NEXT_NGRAM_CONTEXT_LEN,)
         gdn_tensors["ple.ngram_context"] = ple_ngram_context.to(torch.int64).cpu().contiguous()
 
-    # 2. Pack QSA sparse pre-RoPE int8 tensors
     k_q, k_sc = quantize_qsa_tensor(qsa_k_pre, dim=-1)
     v_q, v_sc = quantize_qsa_tensor(qsa_v, dim=-1)
     bk_q, bk_sc = quantize_qsa_tensor(qsa_bk_pre, dim=-1)
@@ -1059,32 +1114,9 @@ def save_memt_v2_snapshot(
     if qsa_block_pin_term_idx is not None:
         qsa_tensors["qsa.block_pin_term_idx"] = qsa_block_pin_term_idx.to(torch.int32).cpu().contiguous()
 
-    tmp_dir = Path(tempfile.mkdtemp(prefix=f".{out_path.name}.tmp.", dir=out_path.parent))
-    try:
-        gdn_file = tmp_dir / "gdn_state.safetensors"
-        save_file(gdn_tensors, str(gdn_file))
-        gdn_sha = sha256_file(gdn_file)
-
-        qsa_file = tmp_dir / "qsa_sparse_kv.safetensors"
-        save_file(qsa_tensors, str(qsa_file))
-        qsa_sha = sha256_file(qsa_file)
-
-        manifest_body: Dict[str, Any] = {
-            "format_version": FORMAT_VERSION,
-            "project_id": meta.project_id,
-            "chapter_id": meta.chapter_id,
-            "base_model_id": meta.base_model_id,
-            "base_model_config_sha256": meta.base_model_config_sha256,
-            "arch_signature": meta.arch_signature,
-            "weight_quant_mode": meta.weight_quant_mode,
-            "rope_mode": meta.rope_mode,
-            "memt_adapter_id": meta.memt_adapter_id,
-            "memt_adapter_sha256": meta.memt_adapter_sha256,
-            "parent_snapshot_sha256": meta.parent_snapshot_sha256,
-            "source_final_sha256": meta.source_final_sha256,
-            "marker_stripped": True,
-            "committed_tokens": int(meta.committed_tokens),
-            "chunk_size": int(meta.chunk_size),
+    def _build(shas: Dict[str, str]) -> Dict[str, Any]:
+        return {
+            **_manifest_header(meta),
             "gdn": {
                 "num_layers": int(gdn_q.shape[0]),
                 "num_heads": int(gdn_q.shape[1]),
@@ -1097,7 +1129,7 @@ def save_memt_v2_snapshot(
                 "ple_layer_idx": FLASH_NEXT_PLE_LAYER_IDX,
                 "ple_short_conv_width": FLASH_NEXT_PLE_SHORT_CONV_W,
                 "has_ple_ngram_context": ple_ngram_context is not None,
-                "file_sha256": gdn_sha,
+                "file_sha256": shas["gdn_state.safetensors"],
             },
             "qsa_sparse_kv": {
                 "enabled": True,
@@ -1119,39 +1151,17 @@ def save_memt_v2_snapshot(
                 "scale_dtype": "float32",
                 "pinned_terms": list(meta.pinned_terms),
                 "pinned_terms_sha256": meta.pinned_terms_sha256,
-                "file_sha256": qsa_sha,
+                "file_sha256": shas["qsa_sparse_kv.safetensors"],
             },
-            "e_dyn": {
-                "enabled": False,
-                "key_scheme": "none",
-                "num_entries": 0,
-                "file_sha256": None,
-            },
+            "e_dyn": {"enabled": False, "key_scheme": "none", "num_entries": 0, "file_sha256": None},
         }
-        snapshot_sha = compute_snapshot_sha256(manifest_body)
-        manifest = dict(manifest_body, snapshot_sha256=snapshot_sha)
-        (tmp_dir / "manifest.json").write_text(
-            json.dumps(manifest, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
-            encoding="utf-8",
-        )
 
-        # Atomic directory replace: swap into place without leaving a gap
-        if out_path.exists():
-            old_dir = Path(tempfile.mkdtemp(prefix=f".{out_path.name}.old.", dir=out_path.parent))
-            os.rmdir(old_dir)
-            os.replace(out_path, old_dir)
-            try:
-                os.replace(tmp_dir, out_path)
-            except Exception:
-                os.replace(old_dir, out_path)
-                raise
-            shutil.rmtree(old_dir, ignore_errors=True)
-        else:
-            os.replace(tmp_dir, out_path)
-        return manifest
-    except Exception:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
-        raise
+    return _atomic_write_snapshot(
+        out_path,
+        [("gdn_state.safetensors", gdn_tensors), ("qsa_sparse_kv.safetensors", qsa_tensors)],
+        _build,
+        fsync_files=False,
+    )
 
 
 def _save_sparse_snapshot(
@@ -1162,38 +1172,18 @@ def _save_sparse_snapshot(
     kept_blocks: int,
     layout: Dict[str, Any],
 ) -> Dict[str, Any]:
-    from safetensors.torch import save_file
-
     filename = f"{section}.safetensors"
-    tmp_dir = Path(tempfile.mkdtemp(prefix=f".{out_path.name}.tmp.", dir=str(out_path.parent)))
-    try:
-        tensor_file = tmp_dir / filename
-        save_file(tensors, str(tensor_file))
-        tensor_sha = sha256_file(tensor_file)
 
-        manifest_body: Dict[str, Any] = {
-            "format_version": FORMAT_VERSION,
-            "arch_signature": meta.arch_signature,
-            "base_model_id": meta.base_model_id,
-            "base_model_config_sha256": meta.base_model_config_sha256,
-            "weight_quant_mode": meta.weight_quant_mode,
-            "project_id": meta.project_id,
-            "chapter_id": meta.chapter_id,
-            "parent_snapshot_sha256": meta.parent_snapshot_sha256,
-            "source_final_sha256": meta.source_final_sha256,
-            "marker_stripped": True,
-            "committed_tokens": int(meta.committed_tokens),
-            "chunk_size": int(meta.chunk_size),
-            "rope_mode": meta.rope_mode,
-            "memt_adapter_id": meta.memt_adapter_id,
-            "memt_adapter_sha256": meta.memt_adapter_sha256,
+    def _build(shas: Dict[str, str]) -> Dict[str, Any]:
+        return {
+            **_manifest_header(meta),
             "gdn": {"enabled": False},
             "qsa_sparse_kv": {"enabled": False},
             **({"dsv41_sparse_kv": {"enabled": False}} if section == "mha_sparse_kv" else {}),
             section: {
                 "enabled": True,
                 "file": filename,
-                "file_sha256": tensor_sha,
+                "file_sha256": shas[filename],
                 **layout,
                 "block_size": int(meta.budget.block_size),
                 "kept_blocks": kept_blocks,
@@ -1212,35 +1202,8 @@ def _save_sparse_snapshot(
             },
             "e_dyn": {"enabled": False},
         }
-        snap_sha = compute_snapshot_sha256(manifest_body)
-        manifest = dict(manifest_body, snapshot_sha256=snap_sha)
 
-        manifest_file = tmp_dir / "manifest.json"
-        manifest_file.write_text(
-            json.dumps(manifest, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
-            encoding="utf-8",
-        )
-        for p in (tensor_file, manifest_file):
-            with p.open("rb") as fh:
-                os.fsync(fh.fileno())
-
-        backup_dir: Optional[Path] = None
-        if out_path.exists():
-            backup_dir = Path(tempfile.mkdtemp(prefix=f".{out_path.name}.old.", dir=str(out_path.parent)))
-            os.rmdir(backup_dir)
-            os.rename(out_path, backup_dir)
-        try:
-            os.rename(tmp_dir, out_path)
-        except Exception:
-            if backup_dir is not None and backup_dir.exists() and not out_path.exists():
-                os.rename(backup_dir, out_path)
-            raise
-        if backup_dir is not None and backup_dir.exists():
-            shutil.rmtree(backup_dir, ignore_errors=True)
-        return manifest
-    except Exception:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
-        raise
+    return _atomic_write_snapshot(out_path, [(filename, tensors)], _build, fsync_files=True)
 
 
 def save_dsv41_memt_v2_snapshot(

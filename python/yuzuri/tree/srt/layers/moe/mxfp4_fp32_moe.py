@@ -123,118 +123,28 @@ def _mxfp4_moe_gemm_kernel(
 
 @triton.jit
 def _mxfp4_moe_gemv_kernel(
-    a_ptr, b_ptr, bs_ptr, c_ptr, ids_ptr, w_ptr, lut_ptr,
-    N, K,
-    stride_am, stride_be, stride_bn, stride_se, stride_sn, stride_cm,
-    A_DIV: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr,
-):
-    """One route (row r of the flattened [M, topk]) times one block of N outputs, fp32
-    FMAs on the CUDA cores (decode sizes). A route at weight 0 writes zeros and reads no
-    weights (KT_GPU_MASK_ZERO's masked routes)."""
-    r = tl.program_id(0).to(tl.int64)
-    pid_n = tl.program_id(1)
-    offs_n = pid_n * BN + tl.arange(0, BN)
-    n_ok = offs_n < N
-    wt = tl.load(w_ptr + r)
-    acc = tl.zeros((BN,), dtype=tl.float32)
-    if wt != 0.0:
-        e = tl.load(ids_ptr + r).to(tl.int64)
-        a_row = a_ptr + (r // A_DIV) * stride_am
-        b_base = b_ptr + e * stride_be + offs_n.to(tl.int64)[:, None] * stride_bn
-        s_base = bs_ptr + e * stride_se + offs_n.to(tl.int64)[:, None] * stride_sn
-        acc2 = tl.zeros((BN, BK // 32), dtype=tl.float32)
-        for k0 in range(0, K, BK):
-            offs_k = k0 + tl.arange(0, BK)
-            a = tl.load(a_row + offs_k, mask=offs_k < K, other=0.0).to(tl.float32)
-            kb = (k0 // 2 + tl.arange(0, BK // 2))[None, :]
-            ks = (k0 // 32 + tl.arange(0, BK // 32))[None, :]
-            packed = tl.load(b_base + kb, mask=n_ok[:, None] & (kb < K // 2), other=0)
-            packed = packed.to(tl.int32) & 0xFF
-            lo, hi = _e2m1_pair(lut_ptr, packed)
-            w = tl.interleave(lo, hi)
-            sc = tl.load(s_base + ks, mask=n_ok[:, None] & (ks < K // 32), other=127)
-            sc = _e8m0(sc.to(tl.int32) & 0xFF)
-            acc2 += tl.sum(tl.reshape(w * a[None, :], (BN, BK // 32, 32)), axis=2) * sc
-        acc = tl.sum(acc2, axis=1)
-    tl.store(c_ptr + r * stride_cm + offs_n, acc, mask=n_ok)
-
-
-@triton.jit
-def _mxfp4_moe_gemv_gate_up_kernel(
-    a_ptr, b_ptr, bs_ptr, h_ptr, ids_ptr, w_ptr, lut_ptr,
-    I, K, limit,
-    stride_am, stride_be, stride_bn, stride_se, stride_sn, stride_hm,
-    A_DIV: tl.constexpr, HAS_LIMIT: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr,
-):
-    """The first GEMV for one route with the SwiGLU fused: BN gate rows and the same BN
-    up rows (I further down w13), both accumulated in fp32, then silu(gate) * up stored
-    in fp32. Weight-0 routes store zeros and read nothing."""
-    r = tl.program_id(0).to(tl.int64)
-    pid_n = tl.program_id(1)
-    offs_n = pid_n * BN + tl.arange(0, BN)
-    n_ok = offs_n < I
-    wt = tl.load(w_ptr + r)
-    hv = tl.zeros((BN,), dtype=tl.float32)
-    if wt != 0.0:
-        e = tl.load(ids_ptr + r).to(tl.int64)
-        a_row = a_ptr + (r // A_DIV) * stride_am
-        rows_g = offs_n.to(tl.int64)[:, None]
-        rows_u = rows_g + I
-        bg = b_ptr + e * stride_be + rows_g * stride_bn
-        bu = b_ptr + e * stride_be + rows_u * stride_bn
-        sg = bs_ptr + e * stride_se + rows_g * stride_sn
-        su = bs_ptr + e * stride_se + rows_u * stride_sn
-        acc_g = tl.zeros((BN, BK // 32), dtype=tl.float32)
-        acc_u = tl.zeros((BN, BK // 32), dtype=tl.float32)
-        for k0 in range(0, K, BK):
-            # K need not be a multiple of BK (a TP rank's intermediate: 1152 for V4.1 at TP2)
-            offs_k = k0 + tl.arange(0, BK)
-            a = tl.load(a_row + offs_k, mask=offs_k < K, other=0.0).to(tl.float32)[None, :]
-            kb = (k0 // 2 + tl.arange(0, BK // 2))[None, :]
-            ks = (k0 // 32 + tl.arange(0, BK // 32))[None, :]
-            mb = n_ok[:, None] & (kb < K // 2)
-            msk = n_ok[:, None] & (ks < K // 32)
-            pg = tl.load(bg + kb, mask=mb, other=0).to(tl.int32) & 0xFF
-            pu = tl.load(bu + kb, mask=mb, other=0).to(tl.int32) & 0xFF
-            cg = _e8m0(tl.load(sg + ks, mask=msk, other=127).to(tl.int32) & 0xFF)
-            cu = _e8m0(tl.load(su + ks, mask=msk, other=127).to(tl.int32) & 0xFF)
-            glo, ghi = _e2m1_pair(lut_ptr, pg)
-            ulo, uhi = _e2m1_pair(lut_ptr, pu)
-            pg_ = tl.reshape(tl.interleave(glo, ghi) * a, (BN, BK // 32, 32))
-            pu_ = tl.reshape(tl.interleave(ulo, uhi) * a, (BN, BK // 32, 32))
-            acc_g += tl.sum(pg_, axis=2) * cg
-            acc_u += tl.sum(pu_, axis=2) * cu
-        g = tl.sum(acc_g, axis=1)
-        u = tl.sum(acc_u, axis=1)
-        if HAS_LIMIT:
-            g = tl.minimum(g, limit)
-            u = tl.minimum(tl.maximum(u, -limit), limit)
-        hv = g / (1.0 + tl.exp(-g)) * u
-    tl.store(h_ptr + r * stride_hm + offs_n, hv, mask=n_ok)
-
-
-@triton.jit
-def _mxfp4_moe_gemv2_kernel(
     a_ptr, b_ptr, bs_ptr, c_ptr, ids_ptr, w_ptr, ids2_ptr, w2_ptr, delta_b, delta_s, lut_ptr,
     N, K,
     stride_am, stride_be, stride_bn, stride_se, stride_sn, stride_cm,
-    A_DIV: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr,
+    A_DIV: tl.constexpr, TWO_BANKS: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr,
 ):
-    """_mxfp4_moe_gemv_kernel over two banks of experts of one shape in one launch: a route
-    is in the second bank (delta_b / delta_s bytes after the first one's weights / scales)
-    when its second weight is not 0, in the first when its first is not, else it is skipped."""
+    """Per-route GEMV over 1 or 2 expert banks (TWO_BANKS=True adds delta_b/delta_s for bank 2)."""
     r = tl.program_id(0).to(tl.int64)
     pid_n = tl.program_id(1)
     offs_n = pid_n * BN + tl.arange(0, BN)
     n_ok = offs_n < N
     wt1 = tl.load(w_ptr + r)
-    wt2 = tl.load(w2_ptr + r)
+    wt2 = tl.load(w2_ptr + r) if TWO_BANKS else 0.0
     acc = tl.zeros((BN,), dtype=tl.float32)
     if (wt1 != 0.0) | (wt2 != 0.0):
-        second = wt2 != 0.0
-        e = tl.where(second, tl.load(ids2_ptr + r).to(tl.int64), tl.load(ids_ptr + r).to(tl.int64))
-        ob = tl.where(second, delta_b, 0).to(tl.int64)
-        os_ = tl.where(second, delta_s, 0).to(tl.int64)
+        if TWO_BANKS:
+            second = wt2 != 0.0
+            e = tl.where(second, tl.load(ids2_ptr + r).to(tl.int64), tl.load(ids_ptr + r).to(tl.int64))
+            ob = tl.where(second, delta_b, 0).to(tl.int64)
+            os_ = tl.where(second, delta_s, 0).to(tl.int64)
+        else:
+            e = tl.load(ids_ptr + r).to(tl.int64)
+            ob, os_ = 0, 0
         a_row = a_ptr + (r // A_DIV) * stride_am
         b_base = b_ptr + (e * stride_be + ob) + offs_n.to(tl.int64)[:, None] * stride_bn
         s_base = bs_ptr + (e * stride_se + os_) + offs_n.to(tl.int64)[:, None] * stride_sn
@@ -244,37 +154,38 @@ def _mxfp4_moe_gemv2_kernel(
             a = tl.load(a_row + offs_k, mask=offs_k < K, other=0.0).to(tl.float32)
             kb = (k0 // 2 + tl.arange(0, BK // 2))[None, :]
             ks = (k0 // 32 + tl.arange(0, BK // 32))[None, :]
-            packed = tl.load(b_base + kb, mask=n_ok[:, None] & (kb < K // 2), other=0)
-            packed = packed.to(tl.int32) & 0xFF
+            packed = tl.load(b_base + kb, mask=n_ok[:, None] & (kb < K // 2), other=0).to(tl.int32) & 0xFF
             lo, hi = _e2m1_pair(lut_ptr, packed)
-            w = tl.interleave(lo, hi)
-            sc = tl.load(s_base + ks, mask=n_ok[:, None] & (ks < K // 32), other=127)
-            sc = _e8m0(sc.to(tl.int32) & 0xFF)
-            acc2 += tl.sum(tl.reshape(w * a[None, :], (BN, BK // 32, 32)), axis=2) * sc
+            sc = _e8m0(tl.load(s_base + ks, mask=n_ok[:, None] & (ks < K // 32), other=127).to(tl.int32) & 0xFF)
+            acc2 += tl.sum(tl.reshape(tl.interleave(lo, hi) * a[None, :], (BN, BK // 32, 32)), axis=2) * sc
         acc = tl.sum(acc2, axis=1)
     tl.store(c_ptr + r * stride_cm + offs_n, acc, mask=n_ok)
 
 
 @triton.jit
-def _mxfp4_moe_gemv_gate_up2_kernel(
+def _mxfp4_moe_gemv_gate_up_kernel(
     a_ptr, b_ptr, bs_ptr, h_ptr, ids_ptr, w_ptr, ids2_ptr, w2_ptr, delta_b, delta_s, lut_ptr,
     I, K, limit,
     stride_am, stride_be, stride_bn, stride_se, stride_sn, stride_hm,
-    A_DIV: tl.constexpr, HAS_LIMIT: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr,
+    A_DIV: tl.constexpr, HAS_LIMIT: tl.constexpr, TWO_BANKS: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr,
 ):
-    """_mxfp4_moe_gemv_gate_up_kernel over two banks (see _mxfp4_moe_gemv2_kernel)."""
+    """Fused gate+up SwiGLU GEMV over 1 or 2 expert banks."""
     r = tl.program_id(0).to(tl.int64)
     pid_n = tl.program_id(1)
     offs_n = pid_n * BN + tl.arange(0, BN)
     n_ok = offs_n < I
     wt1 = tl.load(w_ptr + r)
-    wt2 = tl.load(w2_ptr + r)
+    wt2 = tl.load(w2_ptr + r) if TWO_BANKS else 0.0
     hv = tl.zeros((BN,), dtype=tl.float32)
     if (wt1 != 0.0) | (wt2 != 0.0):
-        second = wt2 != 0.0
-        e = tl.where(second, tl.load(ids2_ptr + r).to(tl.int64), tl.load(ids_ptr + r).to(tl.int64))
-        ob = tl.where(second, delta_b, 0).to(tl.int64)
-        os_ = tl.where(second, delta_s, 0).to(tl.int64)
+        if TWO_BANKS:
+            second = wt2 != 0.0
+            e = tl.where(second, tl.load(ids2_ptr + r).to(tl.int64), tl.load(ids_ptr + r).to(tl.int64))
+            ob = tl.where(second, delta_b, 0).to(tl.int64)
+            os_ = tl.where(second, delta_s, 0).to(tl.int64)
+        else:
+            e = tl.load(ids_ptr + r).to(tl.int64)
+            ob, os_ = 0, 0
         a_row = a_ptr + (r // A_DIV) * stride_am
         rows_g = offs_n.to(tl.int64)[:, None]
         rows_u = rows_g + I
@@ -297,12 +208,9 @@ def _mxfp4_moe_gemv_gate_up2_kernel(
             cu = _e8m0(tl.load(su + ks, mask=msk, other=127).to(tl.int32) & 0xFF)
             glo, ghi = _e2m1_pair(lut_ptr, pg)
             ulo, uhi = _e2m1_pair(lut_ptr, pu)
-            pg_ = tl.reshape(tl.interleave(glo, ghi) * a, (BN, BK // 32, 32))
-            pu_ = tl.reshape(tl.interleave(ulo, uhi) * a, (BN, BK // 32, 32))
-            acc_g += tl.sum(pg_, axis=2) * cg
-            acc_u += tl.sum(pu_, axis=2) * cu
-        g = tl.sum(acc_g, axis=1)
-        u = tl.sum(acc_u, axis=1)
+            acc_g += tl.sum(tl.reshape(tl.interleave(glo, ghi) * a, (BN, BK // 32, 32)), axis=2) * cg
+            acc_u += tl.sum(tl.reshape(tl.interleave(ulo, uhi) * a, (BN, BK // 32, 32)), axis=2) * cu
+        g, u = tl.sum(acc_g, axis=1), tl.sum(acc_u, axis=1)
         if HAS_LIMIT:
             g = tl.minimum(g, limit)
             u = tl.minimum(tl.maximum(u, -limit), limit)
@@ -429,13 +337,13 @@ def _mxfp4_fp32_moe(hidden_states, w13, w13_scale, w2, w2_scale, topk_weights, t
         bn, bk = GEMV_BN, GEMV_BK
         lut = _e2m1_pair_lut(dev)
         _mxfp4_moe_gemv_gate_up_kernel[(num_valid, triton.cdiv(I, bn))](
-            hidden_states, w13, s13, h, ids, wts, lut, I, H, lim,
+            hidden_states, w13, s13, h, ids, wts, ids, wts, 0, 0, lut, I, H, lim,
             hidden_states.stride(0), w13.stride(0), w13.stride(1), s13.stride(0), s13.stride(1), h.stride(0),
-            A_DIV=topk, HAS_LIMIT=lim > 0, BN=bn, BK=bk, num_warps=GEMV_WARPS)
+            A_DIV=topk, HAS_LIMIT=lim > 0, TWO_BANKS=False, BN=bn, BK=bk, num_warps=GEMV_WARPS)
         _mxfp4_moe_gemv_kernel[(num_valid, triton.cdiv(H, bn))](
-            h, w2, s2, y, ids, wts, lut, H, I,
+            h, w2, s2, y, ids, wts, ids, wts, 0, 0, lut, H, I,
             h.stride(0), w2.stride(0), w2.stride(1), s2.stride(0), s2.stride(1), y.stride(0),
-            A_DIV=1, BN=bn, BK=bk, num_warps=GEMV_WARPS)
+            A_DIV=1, TWO_BANKS=False, BN=bn, BK=bk, num_warps=GEMV_WARPS)
     else:
         # only the routes with a weight (KT_GPU_MASK_ZERO sends a prefill chunk's CPU
         # routes, most of them, to expert 0 at weight 0): compacted, one route a row
@@ -524,15 +432,15 @@ def mxfp4_fp32_moe_two(hidden_states, a, b, weights_a, ids_a, weights_b, ids_b, 
     ib, wb = ids_b.reshape(-1).contiguous(), weights_b.reshape(-1).contiguous()
     bn, bk = GEMV_BN, GEMV_BK
     lut = _e2m1_pair_lut(dev)
-    _mxfp4_moe_gemv_gate_up2_kernel[(R, triton.cdiv(I, bn))](
+    _mxfp4_moe_gemv_gate_up_kernel[(R, triton.cdiv(I, bn))](
         hidden_states, w13, s13, h, ia, wa, ib, wb,
         w13b.data_ptr() - w13.data_ptr(), s13b.data_ptr() - s13.data_ptr(), lut, I, H, lim,
         hidden_states.stride(0), w13.stride(0), w13.stride(1), s13.stride(0), s13.stride(1), h.stride(0),
-        A_DIV=topk, HAS_LIMIT=lim > 0, BN=bn, BK=bk, num_warps=GEMV_WARPS)
-    _mxfp4_moe_gemv2_kernel[(R, triton.cdiv(H, bn))](
+        A_DIV=topk, HAS_LIMIT=lim > 0, TWO_BANKS=True, BN=bn, BK=bk, num_warps=GEMV_WARPS)
+    _mxfp4_moe_gemv_kernel[(R, triton.cdiv(H, bn))](
         h, w2, s2, y, ia, wa, ib, wb, w2b.data_ptr() - w2.data_ptr(), s2b.data_ptr() - s2.data_ptr(), lut, H, I,
         h.stride(0), w2.stride(0), w2.stride(1), s2.stride(0), s2.stride(1), y.stride(0),
-        A_DIV=1, BN=bn, BK=bk, num_warps=GEMV_WARPS)
+        A_DIV=1, TWO_BANKS=True, BN=bn, BK=bk, num_warps=GEMV_WARPS)
     out = torch.empty((M, H), dtype=hidden_states.dtype, device=dev)
     _topk_wsum2_kernel[(M, triton.cdiv(H, 1024))](
         y, weights_a.contiguous(), weights_b.contiguous(), out, H, TOPK=topk, BLOCK=1024)

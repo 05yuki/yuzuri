@@ -751,43 +751,24 @@ KTStreamPrefillGGUFBank._graph_inputs = KTStreamPrefillGGUFNVMe._graph_inputs
 KTStreamPrefillGGUFBank._graph_for = KTStreamPrefillGGUFNVMe._graph_for
 EDITION = os.environ.get("KT_GGUF_STREAM_SOURCE", "nvme")
 _CLASS = KTStreamPrefillGGUFBank if EDITION == "bank" else KTStreamPrefillGGUFNVMe
-_instance = None
-_failed = False
+_holder = P.engine.StreamHolder(
+    _CLASS, _log, threshold_mod=P.kt_stream_threshold,
+    after_early=lambda inst, _t0: inst.build_all_banks() if EDITION == "bank" else None,
+    rank_fn=get_tensor_model_parallel_rank,
+)
 
 
 def stream_prefill_init_early(method, layer) -> None:
-    global _instance, _failed
-    if not P.EARLY_INIT or P.STREAM_THRESHOLD <= 0 or _failed or _instance is not None:
-        return
-    try:
-        _instance = _CLASS(method, layer)
-        if EDITION == "bank":
-            _instance.build_all_banks()
-    except Exception:
-        _failed = True
-        _log("early init failed:\n" + traceback.format_exc())
-        raise
+    _holder.init_early(method, layer, enabled=P.EARLY_INIT)
 
 
-def stream_prefill_for(method, layer, num_tokens: int):
-    global _instance, _failed
-    if P.STREAM_THRESHOLD <= 0 or _failed:
-        return None
-    if _instance is not None and getattr(_instance, "_calls_logged", 120) < 120:
-        # the first calls' order and widths, to see how a prefill walks the layers (KT_GPU_STREAM_TIMING)
-        _instance._calls_logged += 1
+def _log_nvme_call(inst, method, num_tokens):
+    if inst is not None and getattr(inst, "_calls_logged", 120) < 120:
+        inst._calls_logged += 1
         if P.TIMING:
             _log(f"call layer {method.kt_config.layer_idx} rows {num_tokens}"
                  f"{'' if num_tokens >= P.kt_stream_threshold.get() else ' (below the threshold, CPU)'}")
-    if num_tokens < P.kt_stream_threshold.get() or torch.cuda.is_current_stream_capturing():
-        return None
-    if _instance is None:
-        _log(f"rank {get_tensor_model_parallel_rank()}: first qualifying call, layer {method.kt_config.layer_idx}, "
-             f"tokens={num_tokens}")
-        try:
-            _instance = _CLASS(method, layer)
-        except Exception:
-            _failed = True
-            _log("init failed:\n" + traceback.format_exc())
-            raise
-    return _instance
+
+
+def stream_prefill_for(method, layer, num_tokens: int):
+    return _holder.get(method, layer, num_tokens, before_check=_log_nvme_call)
