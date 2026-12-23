@@ -499,15 +499,16 @@ def _rows_now(index: int, loc, seq: int = 0) -> None:
     # When concurrent long prefills exhaust the window's free headroom while standing hot slots still
     # hold spare VRAM (hot_stays), borrow just enough slots from the hot lend (bounded by decode's
     # closing room so end_window always fits) instead of spilling this extend's KV rows to host memory.
-    # Every rank must enter the all_reduce unconditionally (a rank whose card holds more prefix tokens
-    # may have cost == 0 while its peer needs slots, which would deadlock if guarded by got < cost).
+    # Every rank must enter both _over_ranks and shrink() unconditionally even when its own lent_slots
+    # is 0 (ranks can hold different slot counts; skipping either collective when one rank drains to 0
+    # mis-pairs the next _over_ranks in _hot_topup or deadlocks inside shrink()'s _union all_reduce).
     if _kl is not None and _kl.STATE.get("hot_stays"):
         try:
             from sglang.srt.layers.moe import kt_kv_hot_lend as _h
 
-            if _h.LAYERS and _h.STATE.get("lent_slots"):
+            if _h.LAYERS:
                 lent = int(_h.STATE.get("lent_slots", 0) or 0)
-                if got + usable < cost:
+                if lent > 0 and got + usable < cost:
                     short = (cost - got) - usable
                     pf_delta = _kl.STATE.get("pf_delta")
                     if pf_delta is not None:
@@ -523,7 +524,7 @@ def _rows_now(index: int, loc, seq: int = 0) -> None:
                     n_slots = 0
                 if _h._world() > 1:
                     n_slots = _h._over_ranks([n_slots], torch.distributed.ReduceOp.MAX)[0]
-                n_slots = min(lent, int(n_slots))
+                n_slots = int(n_slots)
                 if n_slots > 0:
                     freed = _h.shrink(0, "a window's rows", slots=n_slots, keep=True)
                     _kl.STATE["pf_free"] = int(_kl.STATE.get("pf_free", 0) or 0) + freed

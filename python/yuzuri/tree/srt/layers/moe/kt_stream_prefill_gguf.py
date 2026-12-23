@@ -55,6 +55,7 @@ from yuzuri.tree.srt.layers.moe._kt_common import (
     align64 as _align64,
     make_logger as _make_logger,
     next_power_of_2,
+    start_stack_dumper as _start_stack_dumper_impl,
     stream_group_graph,
 )
 
@@ -468,12 +469,14 @@ class KTStreamPrefillGGUF:
 
 
 def _after_early(inst, t0):
+    _start_stack_dumper_impl(_log, get_tensor_model_parallel_rank)
     inst.build_all_banks()
     _log(f"rank {inst.rank}: GGUF streamer built at load time in {time.time() - t0:.0f} s")
 
 
 _holder = engine.StreamHolder(
     KTStreamPrefillGGUF, _log, threshold_mod=kt_stream_threshold,
+    after_init=lambda _inst: _start_stack_dumper_impl(_log, get_tensor_model_parallel_rank),
     after_early=_after_early, rank_fn=get_tensor_model_parallel_rank,
 )
 

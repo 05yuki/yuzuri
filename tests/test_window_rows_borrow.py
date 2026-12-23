@@ -240,6 +240,61 @@ class WindowRowsBorrowTests(unittest.TestCase):
         self.assertEqual(all_reduce_calls, [[0]])
         self.assertEqual(shrink_calls, [("a window's rows", 20, True)])
 
+    def test_tp2_zero_lent_slots_rank_still_participates_in_all_reduce_and_shrink(self):
+        # Reproduces fngguf TP=2 131K hang: rank 0 drained lent_slots to 0 while rank 1 still holds
+        # lent slots and requests a shrink; rank 0 must enter both _over_ranks and shrink() so the
+        # next collective (_hot_topup) and shrink()'s internal _over_ranks/_union never mis-pair.
+        mod, fake_torch = _load_vmm()
+        t = _FakeTensor(ptr=1234, dev_idx=0)
+        mod.HOST_MADE = [t]
+        mod.SPOTS = {}
+        mod.FLIGHT = {"pool": None, "top": {}, "plan": None, "ahead": 0, "now": -1, "idle": 0}
+        mod._card_tokens = lambda idx: 8191
+        mod._spot_covered = lambda idx, loc: False
+        mod._spot_able = lambda tensor: True
+        mod._flight_refresh = lambda idx: None
+        mod._flight_locs = lambda: None
+        mod._spots_out = lambda idx, gen: 0
+        mod._spot_want = lambda idx, loc, gen: [(t, [0], 320 * M)]
+        mod._room_now = lambda idx: 0
+        mod._spot_place = lambda *a, **kw: 0
+
+        all_reduce_calls = []
+        shrink_calls = []
+        hot_state = {"lent_slots": 0, "standing": 0}
+        fake_hot = types.SimpleNamespace(
+            LAYERS=[object()],
+            STATE=hot_state,
+            standing_bytes=lambda: 0,
+            slots_for=lambda b: 80,
+            _world=lambda: 2,
+            _over_ranks=lambda v, op: (all_reduce_calls.append(list(v)), [80])[1],
+            shrink=lambda idx, why, slots=0, keep=False: (shrink_calls.append((why, slots, keep)), 0)[1],
+        )
+        fake_lend = types.SimpleNamespace(
+            STATE={"phase": "prefill", "hot_stays": True, "pf_abase": 0, "pf_free": 0, "pf_delta": 0, "rows_in_window": 0}
+        )
+        fake_moe = types.ModuleType("sglang.srt.layers.moe")
+        fake_moe.kt_lend = fake_lend
+        fake_moe.kt_prefill_plan = types.SimpleNamespace(cost=lambda rows, seq: 0)
+        fake_moe.kt_kv_hot_lend = fake_hot
+        fake_ps = types.ModuleType("sglang.srt.distributed.parallel_state")
+        fake_ps.get_tp_group = lambda: types.SimpleNamespace(world_size=2, cpu_group="cpu")
+        fake_torch.tensor = lambda x, **kw: _FakeScalar([1])
+        stubs = {
+            "torch": fake_torch,
+            "sglang": types.ModuleType("sglang"),
+            "sglang.srt": types.ModuleType("sglang.srt"),
+            "sglang.srt.layers": types.ModuleType("sglang.srt.layers"),
+            "sglang.srt.layers.moe": fake_moe,
+            "sglang.srt.distributed": types.ModuleType("sglang.srt.distributed"),
+            "sglang.srt.distributed.parallel_state": fake_ps,
+        }
+        with mock.patch.dict(sys.modules, stubs):
+            mod._rows_now(0, _FakeLoc([10000, 114624]), seq=114624)
+        self.assertEqual(all_reduce_calls, [[0]])
+        self.assertEqual(shrink_calls, [("a window's rows", 80, True)])
+
 
 if __name__ == "__main__":
     unittest.main()

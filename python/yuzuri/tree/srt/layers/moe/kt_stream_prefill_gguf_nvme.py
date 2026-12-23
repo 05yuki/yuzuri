@@ -751,9 +751,16 @@ KTStreamPrefillGGUFBank._graph_inputs = KTStreamPrefillGGUFNVMe._graph_inputs
 KTStreamPrefillGGUFBank._graph_for = KTStreamPrefillGGUFNVMe._graph_for
 EDITION = os.environ.get("KT_GGUF_STREAM_SOURCE", "nvme")
 _CLASS = KTStreamPrefillGGUFBank if EDITION == "bank" else KTStreamPrefillGGUFNVMe
+def _nvme_after_early(inst, _t0):
+    P._start_stack_dumper_impl(_log, get_tensor_model_parallel_rank)
+    if EDITION == "bank":
+        inst.build_all_banks()
+
+
 _holder = P.engine.StreamHolder(
     _CLASS, _log, threshold_mod=P.kt_stream_threshold,
-    after_early=lambda inst, _t0: inst.build_all_banks() if EDITION == "bank" else None,
+    after_init=lambda _inst: P._start_stack_dumper_impl(_log, get_tensor_model_parallel_rank),
+    after_early=_nvme_after_early,
     rank_fn=get_tensor_model_parallel_rank,
 )
 
