@@ -387,8 +387,7 @@ class KTStreamPrefillGGUF:
                     self._graphs.clear()
                     self._graph_use.clear()
                     self._own_gin = own = None
-                with _scratch_region():
-                    own = engine.alloc_graph_inputs(T, self.K, physical_ids.shape[1], self.device, per_chunk=False)
+                own = engine.alloc_graph_inputs(T, self.K, physical_ids.shape[1], self.device, per_chunk=False)
                 self._own_gin, self._own_T = own, T
                 _log(f"rank{self.rank} graph inputs for {T} rows: "
                      f"{sum(v.numel() * v.element_size() for v in own.values()) >> 20} MiB in the lend scratch")
