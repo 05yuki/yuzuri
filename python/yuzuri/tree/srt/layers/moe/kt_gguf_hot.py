@@ -73,6 +73,7 @@ from sglang.srt.layers.quantization.base_config import FusedMoEMethodBase
 
 GGML_Q8_0 = 8
 GGML_MXFP4 = 39
+GGML_Q1_0 = 41
 GGML_Q2_0 = 42
 BLOCK_INFO = {}  # ggml type -> (block elements, block bytes), dynamically populated from gguf
 try:
@@ -84,7 +85,7 @@ except Exception:
 BLOCK_INFO.update({
     8: (32, 34), 10: (256, 84), 11: (256, 110), 12: (256, 144), 13: (256, 176), 14: (256, 210),
     16: (256, 66), 19: (256, 50), 20: (32, 18), 21: (256, 110), 22: (256, 82), 23: (256, 136),
-    18: (256, 98), 39: (32, 17), 42: (64, 18), 17: (256, 74), 29: (256, 56),
+    18: (256, 98), 39: (32, 17), 41: (128, 18), 42: (64, 18), 17: (256, 74), 29: (256, 56),
 })
 MMVQ_TYPES = {2, 3, 6, 7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 18, 19, 20, 21, 22, 23, 29, 30, 39}
 
@@ -200,7 +201,7 @@ class KTGGUFHotExpertsMethod(FusedMoEMethodBase):
         else:
             self.type2 = self.types[2]
         for t in (self.type13, self.type2):
-            if t not in MMVQ_TYPES and not (t == GGML_Q2_0 and self.q2_native):
+            if t not in MMVQ_TYPES and t != GGML_Q1_0 and not (t == GGML_Q2_0 and self.q2_native):
                 raise RuntimeError(f"layer {kt_config.layer_idx}: ggml type {t} has no MMVQ MoE kernel")
         self.moe_runner_config = None
 
@@ -379,7 +380,7 @@ class KTGGUFHotExpertsMethod(FusedMoEMethodBase):
             h = _multi.moe_a8_vec_routes(x, W13, ids, top_k, self.type13, 2 * self.N, T, tbl)
             h = silu_and_mul(h)
             out = _multi.moe_a8_vec_routes(h, W2, ids, 1, self.type2, self.K, T * top_k, tbl)
-        elif any(t in (GGML_Q2_0, GGML_MXFP4) for t in (self.type13, self.type2)):
+        elif any(t in (GGML_Q1_0, GGML_Q2_0, GGML_MXFP4) for t in (self.type13, self.type2)):
             # sgl-kernel has no Q2_0 kernel: the window kernel, 4 tokens at a time
             # (an expert holds at most 4 routes of a window because the router's
             # top-k ids are distinct within a token)

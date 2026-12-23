@@ -39,17 +39,18 @@ def architecture(path: str) -> str:
     files = sorted(glob.glob(os.path.join(path, "*.gguf"))) if os.path.isdir(path) else [path]
     if not files:
         raise FileNotFoundError(f"KT_GGUF_DENSE: no .gguf file in {path}")
-    with open(files[0], "rb") as f:
-        magic, _version, _tensors, n_kv = struct.unpack("<4sIQQ", f.read(24))
-        if magic != b"GGUF":
-            raise ValueError(f"KT_GGUF_DENSE: {files[0]} is not a GGUF file")
-        for _ in range(n_kv):
-            key = f.read(struct.unpack("<Q", f.read(8))[0]).decode("utf-8")
-            (vtype,) = struct.unpack("<I", f.read(4))
-            if key == "general.architecture" and vtype == 8:
-                return f.read(struct.unpack("<Q", f.read(8))[0]).decode("utf-8")
-            _skip(f, vtype)
-    raise ValueError(f"KT_GGUF_DENSE: {files[0]} has no general.architecture")
+    for fp in files:
+        with open(fp, "rb") as f:
+            magic, _version, _tensors, n_kv = struct.unpack("<4sIQQ", f.read(24))
+            if magic != b"GGUF":
+                raise ValueError(f"KT_GGUF_DENSE: {fp} is not a GGUF file")
+            for _ in range(n_kv):
+                key = f.read(struct.unpack("<Q", f.read(8))[0]).decode("utf-8")
+                (vtype,) = struct.unpack("<I", f.read(4))
+                if key == "general.architecture" and vtype == 8:
+                    return f.read(struct.unpack("<Q", f.read(8))[0]).decode("utf-8")
+                _skip(f, vtype)
+    raise ValueError(f"KT_GGUF_DENSE: {files[0]} (and {len(files) - 1} other .gguf files) has no general.architecture")
 
 
 def mappers() -> dict:

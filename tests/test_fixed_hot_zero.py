@@ -391,6 +391,14 @@ class TestFixedHotZero(unittest.TestCase):
         pl_src = open(pl_path).read()
         self.assertIn('_pin_mode != "bounce"', pl_src)
 
+    def test_ple_spill_runs_after_numa_spread(self):
+        """Multi-socket hosts should spread experts + PLE across NUMA nodes before spilling PLE to NVMe."""
+        pl_path = os.path.join(os.path.dirname(__file__), "..", "tools", "plan-launch.py")
+        pl_src = open(pl_path).read()
+        numa_idx = pl_src.index("inter = int(c.get(\"moe_intermediate_size\") or 0)")
+        ple_idx = pl_src.index("auto_ple_file = False")
+        self.assertLess(numa_idx, ple_idx)
+
 
 if __name__ == "__main__":
     unittest.main()

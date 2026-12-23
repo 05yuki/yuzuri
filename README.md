@@ -28,6 +28,7 @@ We measured NemoChonk-Nano-95B-A7B-Preview (95.2B-A7B) with dynamic KV-lent hot 
 | Gemma 4 26B-A4B | bf16 (p12+P12B) | 262,144 | 115.6 | 5,693 | 2,530 | 42.5 |
 | GLM-5.3-Flash | NVFP4, FP8 dense | 1,048,576 | 24.6 | 2,106 | 1,612 | 24.8 |
 | NemoChonk-Nano-95B-A7B-Preview | MXFP4 (non-gated), MXFP8/bf16 dense (p12) | 1,048,576 | 115.0 | 4,126 | 4,102 | 85.5 |
+| DeepSeek-V4.1-Flash-1214 | GGUF IQ1_S (Q1_0 + IQ1_S, Engram IQ4_NL) | 1,048,576 | 93.7 | 3,460 | 3,636 | 60.4 |
 | NemoChonk-Flash-422B-A24B-Preview | MXFP4 (non-gated), bf16 dense (p12, bounce) | 1,048,576 | 23.6 | 912 | — | 23.4 |
 
 ### TP=1
@@ -40,6 +41,7 @@ We measured NemoChonk-Nano-95B-A7B-Preview (95.2B-A7B) with dynamic KV-lent hot 
 | Qwen3.8-Flash-Next | bf16 (p12+P12B) | 262,144 | 37.0 | 1,446 | 1,671 | 29.5 |
 | Gemma 4 26B-A4B | bf16 (p12+P12B) | 262,144 | 74.9 | 3,395 | 1,508 | 31.0 |
 | NemoChonk-Nano-95B-A7B-Preview | MXFP4 (non-gated), MXFP8/bf16 dense (p12) | 1,048,576 | 78.4 | 3,179 | 2,773 | 61.4 |
+| DeepSeek-V4.1-Flash-1214 | GGUF IQ1_S (Q1_0 + IQ1_S, Engram IQ4_NL) | 1,048,576 | 57.7 | 2,737 | 2,894 | 38.6 |
 
 ## Install and serve
 

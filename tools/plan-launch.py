@@ -209,23 +209,6 @@ def plan(host, model, a):
         need = node_need(ps)
         return {n: v - node_room(by_node[n]) for n, v in need.items() if n in by_node and v > node_room(by_node[n])}
 
-    # If experts + RAM-resident PLE table exceed the serving node(s), spill the PLE table to a
-    # direct safetensors NVMe pread (KT_PLE_NVME_DIRECT=1) when experts alone fit in RAM.
-    auto_ple_file = False
-    if table > 0 and e and short(pools):
-        saved_table = table
-        table = 0
-        ram_need = expert_ram
-        if not short(pools):
-            auto_ple_file = True
-            notes.append(
-                f"PLE table ({saved_table / GiB:.0f} GiB) spilled to file-backed NVMe mmap "
-                f"(--ple-offload-backend file) so experts ({expert_ram / GiB:.0f} GiB) fit in node RAM"
-            )
-        else:
-            table = saved_table
-            ram_need = expert_ram + table
-
     # If 2-copy GGUF RAM does not fit on the serving node(s), drop to 1-copy RAM + NVMe streamed prefill
     # before spilling to other nodes or falling back to KtExpertCache (4 KiB slabs + cold SSD decode misses).
     if a.gguf and e and short(pools):
@@ -274,6 +257,23 @@ def plan(host, model, a):
                          f"{own_rank / GiB:.0f} GiB a rank that is more than the ranks' nodes hold: CPU pools on nodes "
                          f"{[q['node'] for q in pools]}, "
                          + ", ".join(f"node {n} {need[n] / GiB:.0f} of {node_room(by_node[n]) / GiB:.0f} GiB" for n in sorted(need)))
+
+    # If experts + RAM-resident PLE table still exceed all usable nodes (e.g. 1-socket 256 GiB host),
+    # spill the PLE table to direct safetensors NVMe pread (KT_PLE_NVME_DIRECT=1) when experts alone fit.
+    auto_ple_file = False
+    if table > 0 and e and short(pools):
+        saved_table = table
+        table = 0
+        ram_need = expert_ram
+        if not short(pools):
+            auto_ple_file = True
+            notes.append(
+                f"PLE table ({saved_table / GiB:.0f} GiB) spilled to file-backed NVMe mmap "
+                f"(--ple-offload-backend file) so experts ({expert_ram / GiB:.0f} GiB) fit in node RAM"
+            )
+        else:
+            table = saved_table
+            ram_need = expert_ram + table
     # the memory this server may take: its usable nodes, under the cgroup's limit when there is one
     # less what is held there now and cannot be reclaimed (mem_held: the kernel's own, and another server's
     # arenas, pinned buffers and anonymous memory when this one starts beside it)

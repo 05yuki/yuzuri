@@ -31,6 +31,46 @@
 #include "ggml-common.h"
 #include "vecdotq.cuh"
 
+// Q1_0 (ggml type 41): 128 values a block, one fp16 scale, 1-bit codes,
+// value = bit ? +d : -d. 4 threads per block (QI1_0=4): each thread processes
+// 32 elements (4 bytes of qs) against one Q8_1 block.
+#define QK1_0 128
+#define QI1_0 4
+#define VDR_Q1_0_Q8_1_MMVQ 1
+typedef struct {
+  half d;
+  uint8_t qs[QK1_0 / 8];
+} block_q1_0;
+static_assert(sizeof(block_q1_0) == 18, "wrong q1_0 block size");
+
+static __device__ __forceinline__ float vec_dot_q1_0_q8_1(
+    const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1, const int& iqs) {
+  const block_q1_0* bq = (const block_q1_0*)vbq;
+  const uint8_t* q8 = bq->qs + iqs * 4;
+  const block_q8_1* y = bq8_1 + iqs;
+  const int* u = (const int*)y->qs;
+  int sumi = 0;
+#pragma unroll
+  for (int j = 0; j < 2; ++j) {
+    const int q = (int)q8[j * 2] | ((int)q8[j * 2 + 1] << 8);
+    const int n0 = __byte_perm(0x11100100, 0x11100100, q >> 0);
+    const int n1 = __byte_perm(0x11100100, 0x11100100, q >> 2);
+    const int s0 = __byte_perm(0x01FF, 0x01FF, n0 >> 0);
+    const int s1 = __byte_perm(0x01FF, 0x01FF, n1 >> 0);
+    const int s2 = __byte_perm(0x01FF, 0x01FF, n0 >> 16);
+    const int s3 = __byte_perm(0x01FF, 0x01FF, n1 >> 16);
+    const int v0 = __byte_perm(s0, s1, 0x5410);
+    const int v1 = __byte_perm(s0, s1, 0x7632);
+    const int v2 = __byte_perm(s2, s3, 0x5410);
+    const int v3 = __byte_perm(s2, s3, 0x7632);
+    sumi = __dp4a(v0, u[j * 4 + 0], sumi);
+    sumi = __dp4a(v1, u[j * 4 + 1], sumi);
+    sumi = __dp4a(v2, u[j * 4 + 2], sumi);
+    sumi = __dp4a(v3, u[j * 4 + 3], sumi);
+  }
+  return __half2float(bq->d) * __low2float(y->ds) * (float)sumi;
+}
+
 // Q2_0 (ggml type 42): 64 values a block, one fp16 scale, 2-bit codes, value =
 // code - 1. Byte b of qs holds elements 4b..4b+3 (code s at bits 2s). One
 // thread takes 4 bytes (16 elements) against half a q8_1 block. The -1 is
@@ -324,6 +364,25 @@ static void moe_vec_q8_0_q8_1_cuda(
   const dim3 block_nums(block_num_y, 1, tokens * top_k);
   const dim3 block_dims(WARP_SIZE, GGML_CUDA_MMV_Y, 1);
   moe_vec_q<scalar_t, QK8_0, QI8_0, block_q8_0, VDR_Q8_0_Q8_1_MMVQ, vec_dot_q8_0_q8_1>
+      <<<block_nums, block_dims, 0, stream>>>(vx, vy, dst, topk_ids, top_k, ncols, nrows, token_stride);
+}
+
+template <typename scalar_t>
+static void moe_vec_q1_0_q8_1_cuda(
+    const void* vx,
+    const void* vy,
+    scalar_t* dst,
+    const int* topk_ids,
+    const int top_k,
+    const int tokens,
+    const int ncols,
+    const int nrows,
+    const int token_stride,
+    cudaStream_t stream) {
+  const int block_num_y = (nrows + GGML_CUDA_MMV_Y * KT_RPW - 1) / (GGML_CUDA_MMV_Y * KT_RPW);
+  const dim3 block_nums(block_num_y, 1, tokens * top_k);
+  const dim3 block_dims(WARP_SIZE, GGML_CUDA_MMV_Y, 1);
+  moe_vec_q<scalar_t, QK1_0, QI1_0, block_q1_0, VDR_Q1_0_Q8_1_MMVQ, vec_dot_q1_0_q8_1>
       <<<block_nums, block_dims, 0, stream>>>(vx, vy, dst, topk_ids, top_k, ncols, nrows, token_stride);
 }
 
@@ -769,6 +828,19 @@ torch::Tensor kt_moe_a8_vec_multi(
             quant_X.stride(0),
             stream);
         break;
+      case 41:
+        moe_vec_q1_0_q8_1_cuda<scalar_t>(
+            (void*)W.data_ptr(),
+            (void*)quant_X.data_ptr(),
+            (scalar_t*)Y.data_ptr(),
+            (int*)topk_ids.data_ptr(),
+            top_k,
+            tokens,
+            col,
+            row,
+            quant_X.stride(0),
+            stream);
+        break;
       case 42:
         moe_vec_q2_0_q8_1_cuda<scalar_t>(
             (void*)W.data_ptr(),
@@ -1106,6 +1178,8 @@ static inline bool _kt_hybrid_dispatch_f32(
     case 23: moe_vec_iq4_xs_q8_1_cuda<float>(W, qX, Y, d_ids0, 1, 1, col, row, stride, stream); return true;
     case 29: moe_vec_iq1_m_q8_1_cuda<float>(W, qX, Y, d_ids0, 1, 1, col, row, stride, stream); return true;
     case 39: moe_vec_mxfp4_q8_1_cuda<float>(W, qX, Y, d_ids0, 1, 1, col, row, stride, stream); return true;
+    case 41: moe_vec_q1_0_q8_1_cuda<float>(W, qX, Y, d_ids0, 1, 1, col, row, stride, stream); return true;
+    case 42: moe_vec_q2_0_q8_1_cuda<float>(W, qX, Y, d_ids0, 1, 1, col, row, stride, stream); return true;
     default: return false;
   }
 }

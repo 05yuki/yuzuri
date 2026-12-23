@@ -302,8 +302,8 @@ def build(config_dir, experts_dir=None, gguf=None, tp=2):
     if method == "LLAMAFILE" and gguf:
         import glob as _glob
         import modelprobe as _mp
-        # GGML types compiled into kt_gguf_moe_mmq: Q8_0(8), Q5_K(13), IQ2_XXS(16), IQ2_XS(17), IQ1_S(19), IQ1_M(29), MXFP4(39), Q2_0(42)
-        mmq_ok_ids = {8, 13, 16, 17, 19, 29, 39, 42}
+        # GGML types compiled into kt_gguf_moe_mmq: Q8_0(8), Q5_K(13), IQ2_XXS(16), IQ2_XS(17), IQ1_S(19), IQ1_M(29), MXFP4(39), Q1_0(41), Q2_0(42)
+        mmq_ok_ids = {8, 13, 16, 17, 19, 29, 39, 41, 42}
         exp_type_ids = set()
         _gfiles = sorted(_glob.glob(os.path.join(gguf, "*.gguf"))) if os.path.isdir(gguf) else [gguf]
         for _gf in _gfiles:

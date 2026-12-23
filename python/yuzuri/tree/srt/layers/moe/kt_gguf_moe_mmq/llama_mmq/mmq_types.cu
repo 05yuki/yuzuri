@@ -19,6 +19,7 @@
 
 // The GGML types SGLang dispatches to MMQ; one template-instances/mmq-instance-<type>.cu each.
 #define SGL_LLAMA_MMQ_TYPES(X) \
+  X(Q1_0)                      \
   X(Q2_0)                      \
   X(Q8_0)                      \
   X(Q5_K)                      \

@@ -22,6 +22,7 @@ GGML_IQ3_S = 21
 GGML_IQ4_XS = 23
 GGML_IQ4_NL = 20
 GGML_MXFP4 = 39
+GGML_Q1_0 = 41
 GGML_Q2_0 = 42
 
 # Triton-implemented types (types sgl_kernel.ggml_dequantize does not cover or where Triton is preferred).
@@ -32,6 +33,7 @@ TRITON_TYPES = {
     GGML_IQ4_XS,
     GGML_IQ4_NL,
     GGML_MXFP4,
+    GGML_Q1_0,
     GGML_Q2_0,
 }
 
@@ -52,6 +54,7 @@ BLOCK_INFO.update({
     GGML_IQ4_XS: (256, 136),
     GGML_IQ4_NL: (32, 18),
     GGML_MXFP4: (32, 17),
+    GGML_Q1_0: (128, 18),
     GGML_Q2_0: (64, 18),
 })
 
@@ -209,6 +212,22 @@ def _mxfp4_kernel(raw_ptr, out_ptr, kvalues_ptr, raw_stride, out_stride, TYPE_SI
 
 
 @triton.jit
+def _q1_0_kernel(raw_ptr, out_ptr, raw_stride, out_stride, TYPE_SIZE: tl.constexpr):
+    # two 128-wide blocks per program
+    e = tl.program_id(1)
+    b = tl.program_id(0)
+    j = tl.arange(0, 256)
+    bl = b * 2 + j // 128
+    jl = j % 128
+    base = raw_ptr + e * raw_stride + bl * TYPE_SIZE
+    d = tl.load(base.to(tl.pointer_type(tl.float16))).to(tl.float32)
+    q = tl.load(base + 2 + jl // 8).to(tl.int32)
+    bit = (q >> (jl % 8)) & 1
+    val = tl.where(bit != 0, d, -d)
+    tl.store(out_ptr + e * out_stride + b * 256 + j, val.to(tl.bfloat16))
+
+
+@triton.jit
 def _q2_0_kernel(raw_ptr, out_ptr, raw_stride, out_stride, TYPE_SIZE: tl.constexpr):
     # four 64-wide blocks per program
     e = tl.program_id(1)
@@ -249,6 +268,8 @@ def dequant_experts(raw: torch.Tensor, raw_stride: int, type_id: int, n: int, ro
         _iq4_nl_kernel[grid](raw, out, t["kvalues"], raw_stride, out.stride(0), TYPE_SIZE=tsize)
     elif type_id == GGML_MXFP4:
         _mxfp4_kernel[grid](raw, out, t["kvalues_mxfp4"], raw_stride, out.stride(0), TYPE_SIZE=tsize)
+    elif type_id == GGML_Q1_0:
+        _q1_0_kernel[grid](raw, out, raw_stride, out.stride(0), TYPE_SIZE=tsize)
     elif type_id == GGML_Q2_0:
         _q2_0_kernel[grid](raw, out, raw_stride, out.stride(0), TYPE_SIZE=tsize)
     else:
