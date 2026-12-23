@@ -85,7 +85,7 @@ for name in sorted(_patched.MODULES):
   fi
   # libyuzuri_p12.so: pinned LLM-Fold12 core (p12_v2.cu, p12_moe.cu, p12_lora.cu) + Yuzuri KT hot/arena kernels (p12_hot_arena.cu)
   LLM_FOLD12_REPO="${LLM_FOLD12_REPO:-https://github.com/05yuki/LLM-Fold12.git}"
-  LLM_FOLD12_COMMIT="${LLM_FOLD12_COMMIT:-70e5d53e4e82a8bf905d0d4a32f8b9f04bc98db8}"
+  LLM_FOLD12_COMMIT="${LLM_FOLD12_COMMIT:-6a3e8e20c6f3622d19dd2d83028df868b52b2665}"
   p12_core_dir="${LLM_FOLD12_DIR:-}"
   if [[ -z "$p12_core_dir" ]]; then
     p12_cache="${YUZURI_CACHE:-$HOME/.cache/yuzuri}/llm-fold12"
@@ -106,9 +106,10 @@ for name in sorted(_patched.MODULES):
   p12_src2="${p12_core_dir:+$p12_core_dir/csrc/p12_moe.cu}"
   p12_src3="$here/python/yuzuri/csrc/p12_hot_arena.cu"
   p12_src4="${p12_core_dir:+$p12_core_dir/csrc/p12_lora.cu}"
+  p12_hdr="${p12_core_dir:+$p12_core_dir/csrc/p12_common.cuh}"
   p12_lib="$here/python/yuzuri/tree/srt/layers/quantization/libyuzuri_p12.so"
   if [[ -n "$p12_src1" && -f "$p12_src1" && -f "$p12_src2" && -f "$p12_src3" && -f "$p12_src4" ]] && \
-     [[ ! -f "$p12_lib" || "$p12_src1" -nt "$p12_lib" || "$p12_src2" -nt "$p12_lib" || "$p12_src3" -nt "$p12_lib" || "$p12_src4" -nt "$p12_lib" ]]; then
+     [[ ! -f "$p12_lib" || "$p12_src1" -nt "$p12_lib" || "$p12_src2" -nt "$p12_lib" || "$p12_src3" -nt "$p12_lib" || "$p12_src4" -nt "$p12_lib" || ( -f "$p12_hdr" && "$p12_hdr" -nt "$p12_lib" ) ]]; then
     nvcc_bin=""
     for c in ${CUDA_HOME:+"$CUDA_HOME/bin/nvcc"} /usr/local/cuda/bin/nvcc "$site"/nvidia/*/bin/nvcc "$(command -v nvcc 2>/dev/null || true)"; do
       [[ -n "$c" && -x "$c" ]] && { nvcc_bin="$c"; break; }

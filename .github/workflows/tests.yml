@@ -51,7 +51,7 @@ jobs:
         if: matrix.python == '3.12'
         run: |
           python -m pip install ruff
-          ruff check --select F821 python/yuzuri/hooks/ python/yuzuri/memt/ tools/
+          ruff check --select F821 python/ tools/
 
   compile-cuda-c:
     runs-on: ubuntu-24.04
@@ -68,7 +68,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: 05yuki/LLM-Fold12
-          ref: 70e5d53e4e82a8bf905d0d4a32f8b9f04bc98db8
+          ref: 6a3e8e20c6f3622d19dd2d83028df868b52b2665
           path: third_party/LLM-Fold12
       - name: Compile C helpers and CUDA kernels across sm_80..sm_120
         run: |

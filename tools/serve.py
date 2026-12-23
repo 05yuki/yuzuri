@@ -833,11 +833,6 @@ def main():
                 "SGLANG_EMBED_ON_HOST": "1", "SGLANG_ROPE_LAZY": "1",
                 # tier-1 06 for any multimodal model
                 "SGLANG_MM_ON_DEMAND": "1"})
-    # JIT builds at serve time (sgl-kernel / flashinfer modules compiled on first use) need the same glibc
-    # compat header as the install on a glibc 2.41+ host with CUDA 13 (the kt-kernel build sets it the same way)
-    compat = os.path.join(HERE, "cuda13-glibc-compat.h")
-    if os.path.exists(compat) and "cuda13-glibc-compat" not in env.get("NVCC_PREPEND_FLAGS", ""):
-        env["NVCC_PREPEND_FLAGS"] = (env.get("NVCC_PREPEND_FLAGS", "") + f" -U_GNU_SOURCE -D_DEFAULT_SOURCE -include {compat}").strip()
     # what every model runs with (auto_profile.COMMON_ENV), under the profile's own environment: a named profile
     # writes only what differs, and a switch added for all reaches every profile
     if HERE not in sys.path:
