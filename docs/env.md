@@ -85,7 +85,7 @@ Default is the value the code falls back to. A dash means the code only checks w
 | `KT_GPU_STREAM_KEEP` | `"32"` | kt_stream_threshold.py |
 | `KT_GPU_STREAM_MMQ` | `"0"` | kt_stream_prefill.py |
 | `KT_GPU_STREAM_MMQ_ROUTES` | `"8192"` | kt_stream_prefill.py |
-| `KT_GPU_STREAM_PIN_MODE` | `"bounce" / PIN_MODE` | kt_kv_vmm.py, kt_stream_prefill_mxfp4_ng.py |
+| `KT_GPU_STREAM_PIN_MODE` | `"bounce" / PIN_MODE` | kt_kv_vmm.py, kt_stream_prefill_mxfp4_ng.py, plan-launch.py |
 | `KT_GPU_STREAM_PIN_SERIAL` | `"0"` | kt_stream_prefill.py |
 | `KT_GPU_STREAM_PREFILL` | `"0"` | kt_stream_threshold.py |
 | `KT_GPU_STREAM_REFCHECK_GROUPS` | `"2"` | kt_stream_prefill.py |

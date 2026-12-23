@@ -383,6 +383,14 @@ class TestFixedHotZero(unittest.TestCase):
             self.assertEqual(prof["env"].get("KT_KV_HOT_LEND"), "1")
             self.assertNotEqual(prof["env"].get("KT_PCIE_HYBRID", "1"), "0")
 
+    def test_gguf_nvme_prefill_enables_buffered_reads_and_bounce_1copy(self):
+        sv_path = os.path.join(os.path.dirname(__file__), "..", "tools", "serve.py")
+        sv_src = open(sv_path).read()
+        self.assertIn('env.setdefault("KT_GGUF_STREAM_DIRECT", "0")', sv_src)
+        pl_path = os.path.join(os.path.dirname(__file__), "..", "tools", "plan-launch.py")
+        pl_src = open(pl_path).read()
+        self.assertIn('_pin_mode != "bounce"', pl_src)
+
 
 if __name__ == "__main__":
     unittest.main()

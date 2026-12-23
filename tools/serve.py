@@ -926,6 +926,9 @@ def main():
         if plan.get("gguf_nvme_prefill"):
             env["KT_GGUF_STREAM_SOURCE"] = "nvme"
             env["KT_GGUF_ZEROCOPY"] = "0"
+            # 1-copy RAM fits on the serving node(s) with headroom left over; allow the OS page
+            # cache to absorb repeated GGUF reads instead of forcing O_DIRECT on every chunk.
+            env.setdefault("KT_GGUF_STREAM_DIRECT", "0")
         if plan.get("gguf_iq1m_repack"):
             env.setdefault("KT_IQ_REPACK", "1")
     io_note = io_threads(env, experts_dir, a.cache_dir, [g["numa_node"] for g in ranks])

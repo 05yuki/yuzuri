@@ -133,8 +133,10 @@ def plan(host, model, a):
     # (plus IQ1_M 76/56 repack overhead when IQ1_M tensors are present).
     iq1m_bytes = model["buckets"]["experts"]["types"].get("IQ1_M", 0) if (a.gguf and e) else 0
     iq1m_extra = iq1m_bytes * (76 - 56) / 56 if iq1m_bytes else 0.0
-    # GGUF and non-gated MXFP4 (kt_stream_prefill_mxfp4_ng) both keep pinned host expert banks beside kt-kernel arenas
-    held_times = 2 if (a.gguf or c.get("non_gated_moe")) else 1
+    # GGUF bank mode keeps a pinned host copy beside kt-kernel arenas; non-gated MXFP4
+    # (kt_stream_prefill_mxfp4_ng) defaults to KT_GPU_STREAM_PIN_MODE=bounce (1-copy mmap + small bounce).
+    _pin_mode = (os.environ.get("KT_GPU_STREAM_PIN_MODE", "bounce") or "bounce").strip().lower()
+    held_times = 2 if (a.gguf or (c.get("non_gated_moe") and _pin_mode != "bounce")) else 1
     gguf_nvme_prefill = False
     # BF16 CPU experts with KT_BF16_P12_ARENA=1 (default in FORMAT_ENV["BF16"]) pack into 12-bit P12B arenas
     # (~0.76x raw BF16 bytes plus small escape headers; 0.76x conservative).
