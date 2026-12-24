@@ -21,27 +21,27 @@ We measured NemoChonk-Nano-95B-A7B-Preview (95.2B-A7B) with dynamic KV-lent hot 
 
 | Model | Expert format | Pool | Decode | 35K prefill | 131K prefill | Long decode |
 |---|---|---:|---:|---:|---:|---:|
-| Qwen4-35B-A3B | bf16 (p12+P12B) | 1,048,576 | 125.0 | 7,264 | 7,783 | 79.7 |
-| Qwen3.8-Flash-Next | NVFP4 (ModelOpt, W4A4) | 262,144 | 74.4 | 4,628 | 4,096 | 60.9 |
-| Qwen3.8-Flash-Next | GGUF IQ3_S | 262,144 | 85.1 | 4,748 | 4,162 | 59.6 |
-| Qwen3.8-Flash-Next | bf16 (p12+P12B) | 262,144 | 46.9 | 2,965 | 2,700 | 36.7 |
-| Gemma 4 26B-A4B | bf16 (p12+P12B) | 262,144 | 115.6 | 5,693 | 2,530 | 42.5 |
-| GLM-5.3-Flash | NVFP4, FP8 dense | 1,048,576 | 24.6 | 2,106 | 1,612 | 24.8 |
-| NemoChonk-Nano-95B-A7B-Preview | MXFP4 (non-gated), MXFP8/bf16 dense (p12) | 1,048,576 | 115.0 | 4,126 | 4,102 | 85.5 |
-| DeepSeek-V4.1-Flash-1214 | GGUF IQ1_S (Q1_0 + IQ1_S, Engram IQ4_NL) | 1,048,576 | 93.7 | 3,460 | 3,636 | 60.4 |
-| NemoChonk-Flash-422B-A24B-Preview | MXFP4 (non-gated), bf16 dense (p12, bounce) | 1,048,576 | 23.6 | 912 | — | 23.4 |
+| [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) | bf16 (p12+P12B) | 1,048,576 | 125.0 | 7,264 | 7,783 | 79.7 |
+| [Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next) | NVFP4 (ModelOpt, W4A4) | 262,144 | 74.4 | 4,628 | 4,096 | 60.9 |
+| [Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next) | GGUF IQ3_S | 262,144 | 85.1 | 4,748 | 4,162 | 59.6 |
+| [Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next) | bf16 (p12+P12B) | 262,144 | 46.9 | 2,965 | 2,700 | 36.7 |
+| [Gemma 4 26B-A4B](https://huggingface.co/google/gemma-4-26B-A4B-it) | bf16 (p12+P12B) | 262,144 | 115.6 | 5,693 | 2,530 | 42.5 |
+| [GLM-5.3-Flash](https://huggingface.co/zai-org/GLM-5.3-Flash) | NVFP4, FP8 dense | 1,048,576 | 24.6 | 2,106 | 1,612 | 24.8 |
+| [NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) | MXFP4 (non-gated), MXFP8/bf16 dense (p12) | 1,048,576 | 115.0 | 4,126 | 4,102 | 85.5 |
+| [DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) | [GGUF IQ1_S](https://huggingface.co/ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF) (Q1_0 + IQ1_S, Engram IQ4_NL) | 1,048,576 | 93.7 | 3,460 | 3,636 | 60.4 |
+| [NemoChonk-Flash-422B-A24B-Preview](https://huggingface.co/mistralai/NemoChonk-Flash-422B-A24B-Preview) | MXFP4 (non-gated), bf16 dense (p12, bounce) | 1,048,576 | 23.6 | 912 | — | 23.4 |
 
 ### TP=1
 
 | Model | Expert format | Pool | Decode | 35K prefill | 131K prefill | Long decode |
 |---|---|---:|---:|---:|---:|---:|
-| Qwen4-35B-A3B | bf16 (p12+P12B) | 1,048,576 | 80.0 | 5,810 | 5,583 | 51.7 |
-| Qwen3.8-Flash-Next | NVFP4 (ModelOpt, W4A4, PCIe Hybrid) | 262,144 | 48.0 | 4,040 | 3,898 | 35.9 |
-| Qwen3.8-Flash-Next | GGUF IQ3_S (PCIe Hybrid) | 262,144 | 47.4 | 2,927 | 2,867 | 35.0 |
-| Qwen3.8-Flash-Next | bf16 (p12+P12B) | 262,144 | 37.0 | 1,446 | 1,671 | 29.5 |
-| Gemma 4 26B-A4B | bf16 (p12+P12B) | 262,144 | 74.9 | 3,395 | 1,508 | 31.0 |
-| NemoChonk-Nano-95B-A7B-Preview | MXFP4 (non-gated), MXFP8/bf16 dense (p12) | 1,048,576 | 78.4 | 3,179 | 2,773 | 61.4 |
-| DeepSeek-V4.1-Flash-1214 | GGUF IQ1_S (Q1_0 + IQ1_S, Engram IQ4_NL) | 1,048,576 | 57.7 | 2,737 | 2,894 | 38.6 |
+| [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) | bf16 (p12+P12B) | 1,048,576 | 80.0 | 5,810 | 5,583 | 51.7 |
+| [Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next) | NVFP4 (ModelOpt, W4A4, PCIe Hybrid) | 262,144 | 48.0 | 4,040 | 3,898 | 35.9 |
+| [Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next) | GGUF IQ3_S (PCIe Hybrid) | 262,144 | 47.4 | 2,927 | 2,867 | 35.0 |
+| [Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next) | bf16 (p12+P12B) | 262,144 | 37.0 | 1,446 | 1,671 | 29.5 |
+| [Gemma 4 26B-A4B](https://huggingface.co/google/gemma-4-26B-A4B-it) | bf16 (p12+P12B) | 262,144 | 74.9 | 3,395 | 1,508 | 31.0 |
+| [NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) | MXFP4 (non-gated), MXFP8/bf16 dense (p12) | 1,048,576 | 78.4 | 3,179 | 2,773 | 61.4 |
+| [DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) | [GGUF IQ1_S](https://huggingface.co/ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF) (Q1_0 + IQ1_S, Engram IQ4_NL) | 1,048,576 | 57.7 | 2,737 | 2,894 | 38.6 |
 
 ## Install and serve
 
