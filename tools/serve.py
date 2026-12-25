@@ -934,6 +934,8 @@ def main():
             env.setdefault("KT_GGUF_STREAM_DIRECT", "0")
         if plan.get("gguf_iq1m_repack"):
             env.setdefault("KT_IQ_REPACK", "1")
+        if plan.get("gguf_iq1_repack_extra_bytes") is not None:
+            env.setdefault("KT_IQ_REPACK_EXTRA_BYTES", str(int(plan["gguf_iq1_repack_extra_bytes"] // max(1, tp))))
     io_note = io_threads(env, experts_dir, a.cache_dir, [g["numa_node"] for g in ranks])
     cmd = [py]
     for arg in fill(prof["command"], vals):
