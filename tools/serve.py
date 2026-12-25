@@ -918,6 +918,9 @@ def main():
             env["KT_GGUF_STREAM_SOURCE"] = "nvme"
             if plan.get("expert_cache_iq1m_copy"):
                 env.setdefault("KT_GGUF_CACHE_IQ1M_T", "1")
+            elif plan.get("expert_cache_hot_repack_frac", 0.0) < 0.0:
+                env.setdefault("KT_GGUF_CACHE_IQ1M_T", "0")
+                env.setdefault("KT_GGUF_CACHE_HOT_REPACK", "auto")
         else:
             raise SystemExit(f"the experts do not fit in this server's RAM ({plan['ram_usable'] / 2**30:.0f} GiB) and "
                              f"kt-kernel has no expert cache for {method}: more RAM, more NUMA nodes, or an MXFP4 or GGUF checkpoint")
