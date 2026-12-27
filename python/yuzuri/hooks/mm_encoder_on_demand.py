@@ -39,4 +39,29 @@ def _install(m):
     wrap(m, "get_embedding_and_mask", ["data_embedding_func", "..."], make, adds=("mm_on_demand",))
 
 
+def _install_ml5_vision(m):
+    cls = getattr(m, "MistralLarge5Vision", None)
+    if cls is None:
+        return
+
+    def make_init(orig):
+        def __init__(self, *args, **kwargs):
+            import torch
+            from sglang.srt.layers import mm_on_demand
+
+            if mm_on_demand.ENABLED and torch.cuda.is_available():
+                def_dev = torch.get_default_device()
+                if def_dev.type == "cuda":
+                    with torch.device("cpu"):
+                        orig(self, *args, **kwargs)
+                    self._mm_on_demand_dev = def_dev
+                    return
+            orig(self, *args, **kwargs)
+
+        return __init__
+
+    wrap(cls, "__init__", ["self", "..."], make_init, adds=("mm_on_demand",))
+
+
 after_import("sglang.srt.managers.mm_schedule", _install)
+after_import("sglang.srt.models.mistral_large_5", _install_ml5_vision)

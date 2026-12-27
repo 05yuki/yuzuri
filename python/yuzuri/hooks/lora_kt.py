@@ -303,6 +303,23 @@ def _kt() -> bool:
     return getattr(get_exec().moe, "kt_weight_path", None) is not None
 
 
+def _wrap_target_normalizer(m):
+    if hasattr(m, "PRESERVED_LORA_TARGET_NAMES"):
+        m.PRESERVED_LORA_TARGET_NAMES = m.PRESERVED_LORA_TARGET_NAMES | _DSV41_QUALIFIED_TARGETS
+    if hasattr(m, "_KNOWN_LORA_TARGET_MODULES"):
+        m._KNOWN_LORA_TARGET_MODULES = m._KNOWN_LORA_TARGET_MODULES | _DSV41_QUALIFIED_TARGETS
+    fn = getattr(m, "get_normalized_target_modules", None)
+    mod_name = getattr(m, "__name__", None)
+    if fn is not None and (mod_name is None or getattr(fn, "__module__", None) == mod_name):
+        def make_targets(orig):
+            def get_normalized_target_modules(target_modules):
+                return normalize_gdn_qkvz_targets(orig(normalize_dsv41_targets(target_modules)))
+
+            return get_normalized_target_modules
+
+        wrap(m, "get_normalized_target_modules", ["target_modules"], make_targets)
+
+
 def _install_config(m):
     def make(orig):
         def __init__(self, path=None, config_dict=None, added_tokens_config=None, base_vocab_size=None):
@@ -318,11 +335,11 @@ def _install_config(m):
         return __init__
 
     wrap(m.LoRAConfig, "__init__", ["self", "path", "config_dict", "added_tokens_config", "base_vocab_size"], make)
+    _wrap_target_normalizer(m)
 
 
 def _install_utils(m):
-    if hasattr(m, "PRESERVED_LORA_TARGET_NAMES"):
-        m.PRESERVED_LORA_TARGET_NAMES = m.PRESERVED_LORA_TARGET_NAMES | _DSV41_QUALIFIED_TARGETS
+    _wrap_target_normalizer(m)
     if hasattr(m, "REPLICATED_LINEAR_LORA_NAMES"):
         for k in sorted(_DSV41_REPLICATED):
             if k not in m.REPLICATED_LINEAR_LORA_NAMES:
@@ -333,16 +350,6 @@ def _install_utils(m):
                 m.ROW_PARALLELISM_LINEAR_LORA_NAMES.append(k)
     if hasattr(m, "ATTN_TP_LORA_MODULE_NAMES"):
         m.ATTN_TP_LORA_MODULE_NAMES = m.ATTN_TP_LORA_MODULE_NAMES | _DSV41_ATTN_TP
-    if hasattr(m, "_KNOWN_LORA_TARGET_MODULES"):
-        m._KNOWN_LORA_TARGET_MODULES = m._KNOWN_LORA_TARGET_MODULES | _DSV41_QUALIFIED_TARGETS
-
-    def make_targets(orig):
-        def get_normalized_target_modules(target_modules):
-            return normalize_gdn_qkvz_targets(orig(normalize_dsv41_targets(target_modules)))
-
-        return get_normalized_target_modules
-
-    wrap(m, "get_normalized_target_modules", ["target_modules"], make_targets)
 
     if hasattr(m, "get_stacked_multiply"):
         def make_stacked(orig):

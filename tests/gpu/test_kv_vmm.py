@@ -70,6 +70,21 @@ assert kv.restore(a, 0, a.numel()) == 2 * chunk
 torch.cuda.synchronize()
 assert int(a[chunk:3 * chunk].count_nonzero()) == 0
 assert torch.equal(a[:chunk], ref[:chunk]) and torch.equal(a[3 * chunk:], ref[3 * chunk:])
-del a, b, g
+
+# shadow range: non-blocking stream reads/writes across release + restore never race with legacy-stream cuMemsetD8
+sh = kv.shadow_tensor((8 * mib,), torch.uint8, dev)
+nb_stream = torch.cuda.Stream()
+pattern = torch.full((4 * mib,), 0x5A, dtype=torch.uint8, device="cuda")
+for _ in range(16):
+    assert kv.restore(sh, 0, 4 * mib) == 4 * mib
+    with torch.cuda.stream(nb_stream):
+        sh[:4 * mib].copy_(pattern, non_blocking=True)
+        _ = sh[4 * mib:].sum(dtype=torch.int64)  # reads shared zero chunk concurrently
+    torch.cuda.current_stream().wait_stream(nb_stream)
+    assert int((sh[:4 * mib] != 0x5A).sum()) == 0, "cuMemsetD8 raced with non-blocking copy on shadow_tensor"
+    assert kv.release(sh, 0, 4 * mib) == 4 * mib
+    assert int(sh[:4 * mib].count_nonzero()) == 0
+
+del a, b, g, sh, pattern
 torch.cuda.synchronize()
 print("ok")

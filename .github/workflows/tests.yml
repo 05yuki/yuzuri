@@ -64,12 +64,12 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq cuda-nvcc-12-8 cuda-cudart-dev-12-8 cuda-driver-dev-12-8
           echo "/usr/local/cuda-12.8/bin" >> "$GITHUB_PATH"
-      - name: Checkout pinned LLM-Fold12 core for p12 CUDA build
+      - name: Checkout pinned Koyori core for p12 CUDA build
         uses: actions/checkout@v4
         with:
-          repository: 05yuki/LLM-Fold12
-          ref: 6a3e8e20c6f3622d19dd2d83028df868b52b2665
-          path: third_party/LLM-Fold12
+          repository: 05yuki/koyori
+          ref: 2f72977c950ed16c79248ddaa35c1bbb4b07d174
+          path: third_party/koyori
       - name: Compile C helpers and CUDA kernels across sm_80..sm_120
         run: |
           set -euo pipefail
@@ -83,10 +83,10 @@ jobs:
           for arch in sm_80 sm_89 sm_90 sm_120; do
             echo "=== Compiling p12 & hc_mix for ${arch} ==="
             nvcc -O3 -arch="${arch}" --shared -Xcompiler -fPIC \
-              -Ithird_party/LLM-Fold12/csrc \
-              third_party/LLM-Fold12/csrc/p12_v2.cu \
-              third_party/LLM-Fold12/csrc/p12_moe.cu \
-              third_party/LLM-Fold12/csrc/p12_lora.cu \
+              -Ithird_party/koyori/csrc \
+              third_party/koyori/csrc/p12_v2.cu \
+              third_party/koyori/csrc/p12_moe.cu \
+              third_party/koyori/csrc/p12_lora.cu \
               python/yuzuri/csrc/p12_hot_arena.cu \
               -o "/tmp/libyuzuri_p12_${arch}.so"
             nvcc -O3 -arch="${arch}" --shared -Xcompiler -fPIC \

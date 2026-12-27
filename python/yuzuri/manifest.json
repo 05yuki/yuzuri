@@ -34,6 +34,11 @@
       "commit": "ab8a0456293370df15f28b1c916d36c84e315117",
       "tree": "upstream main with the six model patches of the DeepSeek-V4.1 recipe",
       "date": "2026-12-06"
+    },
+    {
+      "commit": "d9a2c2366552bfe7e95d10df99fd0b7bed5bbeab",
+      "tree": "upstream main (and with the six model patches of the DeepSeek-V4.1 recipe)",
+      "date": "2026-12-25"
     }
   ],
   "fetched": [

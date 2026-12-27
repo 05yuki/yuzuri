@@ -42,6 +42,8 @@ def _map(ent, rows: int) -> None:
         return
     from sglang.srt.layers.moe import kt_kv_vmm
 
+    if have > 0:
+        torch.cuda.synchronize(dev.device)
     rb = ent["row_bytes"]
     if kt_kv_vmm.restore(dev, have * rb, (rows - have) * rb) < 0:
         raise torch.OutOfMemoryError(

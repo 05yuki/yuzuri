@@ -325,19 +325,25 @@ class HotCache:
         if self.is_mxfp4_ng:
             from sglang.srt.layers.moe import kt_stream_prefill_mxfp4_ng as _ng
             inst = _ng.get_or_init(self.kt_methods[layer_idx], layer)
+            s13 = getattr(layer, "w13_weight_scale_inv", None)
+            if s13 is None:
+                s13 = layer.w13_weight_scale
+            s2 = getattr(layer, "w2_weight_scale_inv", None)
+            if s2 is None:
+                s2 = layer.w2_weight_scale
             mirrors = (
                 self._mirror(layer_idx, layer.w13_weight),
-                self._mirror(layer_idx, layer.w13_weight_scale_inv),
+                self._mirror(layer_idx, s13),
                 self._mirror(layer_idx, layer.w2_weight),
-                self._mirror(layer_idx, layer.w2_weight_scale_inv),
+                self._mirror(layer_idx, s2),
             )
             self.bytes += inst.copy_expert_to_gpu(
                 layer_idx,
                 logical,
                 layer.w13_weight.data[slot],
-                layer.w13_weight_scale_inv.data[slot],
+                s13.data[slot],
                 layer.w2_weight.data[slot],
-                layer.w2_weight_scale_inv.data[slot],
+                s2.data[slot],
                 mirrors=mirrors,
                 mirror_slot=slot,
             )
@@ -747,11 +753,16 @@ def register(method, layer) -> Optional[HotCache]:
                 params_path = os.path.join(kt.weight_path, "params.json")
                 if os.path.exists(params_path):
                     hp = json.load(open(params_path)).get("hybrid_layer_pattern", "")
-                    from sglang.srt.configs.nemotron_shortcut import (
-                        MOE_LAYER_TYPES,
-                        parse_hybrid_layer_pattern_to_shortcut,
-                    )
-                    ltypes, _ = parse_hybrid_layer_pattern_to_shortcut(hp)
+                    from sglang.srt.configs.nemotron_shortcut import MOE_LAYER_TYPES
+                    try:
+                        from sglang.srt.configs.mistral_large_5 import (
+                            parse_hybrid_layer_pattern as _parse_hybrid_pattern,
+                        )
+                    except ImportError:
+                        from sglang.srt.configs.nemotron_shortcut import (
+                            parse_hybrid_layer_pattern_to_shortcut as _parse_hybrid_pattern,
+                        )
+                    ltypes, _ = _parse_hybrid_pattern(hp)
                     exp = sum(1 for lt in ltypes if lt in MOE_LAYER_TYPES)
             c._expected_layers = exp
         if len(c.layers) == c._expected_layers:

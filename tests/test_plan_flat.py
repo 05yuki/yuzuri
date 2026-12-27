@@ -530,6 +530,21 @@ class FakePrefixAndNodeHeadroom(unittest.TestCase):
         )
         self.assertGreaterEqual(c, 17472)
 
+    def test_sparse_small_tail_chunk_gap_does_not_inflate_131k_slope_3x(self):
+        # Regression test for 128g/64g 131K shrinking to 18x7424:
+        # 1,024-row probe ran at 1K..4K (416..430 MiB) and once at 33,792 (480 MiB), while large chunks
+        # (13,993 @ 6,120 MiB, 17,408 @ 7,664 MiB) had <3 sequence points under FAKE_PREFIX=1 so REF[0]=1024.
+        # Dividing +50 MiB by `third` (10,923) instead of actual span (33,792 - 2,048 = 31,744) and scaling by
+        # 14,336/1,024 inflated 14,336 rows @ 131K above 14 GiB (actual: 8,541 MiB).
+        sparse_1k = [(1024, 1024, 416, 0), (1024, 2048, 430, 0), (1024, 4096, 428, 0), (1024, 33792, 480, 0)]
+        large_probes = [(7424, 7424, 3282, 0), (13993, 13993, 6120, 0), (17408, 17408, 7664, 0), (24576, 40960, 11048, 0)]
+        m = plan([sparse_1k, large_probes])
+        self.assertEqual(m.REF[0], 1024)
+        est_14k = m._own(14336, 131072) / M
+        # Must stay near ~9 GiB (fits inside 11.4 GiB room for 10 chunks), not inflated >13 GiB (18 chunks)
+        self.assertLess(est_14k, 9600)
+        self.assertGreaterEqual(est_14k, 6120)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A short check of a running server: decode, a long prompt twice, decode after it, and the server log's errors.
+"""A short check of a running server: a long prompt twice, decode, and the server log's errors.
 
 Start the server (tools/serve.py ... ), wait for "The server is fired up", then:
 
@@ -201,17 +201,15 @@ def main():
         print(f"  {name:26} {value:10.1f} {unit}")
 
     prose = prose_prompts(url, a.decode_text) or [prompt_ids(base, rng, 384) for _ in range(5)]
+    if a.decode_only:
+        a.prompt = a.long = 0
     print(f"decode: {a.decode_tokens} sampled tokens after each of {len(prose)} prompts ({a.decode_text} prose), "
           f"first token to last, the first left out, the median of the rest")
     row("decode", decode_rate(url, prose, a.decode_tokens, a.timeout))
-    if a.decode_only:
-        a.prompt = a.long = 0
     for i in (1, 2) if a.prompt and fits(a.prompt) else ():
         ids = prompt_ids(base, rng, a.prompt)
         dt, _ = generate(url, ids, 1, a.timeout)
         row(f"prefill {a.prompt} #{i}", a.prompt / dt)
-    if a.prompt:
-        row("decode after the prompts", decode_rate(url, prose, a.decode_tokens, a.timeout))
     if a.long and fits(a.long):
         ids = prompt_ids(base, rng, a.long)
         dt, _ = generate(url, ids, 1, a.timeout)
@@ -219,6 +217,8 @@ def main():
         # the same prompt again: its prefix is cached, and the stream is timed from its first token.
         row(f"decode at {a.long}", stream_rate(url, ids, a.decode_tokens, a.timeout))
     out = {"model": info.get("model_path"), "rows": rows}
+    if pool:
+        out["pool"] = pool
     if a.log:
         n = scan(a.log, start)
         out["errors"] = n

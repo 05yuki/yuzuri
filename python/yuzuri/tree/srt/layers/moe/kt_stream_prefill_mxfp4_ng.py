@@ -462,11 +462,16 @@ class MXFP4NonGatedStreamPrefill:
             if os.path.exists(params_path):
                 with open(params_path) as pf:
                     hp = json.load(pf).get("hybrid_layer_pattern", "")
-                from sglang.srt.configs.nemotron_shortcut import (
-                    MOE_LAYER_TYPES,
-                    parse_hybrid_layer_pattern_to_shortcut,
-                )
-                ltypes, _ = parse_hybrid_layer_pattern_to_shortcut(hp)
+                from sglang.srt.configs.nemotron_shortcut import MOE_LAYER_TYPES
+                try:
+                    from sglang.srt.configs.mistral_large_5 import (
+                        parse_hybrid_layer_pattern as _parse_hybrid_pattern,
+                    )
+                except ImportError:
+                    from sglang.srt.configs.nemotron_shortcut import (
+                        parse_hybrid_layer_pattern_to_shortcut as _parse_hybrid_pattern,
+                    )
+                ltypes, _ = _parse_hybrid_pattern(hp)
                 sorted_kt_layers = [i for i, lt in enumerate(ltypes) if lt in MOE_LAYER_TYPES]
         if len(sublayers) != len(sorted_kt_layers):
             raise RuntimeError(
@@ -481,6 +486,7 @@ class MXFP4NonGatedStreamPrefill:
                 self.p2l_gpu[lid_k] = meta.physical_to_logical_map_cpu[lid_k].to(device=self.device, dtype=torch.int64)
         self.host_banks: Dict[int, object] = {}
         self._mmap_pool: Optional[_MmapPool] = None
+        self._shm_mmaps: List[mmap.mmap] = []
         self.bounce_slots: Optional[List[_BounceSlot]] = None
         self._single_ring: Optional[List[_SingleExpertStage]] = None
         self._single_cursor: int = 0
@@ -493,61 +499,157 @@ class MXFP4NonGatedStreamPrefill:
         w2s_col_start = self.rank * (self.N // 32)
         w2s_col_len = self.N // 32
 
+        shm_source = False
         if self.pin_mode == "bounce":
-            self._mmap_pool = _MmapPool()
-            for lid in sorted_kt_layers:
-                sub = layer_to_sub[lid]
-                if self.dynamic_hot:
-                    log_ids = list(range(self.global_num_experts))
-                else:
-                    p2l = meta.physical_to_logical_map_cpu[lid].tolist() if meta is not None else list(range(self.global_num_experts))
-                    log_ids = [int(p2l[self.num_gpu_experts + c_idx]) for c_idx in range(self.bank_size)]
+            mapped_shm = self._try_exchange_expert_shm(sorted_kt_layers, KT_LAYERS)
+            if mapped_shm:
+                atexit.register(self._close_shm_mmaps)
+                need_st_scales = False
+                for lid in sorted_kt_layers:
+                    arenas = mapped_shm[lid]
+                    self._shm_mmaps.extend(a[0] for a in arenas)
+                    st_w1s, st_w2s = arenas[2][2], arenas[3][2]
+                    if not (
+                        self.w1s_bytes <= st_w1s < 4 * self.w1s_bytes
+                        and self.w2s_bytes <= st_w2s < 4 * self.w2s_bytes
+                    ):
+                        need_st_scales = True
+                if need_st_scales:
+                    self._mmap_pool = _MmapPool()
 
-                w1_views: List[np.ndarray] = []
-                w1s_views: List[np.ndarray] = []
-                w2_views: List[np.ndarray] = []
-                w2s_views: List[np.ndarray] = []
-                for log_e in log_ids:
-                    base_k = f"layers.{sub}.experts.{log_e}"
-                    fp, off, _, _ = st_index[f"{base_k}.w1.weight"]
-                    mm = self._mmap_pool.get(fp)
-                    w1_views.append(
-                        np.frombuffer(
-                            mm, dtype=np.uint8, count=self.w1_bytes,
-                            offset=off + w1_row_start * (self.H // 2),
-                        ).reshape(self.N, self.H // 2)
+                for lid in sorted_kt_layers:
+                    (mm_w1, _, st_w1), (mm_w2, _, st_w2), (mm_w1s, _, st_w1s), (mm_w2s, _, st_w2s) = mapped_shm[lid]
+                    e8m0_scales = (
+                        self.w1s_bytes <= st_w1s < 4 * self.w1s_bytes
+                        and self.w2s_bytes <= st_w2s < 4 * self.w2s_bytes
                     )
-                    fp, off, _, _ = st_index[f"{base_k}.w1.weight_scale"]
-                    mm = self._mmap_pool.get(fp)
-                    w1s_views.append(
-                        np.frombuffer(
-                            mm, dtype=np.uint8, count=self.w1s_bytes,
-                            offset=off + w1_row_start * (self.H // 32),
-                        ).reshape(self.N, self.H // 32)
+                    p2l = (
+                        meta.physical_to_logical_map_cpu[lid].tolist()
+                        if (meta is not None and getattr(meta, "physical_to_logical_map_cpu", None) is not None)
+                        else None
                     )
-                    fp, off, _, shape = st_index[f"{base_k}.w2.weight"]
-                    mm = self._mmap_pool.get(fp)
-                    w2_views.append(
-                        np.ndarray(
-                            shape=(self.H, w2_col_byte_len),
-                            dtype=np.uint8,
-                            buffer=mm,
-                            offset=off + w2_col_byte_start,
-                            strides=(shape[1], 1),
+                    if self.dynamic_hot:
+                        log_ids = list(range(self.global_num_experts))
+                        if p2l is not None:
+                            l2p = [0] * self.global_num_experts
+                            for phys_i, log_i in enumerate(p2l):
+                                l2p[int(log_i)] = phys_i
+                            phys_ids = [l2p[log_e] for log_e in log_ids]
+                        else:
+                            phys_ids = log_ids
+                    else:
+                        phys_ids = [self.num_gpu_experts + c_idx for c_idx in range(self.bank_size)]
+                        log_ids = (
+                            [int(p2l[p_i]) for p_i in phys_ids]
+                            if p2l is not None
+                            else list(phys_ids)
                         )
-                    )
-                    fp, off, _, shape = st_index[f"{base_k}.w2.weight_scale"]
-                    mm = self._mmap_pool.get(fp)
-                    w2s_views.append(
-                        np.ndarray(
-                            shape=(self.H, w2s_col_len),
-                            dtype=np.uint8,
-                            buffer=mm,
-                            offset=off + w2s_col_start,
-                            strides=(shape[1], 1),
+
+                    sub = layer_to_sub[lid]
+                    w1_views: List[np.ndarray] = []
+                    w1s_views: List[np.ndarray] = []
+                    w2_views: List[np.ndarray] = []
+                    w2s_views: List[np.ndarray] = []
+                    for phys_e, log_e in zip(phys_ids, log_ids):
+                        w1_views.append(
+                            np.frombuffer(
+                                mm_w1, dtype=np.uint8, count=self.w1_bytes, offset=phys_e * st_w1,
+                            ).reshape(self.N, self.H // 2)
                         )
-                    )
-                self.host_banks[lid] = _MmapLayerBank(w1_views, w1s_views, w2_views, w2s_views)
+                        w2_views.append(
+                            np.frombuffer(
+                                mm_w2, dtype=np.uint8, count=self.w2_bytes, offset=phys_e * st_w2,
+                            ).reshape(self.H, w2_col_byte_len)
+                        )
+                        if e8m0_scales:
+                            w1s_views.append(
+                                np.frombuffer(
+                                    mm_w1s, dtype=np.uint8, count=self.w1s_bytes, offset=phys_e * st_w1s,
+                                ).reshape(self.N, self.H // 32)
+                            )
+                            w2s_views.append(
+                                np.frombuffer(
+                                    mm_w2s, dtype=np.uint8, count=self.w2s_bytes, offset=phys_e * st_w2s,
+                                ).reshape(self.H, w2s_col_len)
+                            )
+                        else:
+                            base_k = f"layers.{sub}.experts.{log_e}"
+                            fp, off, _, _ = st_index[f"{base_k}.w1.weight_scale"]
+                            mm = self._mmap_pool.get(fp)
+                            w1s_views.append(
+                                np.frombuffer(
+                                    mm, dtype=np.uint8, count=self.w1s_bytes,
+                                    offset=off + w1_row_start * (self.H // 32),
+                                ).reshape(self.N, self.H // 32)
+                            )
+                            fp, off, _, shape = st_index[f"{base_k}.w2.weight_scale"]
+                            mm = self._mmap_pool.get(fp)
+                            w2s_views.append(
+                                np.ndarray(
+                                    shape=(self.H, w2s_col_len),
+                                    dtype=np.uint8,
+                                    buffer=mm,
+                                    offset=off + w2s_col_start,
+                                    strides=(shape[1], 1),
+                                )
+                            )
+                    self.host_banks[lid] = _MmapLayerBank(w1_views, w1s_views, w2_views, w2s_views)
+                shm_source = True
+            else:
+                self._mmap_pool = _MmapPool()
+                for lid in sorted_kt_layers:
+                    sub = layer_to_sub[lid]
+                    if self.dynamic_hot:
+                        log_ids = list(range(self.global_num_experts))
+                    else:
+                        p2l = meta.physical_to_logical_map_cpu[lid].tolist() if meta is not None else list(range(self.global_num_experts))
+                        log_ids = [int(p2l[self.num_gpu_experts + c_idx]) for c_idx in range(self.bank_size)]
+
+                    w1_views = []
+                    w1s_views = []
+                    w2_views = []
+                    w2s_views = []
+                    for log_e in log_ids:
+                        base_k = f"layers.{sub}.experts.{log_e}"
+                        fp, off, _, _ = st_index[f"{base_k}.w1.weight"]
+                        mm = self._mmap_pool.get(fp)
+                        w1_views.append(
+                            np.frombuffer(
+                                mm, dtype=np.uint8, count=self.w1_bytes,
+                                offset=off + w1_row_start * (self.H // 2),
+                            ).reshape(self.N, self.H // 2)
+                        )
+                        fp, off, _, _ = st_index[f"{base_k}.w1.weight_scale"]
+                        mm = self._mmap_pool.get(fp)
+                        w1s_views.append(
+                            np.frombuffer(
+                                mm, dtype=np.uint8, count=self.w1s_bytes,
+                                offset=off + w1_row_start * (self.H // 32),
+                            ).reshape(self.N, self.H // 32)
+                        )
+                        fp, off, _, shape = st_index[f"{base_k}.w2.weight"]
+                        mm = self._mmap_pool.get(fp)
+                        w2_views.append(
+                            np.ndarray(
+                                shape=(self.H, w2_col_byte_len),
+                                dtype=np.uint8,
+                                buffer=mm,
+                                offset=off + w2_col_byte_start,
+                                strides=(shape[1], 1),
+                            )
+                        )
+                        fp, off, _, shape = st_index[f"{base_k}.w2.weight_scale"]
+                        mm = self._mmap_pool.get(fp)
+                        w2s_views.append(
+                            np.ndarray(
+                                shape=(self.H, w2s_col_len),
+                                dtype=np.uint8,
+                                buffer=mm,
+                                offset=off + w2s_col_start,
+                                strides=(shape[1], 1),
+                            )
+                        )
+                    self.host_banks[lid] = _MmapLayerBank(w1_views, w1s_views, w2_views, w2s_views)
 
             self.bounce_slots = [_BounceSlot(self.G, self.N, self.H, pin=True) for _ in range(4)]
             self._single_ring = [_SingleExpertStage(self.N, self.H, pin=True) for _ in range(4)]
@@ -622,11 +724,83 @@ class MXFP4NonGatedStreamPrefill:
         self.slots = None
         dt = time.perf_counter() - t0
         mode = "all-logical (KT_HOT_DYNAMIC)" if self.dynamic_hot else "cold-only"
+        pin_tag = "bounce+shm" if shm_source else self.pin_mode
         print(
             f"[kt-stream-mxfp4-ng] rank {self.rank}: ready {len(self.host_banks)} layers x "
-            f"{self.bank_size} experts [{mode}, pin={self.pin_mode}] ({pinned_mib:.1f} MiB pinned) in {dt:.2f}s (G={self.G})",
+            f"{self.bank_size} experts [{mode}, pin={pin_tag}] ({pinned_mib:.1f} MiB pinned) in {dt:.2f}s (G={self.G})",
             flush=True,
         )
+
+    def _close_shm_mmaps(self) -> None:
+        for mm in self._shm_mmaps:
+            try:
+                mm.close()
+            except Exception:
+                pass
+        self._shm_mmaps.clear()
+
+    def _try_exchange_expert_shm(self, sorted_kt_layers: Sequence[int], kt_layers_map):
+        """Map kt-kernel's 4 non-gated MXFP4 memfd arenas (w1, w2, w1s, w2s) across TP ranks when available,
+        avoiding a second full-checkpoint safetensors page-cache copy in host RAM."""
+        if os.environ.get("KT_EXPERT_SHM", "0")[:1] != "1":
+            return {}
+        if self.num_gpu_experts > 0 and self.dynamic_hot:
+            return {}
+        from yuzuri.tree.srt.layers.moe import _kt_stream_arenas as _arena_io
+
+        per_rank = None
+        if self.rank == 0:
+            per_rank = {r: {} for r in range(self.world)}
+            usable = True
+            collected: Dict[int, List[List[Tuple[int, int, int]]]] = {}
+            for lid in sorted_kt_layers:
+                m = kt_layers_map.get(lid)
+                moe = getattr(getattr(m, "wrapper", None), "moe", None)
+                if moe is None or not hasattr(moe, "expert_arena_infos"):
+                    usable = False
+                    break
+                parts = moe.expert_arena_infos()
+                if not parts or len(parts) != self.world or len(parts[0]) != 4:
+                    usable = False
+                    break
+                for p in parts:
+                    if (
+                        p[0][2] < self.w1_bytes
+                        or p[1][2] < self.w2_bytes
+                        or p[0][1] < self.global_num_experts * p[0][2]
+                        or p[1][1] < self.global_num_experts * p[1][2]
+                    ):
+                        usable = False
+                        break
+                if not usable:
+                    break
+                collected[lid] = parts
+            if usable:
+                for r in range(self.world):
+                    for lid in sorted_kt_layers:
+                        per_rank[r][lid] = [collected[lid][r]]
+        with _arena_io.exchange(self.rank, 4, per_rank) as (infos, _, _):
+            if len(infos) != len(sorted_kt_layers):
+                return {}
+            mapped: Dict[int, Tuple[Tuple[mmap.mmap, int, int], ...]] = {}
+            opened: List[mmap.mmap] = []
+            try:
+                for lid in sorted_kt_layers:
+                    part = infos[lid][0]
+                    arenas = []
+                    for fd, sz, st in part:
+                        mm = mmap.mmap(fd, sz, flags=mmap.MAP_SHARED, prot=mmap.PROT_READ)
+                        opened.append(mm)
+                        arenas.append((mm, sz, st))
+                    mapped[lid] = tuple(arenas)
+            except Exception:
+                for mm in opened:
+                    try:
+                        mm.close()
+                    except Exception:
+                        pass
+                raise
+            return mapped
 
     def copy_expert_to_gpu(
         self,

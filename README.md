@@ -235,7 +235,7 @@ See [test commands and GPU checks](docs/details.md#tests).
 
 ## Related work
 
-- [LLM-Fold12](https://github.com/05yuki/LLM-Fold12) — exact 12-bit lossless BF16 weight packing (`p12`), pinned by `setup.sh` for Yuzuri's BF16 linear, MoE, hot-lend and `p12 LoRA` paths.
+- [Koyori](https://github.com/05yuki/koyori) — exact 12-bit lossless BF16 weight packing (`p12`), pinned by `setup.sh` for Yuzuri's BF16 linear, MoE, hot-lend and `p12 LoRA` paths.
 - [Strata](https://github.com/Niko1221/Strata) — lends GPU expert-cache slots to the prompt path inside its own engine; Yuzuri lends dense weights and KV pool pages as well, inside SGLang.
 
 ## License

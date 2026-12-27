@@ -169,6 +169,150 @@ class TestMxfp4NgBounce(unittest.TestCase):
         np.testing.assert_array_equal(dst_w2s.numpy(), w2s)
         np.testing.assert_array_equal(mir_w1[1].numpy(), w1)
 
+    def test_try_exchange_expert_shm_single_rank_maps_4_arenas(self):
+        import mmap as _mmap
+
+        mod = _load_module()
+        num_experts, N, H = 4, 64, 64
+        w1_b, w1s_b = N * (H // 2), N * (H // 32)
+        w2_b, w2s_b = H * (N // 2), H * (N // 32)
+        st_w1, st_w1s = (w1_b + 63) & ~63, (w1s_b + 63) & ~63
+        st_w2, st_w2s = (w2_b + 63) & ~63, (w2s_b + 63) & ~63
+
+        with tempfile.TemporaryDirectory() as td:
+            fds = []
+            for idx, st in enumerate((st_w1, st_w2, st_w1s, st_w2s)):
+                p = os.path.join(td, f"arena_{idx}.bin")
+                raw = bytearray(num_experts * st)
+                for e in range(num_experts):
+                    raw[e * st : e * st + 16] = bytes([idx * 16 + e] * 16)
+                with open(p, "wb") as f:
+                    f.write(raw)
+                fd = os.open(p, os.O_RDWR)
+                fds.append((fd, len(raw), st))
+            try:
+                fake_moe = types.SimpleNamespace(expert_arena_infos=lambda: [fds])
+                fake_layer = types.SimpleNamespace(wrapper=types.SimpleNamespace(moe=fake_moe))
+
+                inst = mod.MXFP4NonGatedStreamPrefill.__new__(mod.MXFP4NonGatedStreamPrefill)
+                inst.rank = 0
+                inst.world = 1
+                inst.num_gpu_experts = 0
+                inst.dynamic_hot = True
+                inst.global_num_experts = num_experts
+                inst.w1_bytes = w1_b
+                inst.w2_bytes = w2_b
+                inst.w1s_bytes = w1s_b
+                inst.w2s_bytes = w2s_b
+
+                old_shm = os.environ.get("KT_EXPERT_SHM")
+                os.environ["KT_EXPERT_SHM"] = "1"
+                try:
+                    mapped = inst._try_exchange_expert_shm([5], {5: fake_layer})
+                finally:
+                    if old_shm is None:
+                        os.environ.pop("KT_EXPERT_SHM", None)
+                    else:
+                        os.environ["KT_EXPERT_SHM"] = old_shm
+                self.assertEqual(list(mapped.keys()), [5])
+                self.assertEqual(len(mapped[5]), 4)
+                try:
+                    mm0, _sz0, st0 = mapped[5][0]
+                    v = np.frombuffer(mm0, dtype=np.uint8, count=w1_b, offset=2 * st0)
+                    val0 = int(v[0])
+                    del v
+                    self.assertEqual(val0, 2)
+                finally:
+                    for mm, _, _ in mapped[5]:
+                        mm.close()
+            finally:
+                for fd, _, _ in fds:
+                    os.close(fd)
+
+    def test_try_exchange_expert_shm_two_ranks_survives_scm_rights_fd_close(self):
+        """Rank > 0 receives transient SCM_RIGHTS fds that _kt_stream_arenas.receive() closes on exit;
+        _try_exchange_expert_shm must mmap them inside the contextmanager so rank 1 avoids EBADF."""
+        import threading
+
+        mod = _load_module()
+        num_experts, N, H = 4, 64, 64
+        w1_b, w1s_b = N * (H // 2), N * (H // 32)
+        w2_b, w2s_b = H * (N // 2), H * (N // 32)
+        st_w1, st_w1s = (w1_b + 63) & ~63, (w1s_b + 63) & ~63
+        st_w2, st_w2s = (w2_b + 63) & ~63, (w2s_b + 63) & ~63
+
+        with tempfile.TemporaryDirectory() as td:
+            rank_fds = [[], []]
+            for rk in (0, 1):
+                for idx, st in enumerate((st_w1, st_w2, st_w1s, st_w2s)):
+                    p = os.path.join(td, f"r{rk}_arena_{idx}.bin")
+                    raw = bytearray(num_experts * st)
+                    for e in range(num_experts):
+                        raw[e * st : e * st + 16] = bytes([rk * 64 + idx * 16 + e] * 16)
+                    with open(p, "wb") as f:
+                        f.write(raw)
+                    fd = os.open(p, os.O_RDWR)
+                    rank_fds[rk].append((fd, len(raw), st))
+            try:
+                fake_moe = types.SimpleNamespace(expert_arena_infos=lambda: rank_fds)
+                fake_layer = types.SimpleNamespace(wrapper=types.SimpleNamespace(moe=fake_moe))
+
+                def _make_inst(rk: int):
+                    inst = mod.MXFP4NonGatedStreamPrefill.__new__(mod.MXFP4NonGatedStreamPrefill)
+                    inst.rank = rk
+                    inst.world = 2
+                    inst.num_gpu_experts = 0
+                    inst.dynamic_hot = True
+                    inst.global_num_experts = num_experts
+                    inst.w1_bytes = w1_b
+                    inst.w2_bytes = w2_b
+                    inst.w1s_bytes = w1s_b
+                    inst.w2s_bytes = w2s_b
+                    return inst
+
+                results = [None, None]
+                errors = []
+
+                def _run_rank(rk: int):
+                    try:
+                        inst = _make_inst(rk)
+                        results[rk] = inst._try_exchange_expert_shm([5], {5: fake_layer} if rk == 0 else {})
+                    except Exception as exc:  # noqa: BLE001
+                        errors.append((rk, exc))
+
+                old_shm = os.environ.get("KT_EXPERT_SHM")
+                os.environ["KT_EXPERT_SHM"] = "1"
+                try:
+                    t1 = threading.Thread(target=_run_rank, args=(1,))
+                    t0 = threading.Thread(target=_run_rank, args=(0,))
+                    t1.start()
+                    t0.start()
+                    t0.join(timeout=10.0)
+                    t1.join(timeout=10.0)
+                finally:
+                    if old_shm is None:
+                        os.environ.pop("KT_EXPERT_SHM", None)
+                    else:
+                        os.environ["KT_EXPERT_SHM"] = old_shm
+
+                self.assertEqual(errors, [])
+                for rk in (0, 1):
+                    self.assertIsNotNone(results[rk])
+                    self.assertEqual(list(results[rk].keys()), [5])
+                    try:
+                        mm0, _sz, st0 = results[rk][5][0]
+                        v = np.frombuffer(mm0, dtype=np.uint8, count=w1_b, offset=3 * st0)
+                        got = int(v[0])
+                        del v
+                        self.assertEqual(got, rk * 64 + 3)
+                    finally:
+                        for mm, _, _ in results[rk][5]:
+                            mm.close()
+            finally:
+                for rk in (0, 1):
+                    for fd, _, _ in rank_fds[rk]:
+                        os.close(fd)
+
 
 if __name__ == "__main__":
     unittest.main()

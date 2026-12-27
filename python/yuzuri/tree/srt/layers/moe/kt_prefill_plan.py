@@ -31,6 +31,8 @@ With a cost in the environment nothing is measured: KT_PREFILL_PLAN_COST="FIXED_
 cost(c, s) = FIXED + ROW * c + SEQ * s (+ CARRY for a chunk after the first of a window), and
 KT_PREFILL_PLAN_ROW_KB alone is cost = ROW * c.
 """
+from __future__ import annotations
+
 import math
 import os
 
@@ -124,7 +126,16 @@ def _at(pts, s):
         return v
     a = max(g for q, g in pts if q <= last - third)
     b = max([g for q, g in pts if q > last - third] or [a])
-    return v + max(0.0, b - a) / third * (s - last)
+    if b <= a:
+        return v
+    qa = max(q for q, g in pts if q <= last - third and g == a)
+    qb = min(q for q, g in pts if q > last - third and g == b)
+    # When a small tail chunk (e.g. 1,024 rows) ran near seq=0 and then once again tens of thousands of
+    # tokens later with no intermediate forwards of that size, divide (b - a) by the actual unmeasured span
+    # (qb - qa) rather than attributing the entire gap's rise to `third` (which overstates the slope ~3x).
+    step = pts[0][0]
+    span = (qb - qa) if (qb - qa) > (third + step) else third
+    return v + (b - a) / span * (s - last)
 
 
 def _entry(r, s):

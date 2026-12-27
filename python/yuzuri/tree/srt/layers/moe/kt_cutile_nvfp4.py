@@ -202,14 +202,26 @@ def checkpoint_activations(path: str) -> str:
         return c.get("quantization_config") or c.get("text_config", {}).get("quantization_config") or \
             c.get("quantization") or {}
 
+    idx_path = os.path.join(path, "model.safetensors.index.json")
+    has_idx = os.path.exists(idx_path)
+    idx = json.load(open(idx_path))["weight_map"] if has_idx else {}
+    has_scales = any(".experts." in k and k.endswith((".input_global_scale", ".input_scale")) for k in idx)
+
     q = qcfg("config.json") or qcfg("hf_quant_config.json")
     acts = [g.get("input_activations") for g in (q.get("config_groups") or {}).values() if isinstance(g, dict)]
     if any(a and a.get("dynamic") for a in acts):
+        # Data-free compressed-tensors NVFP4 checkpoints emit input_activations={dynamic: true, observer: null}
+        # with no serialized input_global_scale tensors; SGLang's CompressedTensorsW4A4Nvfp4MoE leaves its
+        # w13_input_global_scale parameter uninitialized (dividing 1/0 -> NaN), whereas the checkpoint's stored
+        # tensors and kt-kernel CPU experts are weight-only W4A16.
+        if has_idx and not has_scales and all(a.get("observer") is None for a in acts if a and a.get("dynamic")):
+            return "none"
         return "dynamic"
     if any(acts):
+        if has_idx and not has_scales:
+            return "none"
         return "static"
-    idx = json.load(open(os.path.join(path, "model.safetensors.index.json")))["weight_map"]
-    if any(".experts." in k and k.endswith((".input_global_scale", ".input_scale")) for k in idx):
+    if has_scales:
         # named but not calibrated: every stored activation global exactly 1 is a placeholder (one checkpoint's
         # experts; its own method runs them W4A16), and W4A4 under it would clip each block at e4m3's range
         checkpoint_layer_globals(path)

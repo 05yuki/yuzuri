@@ -1,4 +1,4 @@
-"""LLM-Fold12 (p12) 12-bit exact lossless BF16 weight runtime for Yuzuri.
+"""Koyori (p12) 12-bit exact lossless BF16 weight runtime for Yuzuri.
 
 Each BF16 weight is stored losslessly as:
   - sm:     uint8  [rows, cols]       sign (bit 7) + 7-bit mantissa (bits 0..6)
@@ -65,7 +65,7 @@ def _lib():
         return _LIB
     lib = ctypes.CDLL(_find_lib_path())
 
-    # Linear kernels (LLM-Fold12 core p12_v2.cu ABI: 16-byte exp_lut as int64 lut_lo, int64 lut_hi)
+    # Linear kernels (Koyori core p12_v2.cu ABI: 16-byte exp_lut as int64 lut_lo, int64 lut_hi)
     lib.unpack_bf16_u16.restype = None
     lib.unpack_bf16_u16.argtypes = [
         ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
@@ -192,19 +192,30 @@ _PACK_TMP_BYTES = 48
 def pack_linear_bf16_gpu(
     w_2d: torch.Tensor,
     chunk_rows: Optional[int] = None,
+    *,
+    free_src_on_tight_vram: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int, int]:
     """Bit-exact GPU p12 packing for a 2D [N, K] BF16 weight matrix (-0.0 -> +0.0).
     Packs in chunks of rows. A chunk's temporaries (int32 and bool planes of the chunk, _PACK_TMP_BYTES an element
-    at the peak) take at most half of what the card has free after the planes are made, whatever the width."""
+    at the peak) take at most half of what the card has free after the planes are made, whatever the width.
+    When `free_src_on_tight_vram=True` and VRAM cannot hold both the BF16 source and the 12-bit planes simultaneously,
+    the source is staged to host RAM and its GPU storage released before allocating the smaller 12-bit planes."""
     assert w_2d.dim() == 2 and w_2d.dtype == torch.bfloat16, f"expected 2D bf16, got {w_2d.shape} {w_2d.dtype}"
     rows, cols = w_2d.shape
     assert cols % 2 == 0, f"cols must be even, got {cols}"
     dev = w_2d.device
+    w_src = w_2d
     if chunk_rows is None:
         # what the driver has after torch's cache goes back: cached blocks are in pieces a chunk may not fit
         torch.cuda.synchronize(dev)
         torch.cuda.empty_cache()
         room = torch.cuda.mem_get_info(dev)[0] - rows * cols * 3 // 2
+        if room < 2 * cols * _PACK_TMP_BYTES and free_src_on_tight_vram and w_2d.is_cuda:
+            w_src = w_2d.detach().to("cpu", non_blocking=False)
+            w_2d.untyped_storage().resize_(0)
+            torch.cuda.synchronize(dev)
+            torch.cuda.empty_cache()
+            room = torch.cuda.mem_get_info(dev)[0] - rows * cols * 3 // 2
         if room < 2 * cols * _PACK_TMP_BYTES:
             raise RuntimeError(
                 f"p12: packing a [{rows}, {cols}] BF16 weight needs {rows * cols * 3 / 2**21:.0f} MiB for its planes and "
@@ -216,12 +227,13 @@ def pack_linear_bf16_gpu(
     h = torch.zeros(256, dtype=torch.float64, device=dev)
     for r0 in range(0, rows, chunk_rows):
         r1 = min(rows, r0 + chunk_rows)
-        u = w_2d[r0:r1].contiguous().view(torch.int16).to(torch.int32) & 0xFFFF
+        chunk_bf16 = w_src[r0:r1].to(dev, non_blocking=False) if not w_src.is_cuda else w_src[r0:r1]
+        u = chunk_bf16.contiguous().view(torch.int16).to(torch.int32) & 0xFFFF
         nz_mask = (u != 0) & (u != 0x8000)
         exp_nz = ((u >> 7) & 0xFF)[nz_mask]
         if exp_nz.numel() > 0:
             h += torch.bincount(exp_nz, minlength=256).double()
-        del u, nz_mask, exp_nz
+        del chunk_bf16, u, nz_mask, exp_nz
     cs = torch.cat([torch.zeros(1, dtype=torch.float64, device=dev), h.cumsum(0)])
     base = int((cs[15:] - cs[:-15]).argmax().item())
 
@@ -237,7 +249,8 @@ def pack_linear_bf16_gpu(
     n_esc = 0
     for r0 in range(0, rows, chunk_rows):
         r1 = min(rows, r0 + chunk_rows)
-        u = w_2d[r0:r1].contiguous().view(torch.int16).to(torch.int32) & 0xFFFF
+        chunk_bf16 = w_src[r0:r1].to(dev, non_blocking=False) if not w_src.is_cuda else w_src[r0:r1]
+        u = chunk_bf16.contiguous().view(torch.int16).to(torch.int32) & 0xFFFF
         exp = (u >> 7) & 0xFF
         code = exp - base
         esc = (code < 0) | (code > 14)
@@ -255,7 +268,7 @@ def pack_linear_bf16_gpu(
             ev_parts.append(ebits.view(torch.bfloat16).float())
         n_esc += int(esc.sum().item())
         rows_nz = cols_nz = ebits = None
-        del u, exp, code, esc, sm_c, code_u8, nz, idx
+        del chunk_bf16, u, exp, code, esc, sm_c, code_u8, nz, idx
 
     rowptr = torch.zeros(rows + 1, dtype=torch.int32, device=dev)
     rowptr[1:] = row_counts.cumsum(0).to(torch.int32)

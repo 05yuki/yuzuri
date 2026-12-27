@@ -442,6 +442,8 @@ def _rows_now(index: int, loc, seq: int = 0) -> None:
     except ImportError:
         in_window = False
     if not in_window:
+        if HOST is not None and HOST.get("_extend_room_active"):
+            return
         host_in_flight(index, "an extend's rows", window=False, loc=loc)
         return
     ts = [t for t in HOST_MADE if t.device.index == index]
@@ -551,6 +553,27 @@ def _rows_now(index: int, loc, seq: int = 0) -> None:
 VOCAB = 0  # the model's vocabulary without a host pool to say it (kt_lend.before_forward; -1: asked, unknown)
 
 
+def logprob_chunk_cap(vocab: int) -> int:
+    """Rank-symmetric max input-logprob chunk rows derived from vocab_size and decode free-VRAM margin.
+
+    Each input-logprob row materializes TP-gathered full-vocab FP32/BF16 logits + local shard (~8 * vocab bytes).
+    Bounding chunk peak memory to half of margin() prevents non-streamed NLL / scoring extends (< stream threshold)
+    from OOMing in decode memory when 7+ GiB of lent dense/MoE weights remain resident on 16 GiB cards.
+    """
+    raw_env = os.environ.get("SGLANG_LOGPROB_CHUNK_SIZE")
+    if raw_env is not None and raw_env.strip() != "":
+        try:
+            return max(0, int(raw_env))
+        except ValueError:
+            pass
+    v = int(vocab or 0)
+    if v <= 0:
+        return 0
+    budget = max(64 << 20, margin() // 2)
+    rows = budget // max(8 * v, 1)
+    return max(64, int(rows) & ~63)
+
+
 def extend_room(device, rows=None, logprobs: bool = True, forward_batch=None) -> None:
     """kt_lend.before_forward, before a forward that does not stream (decode's memory): its KV rows on the card
     (_extend_rows), then the card's free memory up to what this forward takes (KT_HOST_KV_MARGIN_MB; rows: what the
@@ -572,11 +595,19 @@ def extend_room(device, rows=None, logprobs: bool = True, forward_batch=None) ->
             row = float(kt_prefill_plan.ROW or 0)
         except Exception:
             row = 0.0
-        own = int(row * int(rows)) + (2 * 4 * int(rows) * (int((HOST or {}).get("vocab", 0) or 0) or max(VOCAB, 0)) if logprobs else 0)
+        vsz = int((HOST or {}).get("vocab", 0) or 0) or max(VOCAB, 0)
+        lp_rows = int(rows)
+        if logprobs and vsz > 0:
+            lp_cap = logprob_chunk_cap(vsz)
+            if lp_cap > 0:
+                lp_rows = min(lp_rows, lp_cap)
+        own = int(row * int(rows)) + (2 * 4 * lp_rows * vsz if logprobs else 0)
     # the forward's own memory stays out of the room its rows come into: without it the rows took what was free,
     # the forward was short of its logprobs, the rows went back, and the next forward brought them in again; twelve
     # 256-token scoring forwards after a 131K prompt each moved 0.84 GiB in and 0.94 out until none were left on the
     # card and the thirteenth did not fit (Flash-Next NVFP4 on one card, 11-11)
+    if HOST is not None:
+        HOST["_extend_room_active"] = True
     if host and forward_batch is not None:
         _extend_rows(index, forward_batch, reserve=own + (64 << 20))
     need = margin() + own
@@ -649,6 +680,16 @@ def maybe_place(forward_batch) -> None:
                 HOST["past_card"] = int(HOST.get("past_card", 0) or 0) + 1
                 print(f"[kt-host-kv] HOST ROWS IN A PREFILL: an extend of {int(loc.numel())} rows writes pages up to "
                       f"{int(loc.max())}, the card holds the first {held} ({HOST['past_card']} so far)", flush=True)
+            seq_loc = HOST.pop("_extend_seq_locs", None)
+            held_now = _card_tokens(index)
+            has_host_ext = False
+            if held_now is not None:
+                if loc is not None and loc.numel() > 0 and int(loc.max()) >= held_now and not _spot_covered(index, loc):
+                    has_host_ext = True
+                elif seq_loc is not None and seq_loc.numel() > 0 and int(seq_loc.max()) >= held_now and not _spot_covered(index, seq_loc):
+                    has_host_ext = True
+            HOST["extend_has_host_rows"] = has_host_ext
+            HOST.pop("_extend_room_active", None)
             if os.environ.get("KT_HOST_KV_DEBUG") == "1":
                 a = _pool_allocator()
                 if loc is not None and loc.numel() > 256:
@@ -659,13 +700,20 @@ def maybe_place(forward_batch) -> None:
                           f"{getattr(a, 'need_sort', None)}, free {None if fp is None else len(fp)}"
                           f"{'' if fp is None or not len(fp) else f' from {int(fp[0])} (min {int(fp.min())})'}",
                           flush=True)
-        elif mode is not None and mode.is_decode() and HOST.get("seen_extend"):
-            HOST["seen_extend"] = False
-            HOST.pop("rows_freed", None)
-            FLIGHT["ahead"] = 0
-            host_in_flight(torch.cuda.current_device(), "decode after an extend")
-        elif mode is not None and mode.is_decode() and HOST.pop("rows_freed", False):
-            host_in_flight(torch.cuda.current_device(), "decode after rows went free")
+        elif mode is not None and mode.is_decode():
+            HOST.pop("_extend_room_active", None)
+            HOST.pop("_extend_seq_locs", None)
+            HOST["extend_has_host_rows"] = False
+            if HOST.get("seen_extend"):
+                HOST["seen_extend"] = False
+                HOST.pop("rows_freed", None)
+                FLIGHT["ahead"] = 0
+                host_in_flight(torch.cuda.current_device(), "decode after an extend")
+            elif HOST.pop("rows_freed", False):
+                host_in_flight(torch.cuda.current_device(), "decode after rows went free")
+        else:
+            HOST.pop("_extend_seq_locs", None)
+            HOST["extend_has_host_rows"] = False
         return
     mode = getattr(forward_batch, "forward_mode", None)
     if mode is None:
@@ -1018,6 +1066,7 @@ def _ensure_host_for_loc(index: int, loc) -> None:
     if hi_tok <= 0:
         return
     mapped = 0
+    synced = False
     for t in HOST_MADE:
         if t.device.index != index:
             continue
@@ -1026,6 +1075,9 @@ def _ensure_host_for_loc(index: int, loc) -> None:
         want_rows = min(i["rows"], (hi_tok + tr - 1) // tr + 1)
         if want_rows <= i["dev"] or want_rows <= i.get("host_hi", 0):
             continue
+        if not synced:
+            torch.cuda.synchronize(index)
+            synced = True
         lo_row = max(i["dev"], i.get("host_hi", 0))
         ptr = ctypes.c_void_p(t.data_ptr())
         ok = True
@@ -1530,10 +1582,14 @@ def host_in_flight(index: int, why: str, extra: int = 0, limit=None, window: boo
         else:
             hi = mid - 1
     moved = 0
+    synced = bool(extra)
     for t in ts:
         rows = rows_at(t, lo)
         if rows <= _info(t)["dev"]:
             continue
+        if not synced:
+            torch.cuda.synchronize(index)
+            synced = True
         n = _set_rows(t, rows)
         if n < 0:
             raise torch.OutOfMemoryError(f"kv_vmm: placing the pool's rows in flight on cuda:{index}")
@@ -1673,10 +1729,14 @@ def host_fill(index: int, floor: int = 0) -> int:
             hi = mid - 1
     est = cost(lo)
     moved = 0
+    synced = False
     for t in ts:
         rows = rows_at(t, lo)
         if rows <= _info(t)["dev"]:
             continue
+        if not synced:
+            torch.cuda.synchronize(index)
+            synced = True
         n = _set_rows(t, rows)
         if n < 0:
             raise torch.OutOfMemoryError(f"kv_vmm: placing the pool's rows on cuda:{index}")
@@ -1806,6 +1866,14 @@ def _spots_out(index: int, before=None, keep=None) -> int:
     return got
 
 
+def evict_spots(index: int) -> int:
+    """Move all host-KV card spots on device `index` back to host memory before a VMM restore/take-back
+    so `cuMemCreate` never fails or steals prefill working room while reclaimable spots sit on the card."""
+    if HOST is None:
+        return 0
+    return _spots_out(index)
+
+
 def _spot_covered(index: int, loc) -> bool:
     """Every row these tokens write is on the card: in its first rows or in a spot."""
     for t in (t for t in HOST_MADE if t.device.index == index):
@@ -1817,11 +1885,17 @@ def _spot_covered(index: int, loc) -> bool:
     return True
 
 
-# The requests in flight: req pool index -> (the highest token its rows reach, its length), noted at its extends and
-# every 256th decode forward (kt_lend.before_forward); a request whose pool slot is free again is gone.
+# The requests in flight: req pool index -> (the highest token its rows reach, its length, its req_generation),
+# noted at its extends and every 256th decode forward (kt_lend.before_forward); a request whose pool slot is free
+# again (or reused by a newer req_generation before flight_note runs) is gone.
 # plan: the cached prefix a planned prompt will read (its tokens), until the prompt's first forward names its rows.
 # ahead: the tokens a planned prompt has yet to write.
 FLIGHT = {"pool": None, "top": {}, "n": 0, "now": None, "plan": None, "ahead": 0}
+
+
+def extend_has_host_rows() -> bool:
+    """True during an extend forward whose sequence KV rows reach past card-resident rows and active spots."""
+    return bool(HOST is not None and HOST.get("extend_has_host_rows"))
 
 
 def flight_note(forward_batch) -> None:
@@ -1835,6 +1909,8 @@ def flight_note(forward_batch) -> None:
     if ext:
         FLIGHT["plan"] = None
     if not ext:
+        HOST.pop("_extend_seq_locs", None)
+        HOST["extend_has_host_rows"] = False
         if not mode.is_decode():
             return
         FLIGHT["n"] += 1
@@ -1844,17 +1920,24 @@ def flight_note(forward_batch) -> None:
     if idx is None or lens is None:
         return
     r2t = pool.req_to_token
+    req_gen = getattr(pool, "req_generation", None)
+    seq_locs = [] if ext else None
     for i, n in zip(idx.tolist(), lens.tolist()):
         i, n = int(i), min(int(n), r2t.shape[1])
         if i < 0 or n <= 0 or i >= r2t.shape[0]:
             continue
-        FLIGHT["top"][i] = (int(r2t[i, :n].max()), n)
+        gen = int(req_gen[i]) if req_gen is not None and i < len(req_gen) else None
+        FLIGHT["top"][i] = (int(r2t[i, :n].max()), n, gen)
+        if seq_locs is not None:
+            seq_locs.append(r2t[i, :n].long())
         if not ext and any(SPOTS.values()):
             # a request decoding in spots: the chunk its last tokens moved into, while there is room
             index = torch.cuda.current_device()
             w = _spot_want(index, r2t[i, max(0, n - 256):n], SPOT_GEN[0])
             if w:
                 _spot_place(index, w, SPOT_GEN[0], 256, "decode in spots", _room_now(index))
+    if seq_locs is not None:
+        HOST["_extend_seq_locs"] = torch.cat(seq_locs) if seq_locs else None
 
 
 def _top_spotted(index: int, top: int) -> bool:
@@ -1872,15 +1955,27 @@ def _top_spotted(index: int, top: int) -> bool:
     return bool(ts)
 
 
+def _flight_purge(pool) -> None:
+    """Drop slots that returned to free_slots or whose req_generation advanced on LIFO reuse before flight_note."""
+    free = set(pool.free_slots)
+    req_gen = getattr(pool, "req_generation", None)
+    dead = []
+    for i, v in FLIGHT["top"].items():
+        if i in free:
+            dead.append(i)
+        elif req_gen is not None and len(v) >= 3 and v[2] is not None and i < len(req_gen) and int(req_gen[i]) != v[2]:
+            dead.append(i)
+    for i in dead:
+        del FLIGHT["top"][i]
+
+
 def _flight_refresh(index: int) -> None:
     """FLIGHT["now"]: the highest token a request in flight holds outside spots; -1 with none, None when unknown."""
     pool = FLIGHT["pool"]
     if pool is None:
         FLIGHT["now"] = None
         return
-    free = set(pool.free_slots)
-    for i in [i for i in FLIGHT["top"] if i in free]:
-        del FLIGHT["top"][i]
+    _flight_purge(pool)
     tops = [v[0] for v in FLIGHT["top"].values()]
     if FLIGHT["plan"] is not None and FLIGHT["plan"].numel():
         tops.append(int(FLIGHT["plan"].max()))
@@ -1892,7 +1987,8 @@ def _flight_locs():
     pool = FLIGHT["pool"]
     if pool is None:
         return None
-    locs = [pool.req_to_token[i, :n[1]].long() for i, n in FLIGHT["top"].items()]
+    _flight_purge(pool)
+    locs = [pool.req_to_token[i, :v[1]].long() for i, v in FLIGHT["top"].items()]
     if FLIGHT["plan"] is not None and FLIGHT["plan"].numel():
         locs.append(FLIGHT["plan"].long().to(pool.req_to_token.device))
     return torch.cat(locs) if locs else None

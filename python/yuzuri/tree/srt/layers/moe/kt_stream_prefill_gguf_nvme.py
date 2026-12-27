@@ -530,11 +530,11 @@ class KTStreamPrefillGGUFNVMe(_MmqGroup, _SglDequant, P.KTStreamPrefillGGUF):
         rb.head[pi] = off - lo
         j = 0
         while j < n:
-            if ptrs[j] is not None:
+            if ptrs[j] is not None and ptrs[j][pi]:
                 j += 1
                 continue
             j0 = j
-            while j < n and ptrs[j] is None:
+            while j < n and not (ptrs[j] is not None and ptrs[j][pi]):
                 j += 1
             r_off = off + j0 * pb
             r_lo = r_off // ALIGN * ALIGN
@@ -542,7 +542,7 @@ class KTStreamPrefillGGUFNVMe(_MmqGroup, _SglDequant, P.KTStreamPrefillGGUF):
             self._bytes += (j - j0) * pb
         base_ptr = buf.data_ptr() + (off - lo)
         for j, p_ in enumerate(ptrs):
-            if p_ is not None:
+            if p_ is not None and p_[pi]:
                 ctypes.memmove(base_ptr + j * pb, p_[pi], pb)
                 self._cache_bytes += pb
         self._t_read += time.perf_counter() - t0

@@ -13,7 +13,7 @@ from yuzuri.hooks._seam import SeamError, wrap
 REPLACES = ["srt/mem_cache/unified_radix_cache.py"]
 
 _IN = threading.local()
-_CALL = "comp.free_out_of_window_slots(req, len(radix_key) - 1, insert_params)"
+_NEEDS = ("comp.free_out_of_window_slots(", "len(radix_key) - 1")
 _TAIL = "reprefill_tail_tokens"
 
 
@@ -48,7 +48,8 @@ def _install(m):
     def make_free(orig):
         def free_out_of_window_slots(self, req, pre_len, *args, **kwargs):
             c = getattr(_IN, "cache", None)
-            if c is not None:
+            insert_params = args[0] if args else kwargs.get("insert_params")
+            if c is not None and not getattr(insert_params, "mamba_checkpoint_dropped", False):
                 pre_len = pre_len - int(getattr(c, tail_name)(req) or 0)
             return orig(self, req, pre_len, *args, **kwargs)
 
@@ -61,7 +62,7 @@ def _install(m):
                         "hook reads the tail from one such method and has nothing to read it from in this SGLang")
     tail_name = tails[0]
     for name, params in todo:
-        wrap(cache, name, params, make_outer, needs=(_CALL,))
+        wrap(cache, name, params, make_outer, needs=_NEEDS)
     from sglang.srt.mem_cache.unified_cache.components import swa
 
     wrap(swa.SWAComponent, "free_out_of_window_slots", ["self", "req", "pre_len", "..."], make_free)

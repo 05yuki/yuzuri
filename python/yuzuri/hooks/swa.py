@@ -42,33 +42,69 @@ def _install_chunk_in_flight(m):
         flag = getattr(batch, "enable_overlap", None)
         return flag if flag is not None else m.get_schedule().launches_before_result
 
-    def make_outer(orig):
-        def maybe_evict_swa(self):
-            # the one call of _evict_swa that subtracts the launch chunk: an extend batch, overlap on, no prefix sharing
-            _IN.on = bool(self.tree_cache.supports_swa() and self.forward_mode.is_extend() and _overlap(self)
-                          and not self.tree_cache.supports_prefix_sharing())
+    if hasattr(m.ScheduleBatch, "_evict_swa"):
+        def make_outer(orig):
+            def maybe_evict_swa(self):
+                # the one call of _evict_swa that subtracts the launch chunk: an extend batch, overlap on, no prefix sharing
+                _IN.on = bool(self.tree_cache.supports_swa() and self.forward_mode.is_extend() and _overlap(self)
+                              and not self.tree_cache.supports_prefix_sharing())
+                try:
+                    return orig(self)
+                finally:
+                    _IN.on = False
+
+            return maybe_evict_swa
+
+        def make_inner(orig):
+            def _evict_swa(self, req, pre_len, *args, **kwargs):
+                if getattr(_IN, "on", False):
+                    from sglang.srt.layers.moe import kt_prefill_plan
+
+                    launch = m.get_schedule().chunked_prefill_size
+                    flight = kt_prefill_plan.chunk_in_flight(req, launch)
+                    pre_len = pre_len + (launch if launch > 0 else 0) - (flight if flight > 0 else 0)
+                return orig(self, req, pre_len, *args, **kwargs)
+
+            return _evict_swa
+
+        wrap(m.ScheduleBatch, "maybe_evict_swa", ["self"], make_outer, adds=("kt_prefill_plan",),
+             needs=("get_schedule().chunked_prefill_size", "self._evict_swa(req, pre_len)"))
+        wrap(m.ScheduleBatch, "_evict_swa", ["self", "req", "pre_len", "..."], make_inner)
+        return
+
+    import importlib
+
+    wr = importlib.import_module("sglang.srt.mem_cache.window_retirement")
+
+    def make_prefill(orig):
+        def _retire_prefill_windows(batch):
+            shared = batch.tree_cache.supports_prefix_sharing()
+            retirement = wr.window_retirement(shares_prefixes=shared)
+            _IN.on = bool(retirement.prefill_waits_for_result)
             try:
-                return orig(self)
+                return orig(batch)
             finally:
                 _IN.on = False
 
-        return maybe_evict_swa
+        return _retire_prefill_windows
 
-    def make_inner(orig):
-        def _evict_swa(self, req, pre_len, *args, **kwargs):
+    def make_retire(orig):
+        def retire_window(req, frontier, tree_cache, *args, **kwargs):
             if getattr(_IN, "on", False):
                 from sglang.srt.layers.moe import kt_prefill_plan
 
-                launch = m.get_schedule().chunked_prefill_size
+                launch = wr.get_schedule().chunked_prefill_size or 0
                 flight = kt_prefill_plan.chunk_in_flight(req, launch)
-                pre_len = pre_len + (launch if launch > 0 else 0) - (flight if flight > 0 else 0)
-            return orig(self, req, pre_len, *args, **kwargs)
+                frontier = frontier + (launch if launch > 0 else 0) - (flight if flight > 0 else 0)
+            return orig(req, frontier, tree_cache, *args, **kwargs)
 
-        return _evict_swa
+        return retire_window
 
-    wrap(m.ScheduleBatch, "maybe_evict_swa", ["self"], make_outer, adds=("kt_prefill_plan",),
-         needs=("get_schedule().chunked_prefill_size", "self._evict_swa(req, pre_len)"))
-    wrap(m.ScheduleBatch, "_evict_swa", ["self", "req", "pre_len", "..."], make_inner)
+    wrap(m.ScheduleBatch, "maybe_evict_swa", ["self"], lambda orig: orig,
+         needs=("retire_batch_windows(self)",))
+    wrap(wr, "_retire_prefill_windows", ["batch"], make_prefill, adds=("kt_prefill_plan",),
+         needs=("retirement.prefill_retire_lag", "retire_window(req, batch.prefix_lens[i] - lag, cache)"))
+    wrap(wr, "retire_window", ["req", "frontier", "tree_cache", "..."], make_retire)
 
 
 after_import("sglang.srt.model_executor.pool_configurator", _install_pool_guard)

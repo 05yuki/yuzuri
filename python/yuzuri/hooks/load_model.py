@@ -10,13 +10,44 @@ from yuzuri.hooks._seam import wrap
 REPLACES = ["srt/model_executor/model_runner_components/load_model_utils.py"]
 
 
-def _install(m):
-    if os.environ.get("SGLANG_UNBALANCED_LOAD_TIMEOUT_S"):
-        if not isinstance(getattr(m, "UNBALANCED_MODEL_LOADING_TIMEOUT_S", None), int):
-            from yuzuri.hooks._seam import SeamError
+def _set_unbalanced_load_timeout(m, raw_timeout) -> None:
+    from datetime import timedelta
+    from yuzuri.hooks._seam import SeamError
 
-            raise SeamError(f"yuzuri: {m.__name__} has no UNBALANCED_MODEL_LOADING_TIMEOUT_S")
-        m.UNBALANCED_MODEL_LOADING_TIMEOUT_S = int(os.environ["SGLANG_UNBALANCED_LOAD_TIMEOUT_S"])
+    has_legacy = isinstance(getattr(m, "UNBALANCED_MODEL_LOADING_TIMEOUT_S", None), int)
+    coord = None
+    has_coord = False
+    if not has_legacy:
+        try:
+            import importlib
+
+            coord = importlib.import_module("sglang.srt.weight_cache.coordinator")
+        except ImportError:
+            coord = None
+        kwdefs = getattr(getattr(coord, "sync_ranks", None), "__kwdefaults__", None) if coord is not None else None
+        has_coord = (
+            coord is not None
+            and isinstance(getattr(coord, "_LOAD_TIMEOUT", None), timedelta)
+            and isinstance(kwdefs, dict)
+            and isinstance(kwdefs.get("timeout"), timedelta)
+        )
+    if not has_legacy and not has_coord:
+        raise SeamError(
+            f"yuzuri: neither {m.__name__}.UNBALANCED_MODEL_LOADING_TIMEOUT_S nor "
+            "sglang.srt.weight_cache.coordinator._LOAD_TIMEOUT / sync_ranks(timeout=...) exists"
+        )
+    if raw_timeout:
+        sec = int(raw_timeout)
+        if has_legacy:
+            m.UNBALANCED_MODEL_LOADING_TIMEOUT_S = sec
+        else:
+            td = timedelta(seconds=sec)
+            coord._LOAD_TIMEOUT = td
+            coord.sync_ranks.__kwdefaults__["timeout"] = td
+
+
+def _install(m):
+    _set_unbalanced_load_timeout(m, os.environ.get("SGLANG_UNBALANCED_LOAD_TIMEOUT_S"))
 
     def make(orig):
         def maybe_downgrade_dtype_for_legacy_gpu(*, model_config):

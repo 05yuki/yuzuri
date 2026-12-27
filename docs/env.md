@@ -6,7 +6,7 @@ The launcher sets what a run needs. A variable here is a switch for a measuremen
 
 Default is the value the code falls back to. A dash means the code only checks whether it is set, or takes the default from elsewhere.
 
-350 names.
+352 names.
 
 ## KT_
 
@@ -28,6 +28,7 @@ Default is the value the code falls back to. A dash means the code only checks w
 | `KT_DENSE_PREFILL_MXFP8` | `"1"` | hc_mix_m1.py |
 | `KT_EXPERT_CACHE_LIVE_SIZE` | - | loader_seams.py |
 | `KT_EXPERT_CACHE_POST_LOAD_BYTES` | `"0"` | loader_seams.py |
+| `KT_EXPERT_SHM` | `"0"` | kt_stream_prefill_mxfp4_ng.py |
 | `KT_EXPERT_SHM_HUGEPAGE` | `"0"` | kt_stream_prefill_nvfp4.py |
 | `KT_FAST_PINNED` | - | kt_pinned.py |
 | `KT_FAST_PINNED_MIN` | `str(64 << 20)` | kt_pinned.py |
@@ -323,6 +324,7 @@ Default is the value the code falls back to. A dash means the code only checks w
 | `SGLANG_HOST_STAGED_ALLREDUCE_REGION` | `str(16 << 20)` | host_staged_allreduce.py |
 | `SGLANG_LL_ALLREDUCE` | - | host_allreduce.py |
 | `SGLANG_LL_ALLREDUCE_MAX_BYTES` | `str(64 << 10)` | ll_allreduce.py |
+| `SGLANG_LOGPROB_CHUNK_SIZE` | - | kt_kv_vmm.py, model_runner_seams.py |
 | `SGLANG_MARLIN_MOE_FP32_GLUE` | `"0"` | marlin_fp32_glue.py |
 | `SGLANG_MM_ON_DEMAND` | `"0"` | mm_on_demand.py |
 | `SGLANG_MM_ON_DEMAND_MIN_MB` | `"32"` | mm_on_demand.py |
@@ -356,7 +358,7 @@ Default is the value the code falls back to. A dash means the code only checks w
 | `YUZURI_P12` | `"1"` | p12_runtime.py, serve.py |
 | `YUZURI_P12_LIB` | - | p12_runtime.py |
 | `YUZURI_P12_TILE_MB` | `"16"` | p12_runtime.py |
-| `YUZURI_PACKAGE` | `"0"` | _boot.py, check-hooks.py |
+| `YUZURI_PACKAGE` | `"0"` | _boot.py, check-hooks.py, preflight.py |
 | `YUZURI_PARK` | - | kt_park.py, lora_kt.py, park.py, serve.py |
 | `YUZURI_PARK_LIST` | - | kt_park.py |
 | `YUZURI_PREFILL_PROBE` | `"0"` | sm120_decode.py |
@@ -382,7 +384,7 @@ Default is the value the code falls back to. A dash means the code only checks w
 
 | Name | Default | Read in |
 |---|---|---|
-| `PYTHONPATH` | - | check-hooks.py |
+| `PYTHONPATH` | - | check-hooks.py, preflight.py |
 
 ## TRITON_
 

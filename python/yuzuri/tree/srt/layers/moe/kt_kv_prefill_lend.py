@@ -442,11 +442,16 @@ def _settle_held(keep=(), why: str = "") -> int:
     t0 = time.perf_counter()
     kept = _chunks_of(keep)
     back, left = 0, 0
+    synced = False
+    dev = STATE["alloc"].free_pages.device if STATE.get("alloc") is not None else None
     for ti, idx in sorted(_chunks_of(HELD["ranges"]).items()):
         stay = kept.get(ti, set())
         go = sorted(i for i in idx if i not in stay)
         flat, _, C, _ = STATE["tensors"][ti]
         left += (len(idx) - len(go)) * C
+        if go and not synced and dev is not None:
+            torch.cuda.synchronize(dev)
+            synced = True
         for _, off, ln in _chunk_runs(ti, go, STATE["tensors"]):
             got = kt_kv_vmm.restore(flat, off, ln)
             if got < 0:
@@ -465,6 +470,8 @@ def _settle_held(keep=(), why: str = "") -> int:
                     f"KT_KV_HOT_HANDOFF: {ln >> 20} MiB of KV tensor {ti} cannot be mapped back on {dev} "
                     f"({torch.cuda.mem_get_info(dev)[0] >> 20} MiB free)")
             back += got
+    if back > 0 and dev is not None:
+        torch.cuda.synchronize(dev)
     HELD.update(pages=None, ranges=[], bytes=0)
     if why and (STATE["windows"] in (0, 1, 2, 10, 100) or CHECK):
         _log(f"handed-over pages, {why}: {back / 1e9:.2f} GB mapped back, {left / 1e9:.2f} GB stay lent, "
@@ -624,6 +631,9 @@ def _take_back(short: int, why: str) -> bool:
     if need and STATE.get("owner") == "hot":
         for fn in PARTIAL_SHRINK:
             fn(need, why)
+    if need:
+        kt_kv_vmm.evict_spots(a.free_pages.device.index)
+        torch.cuda.synchronize(a.free_pages.device)
     back, ok = 0, True
     for ti in sorted(go):
         flat = STATE["tensors"][ti][0]
@@ -636,6 +646,8 @@ def _take_back(short: int, why: str) -> bool:
             unm[ti].difference_update(_chunk_indices(ti, off, ln))
         if not ok:
             break
+    if back > 0:
+        torch.cuda.synchronize(a.free_pages.device)
     STATE["ranges"] = [r for ti in sorted(unm) for r in _chunk_runs(ti, sorted(unm[ti]), STATE["tensors"])]
     STATE["bytes"] = max(0, STATE["bytes"] - back)
     if not ok:
@@ -877,6 +889,7 @@ def restore(why: str = "end of window") -> None:
         # the slots give their memory back first (and leave the routing)
         for fn in PRE_RESTORE:
             fn(why)
+    kt_kv_vmm.evict_spots(dev.index)
     torch.cuda.synchronize(dev)
     torch.cuda.empty_cache()
     for ti, off, ln in STATE["ranges"]:

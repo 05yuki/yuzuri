@@ -144,9 +144,17 @@ def _patch_mtp_model(mod) -> None:
     def _load_weights(self, weights: Iterable[tuple[str, "torch.Tensor"]]) -> None:
         import torch
         from sglang.srt.layers.layernorm import RMSNorm
-        from sglang.srt.models.nemotron_shortcut import (
-            MistralLarge5ForConditionalGeneration,
-        )
+        try:
+            from sglang.srt.models.mistral_large_5 import (
+                quantize_mxfp8 as _quantize_bf16_to_mxfp8,
+            )
+        except ImportError:
+            from sglang.srt.models.nemotron_shortcut import (
+                MistralLarge5ForConditionalGeneration,
+            )
+            _quantize_bf16_to_mxfp8 = (
+                MistralLarge5ForConditionalGeneration._quantize_bf16_to_mxfp8
+            )
 
         params_dict = dict(self.named_parameters())
         pending_bf16: dict[str, torch.Tensor] = {}
@@ -194,7 +202,7 @@ def _patch_mtp_model(mod) -> None:
                         continue
                     if layer_prefix in pending_bf16:
                         qweight, e8m0 = (
-                            MistralLarge5ForConditionalGeneration._quantize_bf16_to_mxfp8(
+                            _quantize_bf16_to_mxfp8(
                                 pending_bf16.pop(layer_prefix), tensor
                             )
                         )
@@ -211,7 +219,7 @@ def _patch_mtp_model(mod) -> None:
                 ):
                     if layer_prefix in pending_qscale:
                         qweight, e8m0 = (
-                            MistralLarge5ForConditionalGeneration._quantize_bf16_to_mxfp8(
+                            _quantize_bf16_to_mxfp8(
                                 tensor, pending_qscale.pop(layer_prefix)
                             )
                         )

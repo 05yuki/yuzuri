@@ -113,11 +113,28 @@ def _get_lib():
 
 
 def _install_gdp(m):
-    orig = getattr(m, "gdp_decode_triton", None)
+    orig_backend = getattr(m, "_gdp_prefill_backend", None)
+    if orig_backend is not None:
+        @functools.wraps(orig_backend)
+        def _gdp_prefill_backend_sm120(device):
+            if _gpu_sm120_ok():
+                return "sm120"
+            if torch is not None and torch.cuda.is_available():
+                try:
+                    if torch.cuda.get_device_capability(device)[0] >= 12:
+                        return "sm120"
+                except Exception:
+                    pass
+            return orig_backend(device)
+
+        m._gdp_prefill_backend = _gdp_prefill_backend_sm120
+
+    decode_attr = "gdp_decode_flashinfer" if hasattr(m, "gdp_decode_flashinfer") else "gdp_decode_triton"
+    orig = getattr(m, decode_attr, None)
     if orig is None or _get_lib() is None:
         return
 
-    def gdp_decode_fast(*, layer, query, key, value, a, b, ssm_states, cache_indices):
+    def gdp_decode_fast(*, layer, query, key, value, a, b, ssm_states, cache_indices, **extra_kw):
         lib = _get_lib()
         bsz, n_hh, num_heads, hk = key.shape
         hv = value.shape[-1]
@@ -166,13 +183,15 @@ def _install_gdp(m):
         return orig(
             layer=layer, query=query, key=key, value=value,
             a=a, b=b, ssm_states=ssm_states, cache_indices=cache_indices,
+            **extra_kw,
         )
 
-    m.gdp_decode_triton = gdp_decode_fast
+    setattr(m, decode_attr, gdp_decode_fast)
 
-    orig_prefill = getattr(m, "gdp_prefill_torch", None)
+    prefill_attr = "gdp_prefill_flashinfer" if hasattr(m, "gdp_prefill_flashinfer") else "gdp_prefill_torch"
+    orig_prefill = getattr(m, prefill_attr, None)
     if orig_prefill is not None:
-        def gdp_prefill_fast(*, query, key, value, alpha, beta, ssm_states, cache_indices, query_start_loc):
+        def gdp_prefill_fast(*, query, key, value, alpha, beta, ssm_states, cache_indices, query_start_loc, **extra_kw):
             lib = _get_lib()
             num_tokens, num_heads, hk = query.shape
             n_hh = key.shape[1]
@@ -196,7 +215,7 @@ def _install_gdp(m):
                     q3 = q3.reshape(num_tokens * n_hh, num_heads, hk)
                     k3 = key.reshape(num_tokens * n_hh, num_heads, hk).contiguous()
                     if hv < hk:
-                        v3 = torch.zeros((num_tokens * n_hh, num_heads, hk), dtype=value.dtype, device=value.device)
+                        v3 = torch.zeros((num_tokens * n_hh, num_heads, hk), dtype=value.dtype, device=query.device)
                         v3[:, :, :hv] = value.reshape(num_tokens * n_hh, num_heads, hv)
                     else:
                         v3 = value.reshape(num_tokens * n_hh, num_heads, hv).contiguous()
@@ -258,13 +277,28 @@ def _install_gdp(m):
             return orig_prefill(
                 query=query, key=key, value=value, alpha=alpha, beta=beta,
                 ssm_states=ssm_states, cache_indices=cache_indices, query_start_loc=query_start_loc,
+                **extra_kw,
             )
 
-        m.gdp_prefill_torch = gdp_prefill_fast
+        setattr(m, prefill_attr, gdp_prefill_fast)
 
     orig_verify = getattr(m, "gdp_verify_flashinfer", None)
     if orig_verify is not None:
-        def gdp_verify_fast(*, layer, query, key, value, a, b, ssm_states, cache_indices, scratch, scratch_rows, num_draft_tokens):
+        def gdp_verify_fast(
+            *,
+            layer,
+            query,
+            key,
+            value,
+            a,
+            b,
+            ssm_states,
+            cache_indices,
+            scratch,
+            scratch_rows,
+            num_draft_tokens,
+            **extra_kw,
+        ):
             lib = _get_lib()
             num_tokens, n_hh, num_heads, hk = key.shape
             batch = num_tokens // num_draft_tokens
@@ -303,45 +337,75 @@ def _install_gdp(m):
                 layer=layer, query=query, key=key, value=value, a=a, b=b,
                 ssm_states=ssm_states, cache_indices=cache_indices,
                 scratch=scratch, scratch_rows=scratch_rows, num_draft_tokens=num_draft_tokens,
+                **extra_kw,
             )
 
         m.gdp_verify_flashinfer = gdp_verify_fast
 
 
+def _try_mxfp8_gemv_fast(x, weight, weight_scale_inv, bias=None):
+    lib = _get_lib()
+    if lib is None or isinstance(x, tuple) or not getattr(x, "is_cuda", False):
+        return None
+    orig_shape = x.shape
+    K = orig_shape[-1]
+    N = weight.shape[0]
+    x_2d = x.reshape(-1, K)
+    M = x_2d.shape[0]
+    if (
+        M <= 8
+        and (K % 16 == 0)
+        and x_2d.dtype == torch.bfloat16
+        and weight.is_contiguous()
+        and weight_scale_inv is not None
+        and (bias is None or (bias.dtype == torch.bfloat16 and bias.is_contiguous()))
+    ):
+        x_c = x_2d.contiguous()
+        s_u8 = weight_scale_inv.view(torch.uint8)
+        out = torch.empty((M, N), dtype=x_c.dtype, device=x_c.device)
+        stream = torch.cuda.current_stream(x_c.device).cuda_stream
+        bias_ptr = bias.data_ptr() if bias is not None else 0
+        _log_once("fp8", f"mxfp8_gemv_fast ACTIVE (M={M}, N={N}, K={K})")
+        err = lib.launch_mxfp8_gemv_bf16(
+            x_c.data_ptr(), weight.data_ptr(), s_u8.data_ptr(), bias_ptr, out.data_ptr(),
+            M, N, K, s_u8.stride(0), stream,
+        )
+        if err == 0:
+            return out.reshape(*orig_shape[:-1], N)
+    return None
+
+
 def _install_fp8(m):
-    orig = getattr(m, "_mxfp8_decode_gemv", None)
-    if orig is None or _get_lib() is None:
+    if _get_lib() is None:
         return
+    orig = getattr(m, "_mxfp8_decode_gemv", None)
+    if orig is not None:
+        def mxfp8_gemv_fast(x, weight, weight_scale_inv, bias=None):
+            fast = _try_mxfp8_gemv_fast(x, weight, weight_scale_inv, bias=bias)
+            if fast is not None:
+                return fast
+            return orig(x, weight, weight_scale_inv, bias=bias)
 
-    def mxfp8_gemv_fast(x, weight, weight_scale_inv, bias=None):
-        lib = _get_lib()
-        orig_shape = x.shape
-        K = orig_shape[-1]
-        N = weight.shape[0]
-        x_2d = x.reshape(-1, K).contiguous()
-        M = x_2d.shape[0]
-        if (
-            lib is not None
-            and M <= 8
-            and (K % 16 == 0)
-            and x_2d.dtype == torch.bfloat16
-            and weight.is_contiguous()
-            and (bias is None or (bias.dtype == torch.bfloat16 and bias.is_contiguous()))
-        ):
-            s_u8 = weight_scale_inv.view(torch.uint8)
-            out = torch.empty((M, N), dtype=x_2d.dtype, device=x_2d.device)
-            stream = torch.cuda.current_stream(x_2d.device).cuda_stream
-            bias_ptr = bias.data_ptr() if bias is not None else 0
-            _log_once("fp8", f"mxfp8_gemv_fast ACTIVE (M={M}, N={N}, K={K})")
-            err = lib.launch_mxfp8_gemv_bf16(
-                x_2d.data_ptr(), weight.data_ptr(), s_u8.data_ptr(), bias_ptr, out.data_ptr(),
-                M, N, K, s_u8.stride(0), stream,
-            )
-            if err == 0:
-                return out.reshape(*orig_shape[:-1], N)
-        return orig(x, weight, weight_scale_inv, bias=bias)
+        m._mxfp8_decode_gemv = mxfp8_gemv_fast
 
-    m._mxfp8_decode_gemv = mxfp8_gemv_fast
+    fp8_cls = getattr(m, "Fp8LinearMethod", None)
+    orig_apply = getattr(fp8_cls, "apply", None) if fp8_cls is not None else None
+    if orig_apply is not None and not getattr(fp8_cls, "_yuzuri_sm120_mxfp8_patched", False):
+        @functools.wraps(orig_apply)
+        def apply_mxfp8_fast(self, layer, x, bias=None):
+            if getattr(self, "use_mxfp8", False) and not getattr(self, "convert_mxfp8_to_block", False):
+                fast = _try_mxfp8_gemv_fast(
+                    x,
+                    layer.weight,
+                    getattr(layer, "weight_scale_inv", None),
+                    bias=bias,
+                )
+                if fast is not None:
+                    return fast
+            return orig_apply(self, layer, x, bias)
+
+        fp8_cls.apply = apply_mxfp8_fast
+        fp8_cls._yuzuri_sm120_mxfp8_patched = True
 
 
 def _install_clamp(m):
@@ -367,17 +431,19 @@ def _install_clamp(m):
 
 after_import("sglang.srt.layers.attention.linear.gdp_backend", _install_gdp)
 after_import("sglang.srt.layers.quantization.fp8", _install_fp8)
-after_import("sglang.srt.models.nemotron_shortcut", _install_clamp)
 
 
-def _install_mxfp4_ng(m):
-    cls = getattr(m, "Mxfp4NonGatedMoEMethod", None)
-    if cls is None or _get_lib() is None:
-        return
-    orig = getattr(cls, "apply", None)
-    if orig is None:
-        return
+def _mxfp4_ng_scales(layer):
+    s13 = getattr(layer, "w13_weight_scale_inv", None)
+    if s13 is None:
+        s13 = layer.w13_weight_scale
+    s2 = getattr(layer, "w2_weight_scale_inv", None)
+    if s2 is None:
+        s2 = layer.w2_weight_scale
+    return s13, s2
 
+
+def _wrap_mxfp4_ng_apply(orig):
     @functools.wraps(orig)
     def apply_fast(self, layer, dispatch_output):
         from sglang.srt.layers.moe.token_dispatcher import StandardCombineInput
@@ -400,6 +466,7 @@ def _install_mxfp4_ng(m):
             and (x.shape[1] % 32 == 0)
             and (layer.w13_weight.shape[1] % 32 == 0)
         ):
+            s13, s2 = _mxfp4_ng_scales(layer)
             M, H = x.shape
             top_k = topk_ids.shape[1]
             E, N = layer.w13_weight.shape[0], layer.w13_weight.shape[1]
@@ -419,8 +486,8 @@ def _install_mxfp4_ng(m):
             idx_is_i64 = 1 if ids_c.dtype == torch.int64 else 0
             _log_once("mxfp4_ng", f"mxfp4_ng_lutfree ACTIVE (M={M}, E={E}, N={N}, H={H}, top_k={top_k}, idx={ids_c.dtype})")
             err = lib.launch_mxfp4_ng_lutfree(
-                x_c.data_ptr(), layer.w13_weight.data_ptr(), layer.w13_weight_scale_inv.data_ptr(),
-                layer.w2_weight.data_ptr(), layer.w2_weight_scale_inv.data_ptr(),
+                x_c.data_ptr(), layer.w13_weight.data_ptr(), s13.data_ptr(),
+                layer.w2_weight.data_ptr(), s2.data_ptr(),
                 ids_c.data_ptr(), wts_c.data_ptr(), mid.data_ptr(), out.data_ptr(),
                 M, top_k, N, H, E,
                 float(clamp_val) if clamp_val is not None else 0.0,
@@ -439,6 +506,7 @@ def _install_mxfp4_ng(m):
             and layer.w13_weight.is_contiguous()
             and layer.w2_weight.is_contiguous()
         ):
+            s13, s2 = _mxfp4_ng_scales(layer)
             T, H = x.shape
             top_k = topk_ids.shape[1]
             E, N = layer.w13_weight.shape[0], layer.w13_weight.shape[1]
@@ -490,12 +558,12 @@ def _install_mxfp4_ng(m):
                 w2_bf16 = w2_bf16_full[:cnt]
                 rc1 = lib.launch_mxfp4_dequant_bf16(
                     layer.w13_weight[start : start + cnt].data_ptr(),
-                    layer.w13_weight_scale_inv[start : start + cnt].data_ptr(),
+                    s13[start : start + cnt].data_ptr(),
                     w1_bf16.data_ptr(), cnt * N, H, stream,
                 )
                 rc2 = lib.launch_mxfp4_dequant_bf16(
                     layer.w2_weight[start : start + cnt].data_ptr(),
-                    layer.w2_weight_scale_inv[start : start + cnt].data_ptr(),
+                    s2[start : start + cnt].data_ptr(),
                     w2_bf16.data_ptr(), cnt * H, N, stream,
                 )
                 if rc1 != 0 or rc2 != 0:
@@ -521,10 +589,187 @@ def _install_mxfp4_ng(m):
             return StandardCombineInput(hidden_states=out_fp32.to(x.dtype))
         return orig(self, layer, dispatch_output)
 
-    cls.apply = apply_fast
+    return apply_fast
+
+
+def _install_mxfp4_ng(m):
+    cls = getattr(m, "Mxfp4NonGatedMoEMethod", None)
+    if cls is None or _get_lib() is None:
+        return
+    orig = getattr(cls, "apply", None)
+    if orig is None:
+        return
+    cls.apply = _wrap_mxfp4_ng_apply(orig)
+
+
+def _build_mxfp4_nongated_method_cls():
+    from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoEMethodBase
+    from sglang.srt.layers.moe.utils import MoeRunnerBackend
+    from sglang.srt.layers.utils.common import set_weight_attrs
+
+    class Mxfp4NonGatedMoEMethod(FusedMoEMethodBase):
+        """Non-gated MXFP4 routed experts (Mistral 5 / NemoChonk clamped relu2) for Triton/KT/SM120."""
+
+        _FP4_LUT_VALUES = (
+            0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
+            -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
+        )
+
+        def __init__(self, quant_config):
+            super().__init__()
+            self.quant_config = quant_config
+            self.runner = None
+            self.moe_runner_config = None
+            self._lut_cache = {}
+
+        def create_moe_runner(self, layer, moe_runner_config):
+            self.moe_runner_config = moe_runner_config
+            self.runner = None
+
+        def get_moe_runner_backend(self, layer):
+            return MoeRunnerBackend.TRITON
+
+        def get_moe_routing_method_type(self, layer, requested_method):
+            return requested_method
+
+        def create_weights(
+            self,
+            layer,
+            num_experts: int,
+            hidden_size: int,
+            intermediate_size_per_partition: int,
+            params_dtype,
+            **extra_weight_attrs,
+        ):
+            if hidden_size % 32 or intermediate_size_per_partition % 32:
+                raise ValueError(
+                    f"MXFP4 experts need hidden ({hidden_size}) and per-rank "
+                    f"intermediate ({intermediate_size_per_partition}) sizes divisible by 32."
+                )
+            extra_weight_attrs.pop("with_bias", None)
+            shapes = {
+                "w13": (num_experts, intermediate_size_per_partition, hidden_size),
+                "w2": (num_experts, hidden_size, intermediate_size_per_partition),
+            }
+            for name, (experts, rows, cols) in shapes.items():
+                weight = torch.nn.Parameter(
+                    torch.zeros(experts, rows, cols // 2, dtype=torch.uint8),
+                    requires_grad=False,
+                )
+                layer.register_parameter(f"{name}_weight", weight)
+                set_weight_attrs(weight, extra_weight_attrs)
+                scale = torch.nn.Parameter(
+                    torch.full((experts, rows, cols // 32), 127, dtype=torch.uint8),
+                    requires_grad=False,
+                )
+                layer.register_parameter(f"{name}_weight_scale", scale)
+                set_weight_attrs(scale, extra_weight_attrs)
+                scale.quant_method = "group"
+
+        def _dequant_mxfp4(self, u8_w, u8_s, out_dtype):
+            dev = u8_w.device
+            lut = self._lut_cache.get(dev)
+            if lut is None:
+                lut = torch.tensor(self._FP4_LUT_VALUES, dtype=torch.float32, device=dev)
+                self._lut_cache[dev] = lut
+            lo = lut[(u8_w & 0x0F).long()]
+            hi = lut[((u8_w >> 4) & 0x0F).long()]
+            vals = torch.stack((lo, hi), dim=-1).reshape(u8_w.shape[0], u8_w.shape[1] * 2)
+            sc = (u8_s.to(torch.int32) << 23).view(torch.float32)
+            return (vals.view(u8_w.shape[0], u8_s.shape[1], 32) * sc.unsqueeze(-1)).reshape(u8_w.shape[0], -1).to(out_dtype)
+
+        def apply(self, layer, dispatch_output):
+            from sglang.srt.layers.moe.token_dispatcher import StandardCombineInput
+
+            x = dispatch_output.hidden_states
+            topk_output = dispatch_output.topk_output
+            topk_weights = topk_output.topk_weights
+            topk_ids = topk_output.topk_ids
+            E = layer.w13_weight.shape[0]
+            if E == 0 or x.shape[0] == 0:
+                return StandardCombineInput(hidden_states=torch.zeros_like(x))
+            s13, s2 = _mxfp4_ng_scales(layer)
+            out = torch.zeros(x.shape, dtype=torch.float32, device=x.device)
+            clamp_val = getattr(layer, "gemm1_clamp_limit", None)
+            if clamp_val is None:
+                clamp_val = getattr(getattr(layer, "moe_runner_config", None), "gemm1_clamp_limit", None)
+            routed_scale = getattr(getattr(layer, "moe_runner_config", None), "routed_scaling_factor", 1.0)
+            apply_scale = not getattr(layer, "should_fuse_routed_scaling_factor_in_topk", True)
+            scale_mul = float(routed_scale) if (apply_scale and routed_scale is not None) else 1.0
+            for eid_t in topk_ids.unique():
+                eid = int(eid_t.item())
+                if eid < 0 or eid >= E:
+                    continue
+                mask = topk_ids == eid
+                tok_idx, k_idx = mask.nonzero(as_tuple=True)
+                w1 = self._dequant_mxfp4(layer.w13_weight[eid], s13[eid], x.dtype)
+                w2 = self._dequant_mxfp4(layer.w2_weight[eid], s2[eid], x.dtype)
+                h = torch.nn.functional.relu(x[tok_idx] @ w1.t())
+                if clamp_val is not None and float(clamp_val) > 0.0:
+                    h = h.clamp(max=float(clamp_val))
+                h = h * h
+                y = (h @ w2.t()).float() * (topk_weights[tok_idx, k_idx].float().unsqueeze(-1) * scale_mul)
+                out.index_add_(0, tok_idx, y)
+            return StandardCombineInput(hidden_states=out.to(x.dtype))
+
+    Mxfp4NonGatedMoEMethod.apply = _wrap_mxfp4_ng_apply(Mxfp4NonGatedMoEMethod.apply)
+    return Mxfp4NonGatedMoEMethod
+
+
+def _install_mistral5_mx(m):
+    cfg_cls = getattr(m, "Mistral5MxConfig", None)
+    if cfg_cls is None or getattr(cfg_cls, "_yuzuri_mxfp4_ng_patched", False):
+        return
+    orig_get = cfg_cls.get_quant_method
+    method_cls_box = [None]
+
+    @functools.wraps(orig_get)
+    def get_quant_method(self, layer, prefix):
+        try:
+            return orig_get(self, layer, prefix)
+        except NotImplementedError as exc:
+            if "flashinfer_cutedsl" not in str(exc):
+                raise
+            if method_cls_box[0] is None:
+                method_cls_box[0] = _build_mxfp4_nongated_method_cls()
+                m.Mxfp4NonGatedMoEMethod = method_cls_box[0]
+            return method_cls_box[0](self)
+
+    cfg_cls.get_quant_method = get_quant_method
+    cfg_cls._yuzuri_mxfp4_ng_patched = True
+
+
+def _attach_expert_location_config(cls):
+    if cls is None or hasattr(cls, "get_model_config_for_expert_location"):
+        return
+
+    @classmethod
+    def get_model_config_for_expert_location(klass, config):
+        from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation
+
+        tc = config.get_text_config() if hasattr(config, "get_text_config") else getattr(config, "text_config", config)
+        return ModelConfigForExpertLocation(
+            num_layers=tc.num_hidden_layers,
+            num_logical_experts=tc.n_routed_experts,
+            num_groups=getattr(tc, "n_group", 1) or 1,
+        )
+
+    cls.get_model_config_for_expert_location = get_model_config_for_expert_location
+
+
+def _install_mistral_large_5(m):
+    _attach_expert_location_config(getattr(m, "MistralLarge5ForConditionalGeneration", None))
+
+
+def _install_nemotron_shortcut_model(m):
+    _install_clamp(m)
+    _attach_expert_location_config(getattr(m, "NemotronShortcutForConditionalGeneration", None))
 
 
 after_import("sglang.srt.layers.quantization.modelopt_quant", _install_mxfp4_ng)
+after_import("sglang.srt.layers.quantization.mistral5_mx", _install_mistral5_mx)
+after_import("sglang.srt.models.mistral_large_5", _install_mistral_large_5)
+after_import("sglang.srt.models.nemotron_shortcut", _install_nemotron_shortcut_model)
 
 # --- Optional per-stage CUDA-event critical-path probe (YUZURI_STAGE_PROBE=1) ---
 if os.environ.get("YUZURI_STAGE_PROBE", "0") == "1":

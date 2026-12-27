@@ -1663,11 +1663,22 @@ def before_forward(forward_batch) -> None:
         runner = inspect.currentframe().f_back.f_locals.get("self")
         kt_kv_vmm.FLIGHT["pool"] = getattr(runner, "req_to_token_pool", None)
     kt_kv_vmm.flight_note(forward_batch)
-    if kt_kv_vmm.HOST is None and not kt_kv_vmm.VOCAB:
+    if not kt_kv_vmm.VOCAB or (kt_kv_vmm.HOST is not None and not kt_kv_vmm.HOST.get("vocab")):
         import inspect
 
         cfg = getattr(inspect.currentframe().f_back.f_locals.get("self"), "model_config", None)
-        kt_kv_vmm.VOCAB = int(getattr(cfg, "vocab_size", 0) or 0) or -1
+        vsz = int(getattr(cfg, "vocab_size", 0) or 0)
+        if not vsz and cfg is not None:
+            hf = getattr(cfg, "hf_config", None)
+            vsz = int(
+                getattr(hf, "vocab_size", 0)
+                or getattr(getattr(hf, "text_config", None), "vocab_size", 0)
+                or 0
+            )
+        if not kt_kv_vmm.VOCAB:
+            kt_kv_vmm.VOCAB = vsz or -1
+        if kt_kv_vmm.HOST is not None and vsz > 0 and not kt_kv_vmm.HOST.get("vocab"):
+            kt_kv_vmm.HOST["vocab"] = vsz
     if not ENABLED or STATE["phase"] == "load":
         kt_kv_vmm.maybe_place(forward_batch)
         return

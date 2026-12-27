@@ -32,7 +32,7 @@ It does nothing unless `YUZURI_PACKAGE=1`, which `serve.py --package` sets.
 - `manifest.json` records the SGLang commit the hooks were checked on (`sglang_checked`). Nothing compares it.
 - `csrc/kv_vmm.c` is the KV library (`libkv_vmm.so`), built by `setup.sh --package` next to `kt_kv_vmm.py`.
 - `csrc/p12_hot_arena.cu` holds Yuzuri's KT hot-lend and `P12B` arena CUDA kernels, compiled together with the pinned
-  [LLM-Fold12](https://github.com/05yuki/LLM-Fold12) core (`csrc/p12_v2.cu`, `csrc/p12_moe.cu`) into `libyuzuri_p12.so`
+  [Koyori](https://github.com/05yuki/koyori) core (`csrc/p12_v2.cu`, `csrc/p12_moe.cu`) into `libyuzuri_p12.so`
   by `setup.sh --package` next to `p12_runtime.py` whenever `nvcc` is available.
 
 ### Install mechanics and undo
@@ -137,12 +137,12 @@ under `KT_KV_HOT_LEND=1` (matching both `--hot 0` and `--hot N`) and accumulates
 ## Lossless 12-bit BF16 (`p12`)
 
 `p12` (`p12_runtime.py`, `hooks/p12_linear.py`, `hooks/p12_moe.py`, `hooks/lora_kt.py`, `kt_kv_hot_lend.py`) builds
-`libyuzuri_p12.so` from pinned [LLM-Fold12](https://github.com/05yuki/LLM-Fold12) (`csrc/p12_v2.cu`, `csrc/p12_moe.cu`,
+`libyuzuri_p12.so` from pinned [Koyori](https://github.com/05yuki/koyori) (`csrc/p12_v2.cu`, `csrc/p12_moe.cu`,
 `csrc/p12_lora.cu`) together with Yuzuri's KT hot-lend and CPU-arena kernels (`python/yuzuri/csrc/p12_hot_arena.cu`).
 All variants perform bit-exact zero-normalized BF16 packing (`-0.0` maps to `+0.0`). **Format note:** `p12_lora` and
-dynamic `hot-lend` slots use `LLM-Fold12`'s per-tensor Top-15 non-contiguous exponent LUT (`p12-lut`), while static dense
+dynamic `hot-lend` slots use `Koyori`'s per-tensor Top-15 non-contiguous exponent LUT (`p12-lut`), while static dense
 weights (`hooks/p12_linear.py`) use a contiguous `base..base+14` 15-exponent window + CSR escapes, and CPU arenas use the
-64-byte-header `P12B` layout — these wire layouts are documented side by side in [LLM-Fold12 `FORMAT.md`](https://github.com/05yuki/LLM-Fold12/blob/main/FORMAT.md) and are not byte-interchangeable with one another.
+64-byte-header `P12B` layout — these wire layouts are documented side by side in [Koyori `FORMAT.md`](https://github.com/05yuki/koyori/blob/main/FORMAT.md) and are not byte-interchangeable with one another.
 
 ### Format
 
@@ -508,6 +508,7 @@ Yuzuri pins no SGLang version. Tested SGLang commits on two RTX 5070 Ti (SM120):
 | `a9a27e9255` | upstream main with demo recipe's six model patches | 2026-11-27 |
 | `b69214f35e` | upstream PR #55182 (Qwen4 day-0 support) | 2026-12-05 |
 | `ab8a045629` | upstream main with demo recipe's six model patches | 2026-12-06 |
+| `d9a2c23665` | upstream main (and with demo recipe's six model patches) | 2026-12-25 |
 
 Because hooks inspect the target function's signature rather than source line numbers, unrelated upstream edits to the
 same file do not break them (for example, SGLang `5e5e0d7904`, 456 commits past `401d0c7929`, changed 25 of 39 hooked

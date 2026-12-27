@@ -252,6 +252,9 @@ def _kt_swiglu_kwargs(layer: torch.nn.Module) -> dict:
         return {"swiglu_alpha": float(alpha), **({"swiglu_limit": float(limit)} if limit else {})}
     if os.environ.get("KT_SWIGLU_CLAMP", "1") == "0":
         return {}
+    if cfg is not None and not bool(getattr(cfg, "is_gated", True)):
+        ng_clamp = getattr(cfg, "gemm1_clamp_limit", None) or getattr(cfg, "swiglu_limit", None)
+        return {"swiglu_limit": float(ng_clamp)} if ng_clamp else {}
     limit = getattr(cfg, "swiglu_limit", None)
     if not limit:
         return {}

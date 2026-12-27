@@ -78,7 +78,7 @@ def install(model) -> int:
     parts, total = [], 0
     for mod in _candidates(model):
         store = []
-        dev = None
+        dev = getattr(mod, "_mm_on_demand_dev", None)
         for sub in mod.modules():
             sp = getattr(sub, "_p12_cpu_spill", None)
             if sp is not None:

@@ -83,22 +83,22 @@ for name in sorted(_patched.MODULES):
     mv "$bounce_lib.new" "$bounce_lib"
     echo "built $bounce_lib"
   fi
-  # libyuzuri_p12.so: pinned LLM-Fold12 core (p12_v2.cu, p12_moe.cu, p12_lora.cu) + Yuzuri KT hot/arena kernels (p12_hot_arena.cu)
-  LLM_FOLD12_REPO="${LLM_FOLD12_REPO:-https://github.com/05yuki/LLM-Fold12.git}"
-  LLM_FOLD12_COMMIT="${LLM_FOLD12_COMMIT:-6a3e8e20c6f3622d19dd2d83028df868b52b2665}"
-  p12_core_dir="${LLM_FOLD12_DIR:-}"
+  # libyuzuri_p12.so: pinned Koyori core (p12_v2.cu, p12_moe.cu, p12_lora.cu) + Yuzuri KT hot/arena kernels (p12_hot_arena.cu)
+  KOYORI_REPO="${KOYORI_REPO:-https://github.com/05yuki/koyori.git}"
+  KOYORI_COMMIT="${KOYORI_COMMIT:-2f72977c950ed16c79248ddaa35c1bbb4b07d174}"
+  p12_core_dir="${KOYORI_DIR:-}"
   if [[ -z "$p12_core_dir" ]]; then
-    p12_cache="${YUZURI_CACHE:-$HOME/.cache/yuzuri}/llm-fold12"
+    p12_cache="${YUZURI_CACHE:-$HOME/.cache/yuzuri}/koyori"
     if [[ ! -d "$p12_cache/.git" ]]; then
       mkdir -p "$(dirname "$p12_cache")"
-      if ! git clone --quiet --filter=blob:none "$LLM_FOLD12_REPO" "$p12_cache"; then
-        echo "ERROR: failed to clone LLM-Fold12 from $LLM_FOLD12_REPO (set LLM_FOLD12_DIR for offline setup)" >&2
+      if ! git clone --quiet --filter=blob:none "$KOYORI_REPO" "$p12_cache"; then
+        echo "ERROR: failed to clone Koyori from $KOYORI_REPO (set KOYORI_DIR for offline setup)" >&2
         exit 2
       fi
     fi
-    if [[ "$(git -C "$p12_cache" rev-parse HEAD)" != "$LLM_FOLD12_COMMIT" ]]; then
-      git -C "$p12_cache" fetch --quiet origin "$LLM_FOLD12_COMMIT"
-      git -C "$p12_cache" checkout --quiet --force "$LLM_FOLD12_COMMIT"
+    if [[ "$(git -C "$p12_cache" rev-parse HEAD)" != "$KOYORI_COMMIT" ]]; then
+      git -C "$p12_cache" fetch --quiet origin "$KOYORI_COMMIT"
+      git -C "$p12_cache" checkout --quiet --force "$KOYORI_COMMIT"
     fi
     p12_core_dir="$p12_cache"
   fi
@@ -119,9 +119,9 @@ for name in sorted(_patched.MODULES):
       gencode="${sm_arch:+-arch=sm_${sm_arch}}"
       "$nvcc_bin" -O3 --shared -Xcompiler -fPIC ${gencode:-} -I"$p12_core_dir/csrc" "$p12_src1" "$p12_src2" "$p12_src3" "$p12_src4" -o "$p12_lib.new"
       mv "$p12_lib.new" "$p12_lib"
-      echo "built $p12_lib (${gencode:-default arch}; LLM-Fold12 @ ${LLM_FOLD12_COMMIT:0:7})"
+      echo "built $p12_lib (${gencode:-default arch}; Koyori @ ${KOYORI_COMMIT:0:7})"
     else
-      echo "nvcc not found: skipping $p12_lib (LLM-Fold12 YUZURI_P12=1 requires nvcc)" >&2
+      echo "nvcc not found: skipping $p12_lib (Koyori YUZURI_P12=1 requires nvcc)" >&2
     fi
   fi
   # libyuzuri_sm120_decode.so: CUDA GDP decode/prefill/verify, MXFP8 GEMV, non-gated MXFP4 MoE, fused doorbell

@@ -82,4 +82,26 @@ def _install(m):
          adds=("kt_lend", "kt_hot_cache", "lazy_rope_table"))
 
 
+def _install_logprob_chunk_cap(m):
+    cls = getattr(m, "InputLogprobProcessor", None)
+    if cls is None:
+        return
+
+    def init_wrap(orig):
+        def __init__(self, vocab_size, *args, **kwargs):
+            orig(self, vocab_size, *args, **kwargs)
+            if "SGLANG_LOGPROB_CHUNK_SIZE" not in os.environ:
+                from sglang.srt.layers.moe import kt_kv_vmm
+
+                cap = kt_kv_vmm.logprob_chunk_cap(getattr(self, "vocab_size", vocab_size))
+                cur = int(getattr(self, "logprobs_chunk_size", 0) or 0)
+                if cap > 0 and (cur <= 0 or cur > cap):
+                    self.logprobs_chunk_size = cap
+
+        return __init__
+
+    wrap(cls, "__init__", ["self", "vocab_size", "..."], init_wrap)
+
+
 after_import("sglang.srt.model_executor.model_runner", _install)
+after_import("sglang.srt.layers.logprob_processor", _install_logprob_chunk_cap)

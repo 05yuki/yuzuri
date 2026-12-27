@@ -220,7 +220,7 @@ def plan(host, model, a):
         gguf_nvme_prefill = True
         expert_ram = e["bytes_total"] + iq1m_extra
         ram_need = expert_ram + table
-        if not short(pools):
+        if not short(pools) and (not al.get("memory_max") or ram_need + own_rank <= al["memory_max"]):
             notes.append(f"GGUF experts fit in 1-copy RAM ({expert_ram / GiB:.0f} GiB"
                          + (f", incl. {iq1m_extra / GiB:.0f} GiB IQ1_M repack" if iq1m_extra else "")
                          + ") with NVMe streamed prefill (KT_GGUF_STREAM_SOURCE=nvme, KT_GGUF_ZEROCOPY=0)")
@@ -298,7 +298,7 @@ def plan(host, model, a):
     floor = sum(x.get("watermark_high", 0) for x in usable)
     kept = floor
     if al.get("memory_max") and al["memory_max"] < sum(x["mem_total"] for x in usable):
-        kept = min(kept, 2 * GiB)
+        kept = min(kept, 4 * GiB)
     iq1_repack_extra_bytes = None
     if a.gguf and e:
         # 2 MiB THP arenas + cudaHostRegister carry ~2% page-table/IOMMU overhead vs 3% on 4 KiB cache slabs.
@@ -354,8 +354,11 @@ def plan(host, model, a):
             iq1s = model["buckets"]["experts"]["types"].get("IQ1_S", 0)
             extra = iq1m * (76 - 56) / 56 + iq1s * (76 - 50) / 50
             repack = bool(iq1m or iq1s) and cache >= e["bytes_total"] + extra + 4 * GiB
+            # On partial GGUF caches, NVMe-streamed prefill shares the same KtExpertCache via
+            # kt_gguf_cache_peek (raw blocks only). Hot-repacking evicts ~450 resident experts and
+            # drops raw pointers to NULL, hurting both 35K/131K prefill (-17%..-22%) and cache hits.
             if not repack and (iq1m + iq1s) > 0:
-                hot_repack_frac = -1.0  # enable runtime live cost-benefit auto controller (no static thresholds)
+                hot_repack_frac = 0.0
             cache = int(min(cache, e["bytes_total"] + (extra if repack else 0) + 4 * GiB))
             what = ", with IQ1 repack" if repack else (", with auto hot-repack" if hot_repack_frac < 0 else "")
         first = max(pools, key=lambda q: q["threads"])
@@ -397,7 +400,7 @@ def plan(host, model, a):
             # without the package's pool (kv-vmm, host KV off): the tokens of KV the card itself holds, and SGLang's
             # static share of the card that leaves the graphs and the decode's free memory
             "card_context": max(4096, min(a.context, fit)), "card_fraction": round(budget / vram, 3), "kv_bytes_per_token": kv_tok, "kv_dtype": a.kv_dtype, "mamba_slots": a.mamba_slots, "chunk": chunk,
-            "cpu_pools": pools, "node_need": {str(n): int(v) for n, v in sorted(node_need(pools).items())}, "threads": threads, "expert_cache_bytes": cache, "expert_cache_iq1m_copy": repack, "expert_cache_hot_repack_frac": hot_repack_frac, "expert_cache_hot_repack_hits": hot_repack_hits, "expert_cache_post_load_bytes": int(post_load_bytes), "gguf_nvme_prefill": gguf_nvme_prefill, "gguf_iq1m_repack": bool(iq1m_extra and not cache), "gguf_iq1_repack_extra_bytes": (iq1_repack_extra_bytes if not cache else None), "ram_usable": ram_usable, "ram_held_now": held_now, "ram_need_experts_ple": ram_need, "vision_bytes": int(vision_bytes), "ram_park_host": park_host, "table_in_file": bool(a.table_in_file or auto_ple_file), "auto_ple_file": bool(auto_ple_file), "stop": stop, "notes": notes}
+            "cpu_pools": pools, "node_need": {str(n): int(v) for n, v in sorted(node_need(pools).items())}, "threads": threads, "expert_cache_bytes": cache, "expert_cache_iq1m_copy": repack, "expert_cache_hot_repack_frac": hot_repack_frac, "expert_cache_hot_repack_hits": hot_repack_hits, "expert_cache_post_load_bytes": int(post_load_bytes), "gguf_nvme_prefill": gguf_nvme_prefill, "gguf_page_cache_fits": bool(gguf_nvme_prefill and not cache and e and (ram_usable - kept - park_host - own - ram_need) >= e["bytes_total"]), "gguf_iq1m_repack": bool(iq1m_extra and not cache), "gguf_iq1_repack_extra_bytes": (iq1_repack_extra_bytes if not cache else None), "ram_usable": ram_usable, "ram_held_now": held_now, "ram_need_experts_ple": ram_need, "vision_bytes": int(vision_bytes), "ram_park_host": park_host, "table_in_file": bool(a.table_in_file or auto_ple_file), "auto_ple_file": bool(auto_ple_file), "stop": stop, "notes": notes}
 
 
 def table(p):

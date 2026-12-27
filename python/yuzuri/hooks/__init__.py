@@ -42,6 +42,7 @@ from yuzuri.hooks import (  # noqa: F401
     mxfp4_runner_resident,
     pre_sm_compat,
     prefix_cache_replay_window,
+    qsa_host_kv_prefill,
     qwen3_coder_tool_end,
     scheduler_seams,
     sparse_mla_by_layout,

@@ -347,7 +347,10 @@ class KTStreamPrefill:
             try:
                 _check_modelopt_scales(method.kt_config.weight_path)
                 self.w16 = os.environ.get("KT_NVFP4_STREAM_W16", "0") == "1"
-                if not self.w16 and not any(hasattr(layer, f"w13_{a}") for a in ("input_scale_quant", "input_global_scale")):
+                if not self.w16 and not any(
+                    (t := getattr(layer, f"w13_{a}", None)) is not None and t.numel() > 0
+                    for a in ("input_scale_quant", "input_global_scale")
+                ):
                     # with no resident experts (--hot 0) the layer holds no activation scale, and W4A4 at a made-up
                     # one is not the checkpoint's arithmetic
                     raise StreamUnsupported("the layer holds no activation scale (no resident experts)")

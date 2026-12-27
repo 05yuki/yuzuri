@@ -1,5 +1,5 @@
 // p12_hot_arena.cu: Yuzuri-specific KT VMM hot-lend slot & P12B arena CUDA kernels.
-// Core linear/MoE p12 kernels live in 05yuki/LLM-Fold12 (csrc/p12_v2.cu, csrc/p12_moe.cu).
+// Core linear/MoE p12 kernels live in 05yuki/koyori (csrc/p12_v2.cu, csrc/p12_moe.cu).
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>

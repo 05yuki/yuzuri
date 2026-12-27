@@ -1,0 +1,172 @@
+"""Unit tests for tools/audit_results.py (2s dry-run plan diff, quick canary partial diff, and full-pass release gate)."""
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import sys
+import tempfile
+import unittest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+AUDIT_PATH = os.path.join(ROOT, "tools", "audit_results.py")
+YUZURI_README = os.path.join(ROOT, "README.md")
+
+
+def _load_audit():
+    spec = importlib.util.spec_from_file_location("yuzuri_audit_results", AUDIT_PATH)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["yuzuri_audit_results"] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class TestAuditResults(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.ar = _load_audit()
+
+    def test_parses_real_yuzuri_readme_tp2_and_tp1_tables(self):
+        rows = self.ar.parse_readme_tables(YUZURI_README)
+        slugs = {r.slug for r in rows}
+        for expected in (
+            "qwen4-tp2",
+            "fn-on",
+            "fngguf-on",
+            "fnbf-on",
+            "gemma-on",
+            "glm-on",
+            "nemo-tp2",
+            "nemo422-tp2",
+            "qwen4-tp1",
+            "fn1-on",
+            "fngguf1-on",
+            "fnbf1-on",
+            "gemma1-on",
+            "nemo-tp1",
+        ):
+            self.assertIn(expected, slugs)
+        nemo422 = next(r for r in rows if r.slug == "nemo422-tp2")
+        self.assertEqual(nemo422.pool, 1048576)
+        self.assertIsNone(nemo422.prefill_131k)  # '—' in README
+
+    def test_parses_dsv41_style_before_after_decode_and_nll_table(self):
+        sample_md = """
+# Recipe
+
+| Config (`DeepSeek-V4.1-Flash-1214`) | RAM / Topology | Decode | 35K prefill | 131K prefill | 131K decode | Mean NLL | Qualification |
+|---|---|---:|---:|---:|---:|---:|---|
+| MXFP4 TP=2 | 512 GB, 2 sockets, 2× GPU | 61.9 / 61.9 tok/s | 3,576 tok/s | 3,887 tok/s | 43.1 tok/s | 0.6916 (`-0.0015`) | **all PASS** |
+| GGUF IQ2_XXS 1-socket (128 GB) | 128 GB cgroup (8ch), 1× GPU | 39.6 / 32.2 tok/s | 2,234 tok/s | 1,882 tok/s | 24.6 tok/s | 0.9317 (`+0.0019`) | **all PASS** |
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            rp = os.path.join(tmp, "README.md")
+            with open(rp, "w", encoding="utf-8") as f:
+                f.write(sample_md)
+            rows = self.ar.parse_readme_tables(rp)
+            self.assertEqual([r.slug for r in rows], ["v41-mxfp4-tp2", "v41-gguf-s1-128g"])
+            self.assertAlmostEqual(rows[1].decode_cold, 39.6)
+            self.assertAlmostEqual(rows[1].decode_primary, 32.2)
+            self.assertAlmostEqual(rows[1].nll, 0.9317)
+
+    def test_quick_canary_partial_audit_catches_throughput_pool_and_nll_regressions(self):
+        baselines = [
+            self.ar.BaselineRow(
+                slug="fn1-on",
+                section="TP=1",
+                label="Flash-Next NVFP4 (TP=1)",
+                fmt_or_topo="NVFP4",
+                tp=1,
+                pool=262144,
+                decode_primary=48.0,
+                decode_cold=None,
+                prefill_35k=4040.0,
+                prefill_131k=3898.0,
+                long_decode=35.9,
+                nll=1.5895,
+            ),
+            self.ar.BaselineRow(
+                slug="nemo-tp1",
+                section="TP=1",
+                label="NemoChonk 95B (TP=1)",
+                fmt_or_topo="MXFP4",
+                tp=1,
+                pool=1048576,
+                decode_primary=78.4,
+                decode_cold=None,
+                prefill_35k=3179.0,
+                prefill_131k=2773.0,
+                long_decode=61.4,
+                nll=1.5279,
+            ),
+        ]
+        with tempfile.TemporaryDirectory() as pdir:
+            # Only 1 canary row present (fn1-on): first passing, then regressed 131K & NLL
+            r1 = os.path.join(pdir, "fn1-on")
+            os.makedirs(r1)
+            with open(os.path.join(r1, "check.json"), "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "pool": 262144,
+                        "rows": {
+                            "decode": 51.6,
+                            "prefill 35000 #2": 3995.0,
+                            "prefill 131072": 3840.0,
+                            "decode at 131072": 39.8,
+                        },
+                        "errors": 0,
+                    },
+                    f,
+                )
+            with open(os.path.join(r1, "nll.out"), "w", encoding="utf-8") as f:
+                f.write("scored 11496 tokens in 24 pieces, mean NLL 1.5902\n")
+
+            ok_audits = self.ar.audit_pass_rows(baselines, pdir, allow_partial=True)
+            self.assertEqual(len(ok_audits), 1)
+            self.assertEqual(ok_audits[0].state, "PASS")
+
+            # Requiring all rows fails because nemo-tp1 is missing
+            full_audits = self.ar.audit_pass_rows(baselines, pdir, allow_partial=False)
+            self.assertEqual([a.state for a in full_audits], ["PASS", "MISSING"])
+
+            # Simulate QSA host-KV 131K regression (3898 -> 1774) + NLL drift
+            with open(os.path.join(r1, "check.json"), "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "pool": 131072,  # pool shrank too!
+                        "rows": {
+                            "decode": 51.6,
+                            "prefill 35000 #2": 3950.0,
+                            "prefill 131072": 1774.0,
+                            "decode at 131072": 39.8,
+                        },
+                        "errors": 0,
+                    },
+                    f,
+                )
+            with open(os.path.join(r1, "nll.out"), "w", encoding="utf-8") as f:
+                f.write("scored 11496 tokens in 24 pieces, mean NLL 1.6200\n")
+
+            bad_audits = self.ar.audit_pass_rows(baselines, pdir, allow_partial=True)
+            self.assertEqual(bad_audits[0].state, "REGR")
+            self.assertIn("Pool", bad_audits[0].reason)
+            self.assertIn("131K prefill", bad_audits[0].reason)
+            self.assertIn("NLL", bad_audits[0].reason)
+
+    def test_2s_dry_run_plan_audit_catches_pool_shrink_and_stop(self):
+        baselines = self.ar.parse_readme_tables(YUZURI_README)
+        with tempfile.TemporaryDirectory() as pdir:
+            with open(os.path.join(pdir, "nemo-tp1.json"), "w", encoding="utf-8") as f:
+                json.dump({"context": 1048576, "tp": 1, "stop": None}, f)
+            with open(os.path.join(pdir, "glm-on.json"), "w", encoding="utf-8") as f:
+                json.dump({"context": 524288, "tp": 2, "stop": None}, f)
+
+            audits = self.ar.audit_plan_dry_runs(baselines, pdir, allow_partial=True)
+            by_slug = {a.slug: a for a in audits}
+            self.assertEqual(by_slug["nemo-tp1"].state, "PASS")
+            self.assertEqual(by_slug["glm-on"].state, "REGR")
+            self.assertIn("Pool", by_slug["glm-on"].reason)
+
+
+if __name__ == "__main__":
+    unittest.main()

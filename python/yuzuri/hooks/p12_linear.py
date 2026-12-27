@@ -1,4 +1,4 @@
-"""LLM-Fold12 (p12) 12-bit exact lossless BF16 linear weights for Yuzuri.
+"""Koyori (p12) 12-bit exact lossless BF16 linear weights for Yuzuri.
 
 On where libyuzuri_p12.so is installed; SGLANG_P12_LINEAR=0 or YUZURI_P12=0 turns it off.
 Hooks:
@@ -323,7 +323,9 @@ def _pack_and_register_p12(mod, w_src, *, prefix: str = "p12_", attr_prefix: str
     from yuzuri.tree.srt.layers.quantization import p12_runtime
 
     rows, cols = w_src.shape
-    sm, ex, rowptr, ecol, ev, base, n_esc = p12_runtime.pack_linear_bf16_gpu(w_src)
+    sm, ex, rowptr, ecol, ev, base, n_esc = p12_runtime.pack_linear_bf16_gpu(
+        w_src, free_src_on_tight_vram=True
+    )
     mod.register_parameter(f"{prefix}sm", nn.Parameter(sm, requires_grad=False))
     mod.register_parameter(f"{prefix}ex", nn.Parameter(ex, requires_grad=False))
     mod.register_buffer(f"{prefix}rowptr", rowptr, persistent=False)

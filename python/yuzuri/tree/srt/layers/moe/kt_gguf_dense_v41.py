@@ -18,6 +18,7 @@ GPU; everything else is dequantized as above.
 import glob
 import os
 import re
+import sys
 from typing import Iterator, Tuple
 
 import numpy as np
@@ -116,6 +117,17 @@ def _quantized_params(model):
         return lambda name: False
     params = {n for n, _ in model.named_parameters()}
     remap = getattr(type(model), "remap_weight_name_to_dpsk_hf_format", None)
+    if remap is None:
+        try:
+            from sglang.srt.model_loader.deepseek_v4_names import (
+                remap_weight_name_to_dpsk_hf_format as remap,
+            )
+        except ImportError:
+            remap = getattr(
+                sys.modules.get(type(model).__module__),
+                "remap_weight_name_to_dpsk_hf_format",
+                None,
+            )
     if remap is None:
         return lambda name: False
 

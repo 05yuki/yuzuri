@@ -548,8 +548,11 @@ def main():
         raise SystemExit(f"draft dir without kt_mtp_gguf.json: {a.draft_dir}")
     os.makedirs(a.cache_dir, exist_ok=True)
     cuda_home = os.environ.get("CUDA_HOME")
+    venv_root = os.path.dirname(os.path.abspath(a.venv)) if a.venv else ""
     if not cuda_home and a.recipe and os.path.exists(os.path.join(a.recipe, "build", "cuda-home", "bin", "nvcc")):
         cuda_home = os.path.join(a.recipe, "build", "cuda-home")  # the recipe's toolkit wheels
+    if not cuda_home and venv_root and os.path.exists(os.path.join(venv_root, "build", "cuda-home", "bin", "nvcc")):
+        cuda_home = os.path.join(venv_root, "build", "cuda-home")
     if not cuda_home:
         nvcc = shutil.which("nvcc")
         cuda_home = os.path.dirname(os.path.dirname(nvcc)) if nvcc else None
@@ -681,7 +684,10 @@ def main():
     kv_lend = prof.get("env_by_tp", {}).get(str(tp), {}).get("KT_HOT_KV_LEND") == "1"
     # the KV hot lend (kv-vmm/kt_kv_hot_lend.py): the empty pool's pages hold KT_KV_HOT_EXTRA={lent} more
     # experts a layer outside prefill; it needs the plan's KV pool and at least one resident hot expert
-    kv_hot = prof.get("env", {}).get("KT_KV_HOT_LEND") == "1"
+    kv_hot = (
+        "hot-lend" not in names_off
+        and extra_env.get("KT_KV_HOT_LEND", prof.get("env", {}).get("KT_KV_HOT_LEND")) == "1"
+    )
     key = f"tp{tp}-ctx{context}-mamba{mamba_slots}-{os.path.basename(experts_dir.rstrip('/'))}"
     if a.hot and prof.get("no_hot"):
         # an expert on the card with nothing to fill it answers wrong, quietly (GLM, 2026-11-17: NLL 1.07 -> 1.60)
@@ -929,9 +935,10 @@ def main():
         if plan.get("gguf_nvme_prefill"):
             env["KT_GGUF_STREAM_SOURCE"] = "nvme"
             env["KT_GGUF_ZEROCOPY"] = "0"
-            # 1-copy RAM fits on the serving node(s) with headroom left over; allow the OS page
-            # cache to absorb repeated GGUF reads instead of forcing O_DIRECT on every chunk.
-            env.setdefault("KT_GGUF_STREAM_DIRECT", "0")
+            if plan.get("gguf_page_cache_fits"):
+                # 1-copy RAM fits on the serving node(s) with enough headroom left for the OS page
+                # cache to hold the GGUF shards without cgroup/node reclaim thrashing.
+                env.setdefault("KT_GGUF_STREAM_DIRECT", "0")
         if plan.get("gguf_iq1m_repack"):
             env.setdefault("KT_IQ_REPACK", "1")
         if plan.get("gguf_iq1_repack_extra_bytes") is not None:

@@ -89,6 +89,38 @@ static int ok(CUresult r, const char* what) {
   return 0;
 }
 
+typedef struct {
+  int pushed;
+  int device;
+} dev_ctx_t;
+
+static int enter_dev(int device, dev_ctx_t* s) {
+  s->pushed = 0;
+  s->device = device;
+  CUcontext cur_ctx = NULL;
+  CUdevice cur_dev = -1;
+  if (cuCtxGetCurrent(&cur_ctx) == CUDA_SUCCESS && cur_ctx &&
+      cuCtxGetDevice(&cur_dev) == CUDA_SUCCESS && cur_dev == device) {
+    return 1;
+  }
+  CUcontext pctx = NULL;
+  if (!ok(cuDevicePrimaryCtxRetain(&pctx, device), "cuDevicePrimaryCtxRetain")) return 0;
+  if (!ok(cuCtxPushCurrent(pctx), "cuCtxPushCurrent")) {
+    cuDevicePrimaryCtxRelease(device);
+    return 0;
+  }
+  s->pushed = 1;
+  return 1;
+}
+
+static void leave_dev(dev_ctx_t* s) {
+  if (!s->pushed) return;
+  CUcontext popped = NULL;
+  cuCtxPopCurrent(&popped);
+  cuDevicePrimaryCtxRelease(s->device);
+  s->pushed = 0;
+}
+
 static CUmemAllocationProp prop_for(int device) {
   CUmemAllocationProp p = {0};
   p.type = CU_MEM_ALLOCATION_TYPE_PINNED;
@@ -314,6 +346,16 @@ void kv_vmm_free(void* ptr, ssize_t size, int device, void* stream) {
   for (int k = 0; k < nallocs; k++) {
     alloc_t* a = &allocs[k];
     if (a->va != (CUdeviceptr)ptr) continue;
+    int any_mapped = a->zero;
+    for (int i = 0; i < a->nch && !any_mapped; i++)
+      if (a->h[i]) any_mapped = 1;
+    if (any_mapped) {
+      dev_ctx_t dc;
+      if (enter_dev(a->device, &dc)) {
+        ok(cuCtxSynchronize(), "cuCtxSynchronize (free)");
+        leave_dev(&dc);
+      }
+    }
     for (int i = 0; i < a->nch; i++) {
       CUdeviceptr at = a->va + (size_t)i * a->chunk;
       if (a->h[i]) {
@@ -376,12 +418,23 @@ long long kv_vmm_release(void* ptr, size_t off, size_t len) {
   long long n = 0;
   int i0, i1;
   if (a && range(a, (uintptr_t)ptr, off, len, &i0, &i1)) {
+    dev_ctx_t dc = {0};
+    int synced = 0;
     for (int i = i0; i < i1; i++) {
       if (is_host(a, i)) continue;
       if (!a->h[i]) continue;
+      if (!synced) {
+        if (!enter_dev(a->device, &dc) || !ok(cuCtxSynchronize(), "cuCtxSynchronize (release)")) {
+          leave_dev(&dc);
+          pthread_mutex_unlock(&mu);
+          return -1;
+        }
+        synced = 1;
+      }
       unmap_chunk(a, i);
       n += a->chunk;
     }
+    leave_dev(&dc);
     released[a->device] += n;
   }
   pthread_mutex_unlock(&mu);
@@ -394,22 +447,50 @@ long long kv_vmm_restore(void* ptr, size_t off, size_t len) {
   long long n = 0;
   int i0, i1;
   if (a && range_touched(a, (uintptr_t)ptr, off, len, &i0, &i1)) {
+    dev_ctx_t dc = {0};
+    int entered = 0, pre_synced = 0;
     for (int i = i0; i < i1; i++) {
       if (is_host(a, i)) continue;
       if (a->h[i]) continue;
+      if (!entered) {
+        if (!enter_dev(a->device, &dc)) {
+          pthread_mutex_unlock(&mu);
+          return -1;
+        }
+        entered = 1;
+      }
+      if (a->zero && !pre_synced) {
+        if (!ok(cuCtxSynchronize(), "cuCtxSynchronize (restore pre-unmap)")) {
+          leave_dev(&dc);
+          pthread_mutex_unlock(&mu);
+          return -1;
+        }
+        pre_synced = 1;
+      }
       if (!map_chunk(a, i)) {
+        if (n > 0) ok(cuCtxSynchronize(), "cuCtxSynchronize (restore partial)");
+        leave_dev(&dc);
         released[a->device] -= n;
         pthread_mutex_unlock(&mu);
         return -1;
       }
       if (!ok(cuMemsetD8(a->va + (size_t)i * a->chunk, 0, a->chunk), "cuMemsetD8")) {
+        ok(cuCtxSynchronize(), "cuCtxSynchronize (restore err)");
         unmap_chunk(a, i);
+        leave_dev(&dc);
         released[a->device] -= n;
         pthread_mutex_unlock(&mu);
         return -1;
       }
       n += a->chunk;
     }
+    if (n > 0 && !ok(cuCtxSynchronize(), "cuCtxSynchronize (restore)")) {
+      leave_dev(&dc);
+      released[a->device] -= n;
+      pthread_mutex_unlock(&mu);
+      return -1;
+    }
+    leave_dev(&dc);
     released[a->device] -= n;
   }
   pthread_mutex_unlock(&mu);
@@ -422,19 +503,46 @@ long long kv_vmm_ensure_host(void* ptr, size_t off, size_t len) {
   long long n = 0;
   int i0, i1;
   if (a && range_touched(a, (uintptr_t)ptr, off, len, &i0, &i1)) {
+    dev_ctx_t dc = {0};
+    int entered = 0, pre_synced = 0;
     for (int i = i0; i < i1; i++) {
       if (!is_host(a, i) || a->h[i]) continue;
+      if (!entered) {
+        if (!enter_dev(a->device, &dc)) {
+          pthread_mutex_unlock(&mu);
+          return -1;
+        }
+        entered = 1;
+      }
+      if (a->zero && !pre_synced) {
+        if (!ok(cuCtxSynchronize(), "cuCtxSynchronize (ensure host pre-unmap)")) {
+          leave_dev(&dc);
+          pthread_mutex_unlock(&mu);
+          return -1;
+        }
+        pre_synced = 1;
+      }
       if (!map_chunk(a, i)) {
+        if (n > 0) ok(cuCtxSynchronize(), "cuCtxSynchronize (ensure host partial)");
+        leave_dev(&dc);
         pthread_mutex_unlock(&mu);
         return -1;
       }
       if (!ok(cuMemsetD8(a->va + (size_t)i * a->chunk, 0, a->chunk), "cuMemsetD8 (ensure host)")) {
+        ok(cuCtxSynchronize(), "cuCtxSynchronize (ensure host err)");
         unmap_chunk(a, i);
+        leave_dev(&dc);
         pthread_mutex_unlock(&mu);
         return -1;
       }
       n += a->chunk;
     }
+    if (n > 0 && !ok(cuCtxSynchronize(), "cuCtxSynchronize (ensure host)")) {
+      leave_dev(&dc);
+      pthread_mutex_unlock(&mu);
+      return -1;
+    }
+    leave_dev(&dc);
   }
   pthread_mutex_unlock(&mu);
   return n;
@@ -451,8 +559,9 @@ long long kv_vmm_park(int device) {
   if (device < 0 || device >= MAX_DEV) return -1;
   pthread_mutex_lock(&mu);
   long long n = 0;
-  int bad = 0;
-  if (!ok(cuCtxSynchronize(), "cuCtxSynchronize (park)")) bad = 1;
+  dev_ctx_t dc = {0};
+  int bad = !enter_dev(device, &dc);
+  if (!bad && !ok(cuCtxSynchronize(), "cuCtxSynchronize (park)")) bad = 1;
   for (int k = 0; k < nallocs && !bad; k++) {
     alloc_t* a = &allocs[k];
     if (a->device != device) continue;
@@ -474,6 +583,7 @@ long long kv_vmm_park(int device) {
       n += (long long)a->chunk;
     }
   }
+  leave_dev(&dc);
   pthread_mutex_unlock(&mu);
   if (bad) {
     kv_vmm_unpark(device);
@@ -486,8 +596,9 @@ long long kv_vmm_unpark(int device) {
   if (device < 0 || device >= MAX_DEV) return -1;
   pthread_mutex_lock(&mu);
   long long n = 0;
-  int bad = 0;
-  for (int k = 0; k < nallocs; k++) {
+  dev_ctx_t dc = {0};
+  int bad = !enter_dev(device, &dc);
+  for (int k = 0; k < nallocs && !bad; k++) {
     alloc_t* a = &allocs[k];
     if (a->device != device || !a->park) continue;
     for (int i = 0; i < a->nch; i++) {
@@ -507,7 +618,8 @@ long long kv_vmm_unpark(int device) {
       n += (long long)a->chunk;
     }
   }
-  if (!ok(cuCtxSynchronize(), "cuCtxSynchronize (unpark)")) bad = 1;
+  if (!bad && !ok(cuCtxSynchronize(), "cuCtxSynchronize (unpark)")) bad = 1;
+  leave_dev(&dc);
   pthread_mutex_unlock(&mu);
   return bad ? -1 : n;
 }
@@ -544,12 +656,22 @@ long long kv_vmm_place(void* ptr, size_t device_bytes) {
     return -1;
   }
   int to = device_bytes >= a->size ? a->nch : (int)(device_bytes / a->chunk);
+  dev_ctx_t dc = {0};
+  if (a->host_from < to && !enter_dev(a->device, &dc)) {
+    pthread_mutex_unlock(&mu);
+    return -1;
+  }
+  int pre_synced = 0;
   CUmemAllocationProp p = prop_for(a->device);
   for (int i = a->host_from; i < to; i++) {
     CUdeviceptr at = a->va + (size_t)i * a->chunk;
     if (!a->h[i]) {  // never mapped or released: restore maps it on the device from now on
       a->host_from = i + 1;
       continue;
+    }
+    if (!pre_synced) {
+      if (!ok(cuCtxSynchronize(), "cuCtxSynchronize (place pre-copy)")) break;
+      pre_synced = 1;
     }
     CUmemGenericAllocationHandle h;
     CUdeviceptr tmp;
@@ -573,6 +695,7 @@ long long kv_vmm_place(void* ptr, size_t device_bytes) {
       cuMemRelease(h);
       if (a->zero) zero_map(a, at);
       released[a->device] += a->chunk;
+      leave_dev(&dc);
       pthread_mutex_unlock(&mu);
       return -1;
     }
@@ -580,6 +703,7 @@ long long kv_vmm_place(void* ptr, size_t device_bytes) {
     a->host_from = i + 1;
     n += a->chunk;
   }
+  leave_dev(&dc);
   pthread_mutex_unlock(&mu);
   return a->host_from >= to ? n : -1;
 }
@@ -595,10 +719,20 @@ long long kv_vmm_unplace(void* ptr, size_t device_bytes) {
     return -1;
   }
   int to = (int)((device_bytes + a->chunk - 1) / a->chunk);
+  dev_ctx_t dc = {0};
+  if (a->host_from - 1 >= to && !enter_dev(a->device, &dc)) {
+    pthread_mutex_unlock(&mu);
+    return -1;
+  }
+  int pre_synced = 0;
   CUmemAllocationProp p = prop_for(a->device);
   p.location.type = CU_MEM_LOCATION_TYPE_HOST_NUMA;
   p.location.id = a->numa;
   for (int i = a->host_from - 1; i >= to; i--) {
+    if (!pre_synced) {
+      if (!ok(cuCtxSynchronize(), "cuCtxSynchronize (unplace pre-copy)")) break;
+      pre_synced = 1;
+    }
     CUdeviceptr at = a->va + (size_t)i * a->chunk;
     CUmemGenericAllocationHandle h;
     CUdeviceptr tmp;
@@ -631,12 +765,14 @@ long long kv_vmm_unplace(void* ptr, size_t device_bytes) {
       cuMemRelease(h);
       if (a->zero) zero_map(a, at);
       released[a->device] += a->chunk;
+      leave_dev(&dc);
       pthread_mutex_unlock(&mu);
       return -1;
     }
     a->h[i] = h;
     a->host_from = i;
   }
+  leave_dev(&dc);
   pthread_mutex_unlock(&mu);
   return n;
 }
@@ -666,9 +802,25 @@ static long long place_range_impl(void* ptr, size_t off, size_t len, int to_devi
     for (int i = 0; i < a->nch; i++) a->hostm[i] = i >= a->host_from;
   }
   int failed = 0;
+  dev_ctx_t dc = {0};
+  int entered = 0, pre_synced = 0;
   for (int i = i0; i < i1; i++) {
     if (a->hostm[i] == !to_device) continue;
     if (!to_device && live_only && !a->h[i]) continue;
+    if (!entered) {
+      if (!enter_dev(a->device, &dc)) {
+        failed = 1;
+        break;
+      }
+      entered = 1;
+    }
+    if (!pre_synced) {
+      if (!ok(cuCtxSynchronize(), "sync pre-copy (place range)")) {
+        failed = 1;
+        break;
+      }
+      pre_synced = 1;
+    }
     CUmemAllocationProp p = prop_for(a->device);
     if (!to_device) {
       p.location.type = CU_MEM_LOCATION_TYPE_HOST_NUMA;
@@ -710,6 +862,7 @@ static long long place_range_impl(void* ptr, size_t off, size_t len, int to_devi
       cuMemRelease(h);
       if (a->zero) zero_map(a, at);
       released[a->device] += a->chunk;
+      leave_dev(&dc);
       pthread_mutex_unlock(&mu);
       return -1;
     }
@@ -717,6 +870,7 @@ static long long place_range_impl(void* ptr, size_t off, size_t len, int to_devi
     a->hostm[i] = !to_device;
     n += a->chunk;
   }
+  leave_dev(&dc);
   pthread_mutex_unlock(&mu);
   return failed ? -1 : n;
 }

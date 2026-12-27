@@ -1180,11 +1180,11 @@ def _gguf_rows(L: _Layer, e: int):
             w13 = L.slots[DYN["roles"][L.idx][("w13", False)]] if L.idx in DYN.get("roles", {}) else None
             rb13 = (w13.shape[-1] if w13 is not None else L.sz[[nm for _, nm in L.names if nm.startswith("w13")][0]] // (2 * N))
             per = N * rb13
-            g = torch.empty(per, dtype=torch.uint8)
-            u = torch.empty(per, dtype=torch.uint8)
+            g = torch.empty(per, dtype=torch.uint8, pin_memory=True)
+            u = torch.empty(per, dtype=torch.uint8, pin_memory=True)
             w2nm = [nm for _, nm in L.names if nm.startswith("w2")][0]
             per2 = L.sz[w2nm]
-            d = torch.empty(per2, dtype=torch.uint8)
+            d = torch.empty(per2, dtype=torch.uint8, pin_memory=True)
             ctypes.memmove(g.data_ptr(), ptrs[0], per)
             ctypes.memmove(u.data_ptr(), ptrs[1], per)
             ctypes.memmove(d.data_ptr(), ptrs[2], per2)
@@ -1212,6 +1212,12 @@ def _gguf_load_impl(L: _Layer, e: int, dst) -> None:
     g, u, d, _ = _gguf_rows(L, e)
     N = L.method.N
     w13, w2 = dst[("w13", False)], dst[("w2", False)]
+    if not g.is_pinned():
+        g = g.pin_memory()
+    if not u.is_pinned():
+        u = u.pin_memory()
+    if not d.is_pinned():
+        d = d.pin_memory()
     w13[:N].copy_(g.view(N, -1), non_blocking=True)
     w13[N:].copy_(u.view(N, -1), non_blocking=True)
     w2.copy_(d.view(w2.shape), non_blocking=True)
@@ -2820,7 +2826,7 @@ def _spread_step(dev) -> None:
             _arena_load(L, e, {key: L.slots[nm][j] for key, nm in DYN["roles"][L.idx].items()}, DYN["order"])
     _p12_settle([(LAYERS[li], j) for li, _, j in rows])
     if rows:
-        t = torch.tensor(rows, dtype=torch.int64).to(dev)
+        t = torch.tensor(rows, dtype=torch.int64).pin_memory().to(dev, non_blocking=True)
         STATE["tbl"][t[:, 0], t[:, 1]] = t[:, 2]
     filled, left = len(rows), len(bl)
     if _ep(LAYERS[0]) and _world() > 1:
@@ -2952,6 +2958,10 @@ def tick(runner) -> None:
         # the setup may have cut the slots to the banks
         ks = [min(k, L.x) for L, k in zip(LAYERS, ks)]
     ph("ranks and setup")
+    # Drain any in-flight dynamic hot swaps on DYN["stream"] and prior decode graphs before remapping shadow VAs.
+    if DYNAMIC and DYN["on"]:
+        _dyn_settle(dev)
+    torch.cuda.synchronize(dev)
     for i, (L, k) in enumerate(zip(LAYERS, ks)):
         if k > base[i] and any(kt_kv_vmm.restore(L.slots[nm], 0, _span(L, nm, k)) < 0 for _, nm in L.names):
             # no memory after all: this layer and the rest get nothing (more than they had)

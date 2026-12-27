@@ -1,4 +1,4 @@
-"""LLM-Fold12 (p12) 12-bit exact lossless BF16 MoE weights for Yuzuri.
+"""Koyori (p12) 12-bit exact lossless BF16 MoE weights for Yuzuri.
 
 On where libyuzuri_p12.so is installed; SGLANG_P12_MOE=0 or YUZURI_P12=0 turns it off.
 Hooks UnquantizedFusedMoEMethod.{process_weights_after_loading, apply}:

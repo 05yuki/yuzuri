@@ -318,9 +318,9 @@ def build(config_dir, experts_dir=None, gguf=None, tp=2):
         # kt-lend on NUMA node 0; buffered nvme reads share the OS page cache across ranks.
         env["KT_GGUF_STREAM_SOURCE"] = "nvme"
         env["KT_GGUF_STREAM_DIRECT"] = "0"
-    if method == "MXFP4" and "F8_E8M0" in why:
-        # OCP MXFP4 checkpoints store exact power-of-two E8M0 block scales: kt-kernel keeps 1-byte E8M0
-        # arenas directly when built with KT_MXFP4_SCALE_ARENA_E8M0 (ignored safely by older builds)
+    if method == "MXFP4" and any(s in why for s in ("block scales F8_E8M0", "block scales U8")):
+        # OCP MXFP4 checkpoints store exact power-of-two E8M0 block scales (typed F8_E8M0 or raw U8 in safetensors):
+        # kt-kernel keeps 1-byte E8M0 arenas directly when built with KT_MXFP4_SCALE_ARENA_E8M0 (-75% scale RAM)
         env["KT_MXFP4_SCALE_ARENA_E8M0"] = "1"
     note = ""
     env["KT_GPU_STREAM_GROUP"] = str(group)

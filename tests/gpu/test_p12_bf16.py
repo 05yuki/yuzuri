@@ -1,4 +1,4 @@
-"""Real-GPU bit-exact roundtrip, forward accuracy, seam, and SM120 bandwidth tests for LLM-Fold12 (p12)."""
+"""Real-GPU bit-exact roundtrip, forward accuracy, seam, and SM120 bandwidth tests for Koyori (p12)."""
 import os
 import time
 import torch

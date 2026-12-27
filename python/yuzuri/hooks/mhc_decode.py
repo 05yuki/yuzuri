@@ -76,6 +76,11 @@ def _install(mod):
     import torch
 
     reduce_kernel = mod._hc_mix_reduce_sinkhorn_kernel
+    reduce_extra = (
+        {"part_mix_residual_ptr": None}
+        if "part_mix_residual_ptr" in getattr(reduce_kernel, "arg_names", ())
+        else {}
+    )
 
     def make(orig):
         def hc_mix_stats_sinkhorn(
@@ -144,6 +149,7 @@ def _install(mod):
                 NUM_SLICES=num_slices,
                 ITERS=sinkhorn_iters,
                 EPS=hc_eps,
+                **reduce_extra,
                 num_warps=1,
             )
             return pre, post, comb

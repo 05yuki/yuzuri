@@ -93,6 +93,18 @@ def _by_name(sig, params: list, make, target):
         return target(*ba.args, **ba.kwargs)
 
     hook = make(original)
+    hparams = list(inspect.signature(hook).parameters.values())
+    has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in hparams)
+    has_varpos = any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in hparams)
+    hook_kinds = {p.name: p.kind for p in hparams}
+    pos_names = []
+    kw_names = []
+    for n in names:
+        kind = hook_kinds.get(n)
+        if kind == inspect.Parameter.KEYWORD_ONLY or (kind is None and has_varkw and not has_varpos):
+            kw_names.append(n)
+        else:
+            pos_names.append(n)
 
     def adapter(*a, **k):
         ba = tsig.bind(*a, **k)
@@ -102,7 +114,10 @@ def _by_name(sig, params: list, make, target):
             held.stack = []
         held.stack.append(rest)
         try:
-            return hook(*[ba.arguments[n] for n in names])
+            return hook(
+                *[ba.arguments[n] for n in pos_names],
+                **{n: ba.arguments[n] for n in kw_names},
+            )
         finally:
             held.stack.pop()
 
