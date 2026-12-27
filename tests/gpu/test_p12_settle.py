@@ -2,7 +2,7 @@
 store are compacted and taken again before any of them enters the table, the slots hold the BF16 bits after every
 step, and a store too small for what stands stops with the size it needs.
 
-Needs CUDA and libyuzuri_p12.so. Run: PYTHONPATH=python python tests/gpu/test_p12_settle.py
+Needs CUDA and libyuzuri_p11b.so. Run: PYTHONPATH=python python tests/gpu/test_p12_settle.py
 """
 import types
 

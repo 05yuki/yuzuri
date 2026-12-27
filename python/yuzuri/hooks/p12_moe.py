@@ -1,8 +1,8 @@
-"""Koyori (p12) 12-bit exact lossless BF16 MoE weights for Yuzuri.
+"""Koyori P11B lossless BF16 MoE weights for Yuzuri.
 
-On where libyuzuri_p12.so is installed; SGLANG_P12_MOE=0 or YUZURI_P12=0 turns it off.
+On where libyuzuri_p11b.so is installed; SGLANG_P12_MOE=0 or YUZURI_P12=0 turns it off.
 Hooks UnquantizedFusedMoEMethod.{process_weights_after_loading, apply}:
-- Packs 3D CUDA BF16 MoE expert weights (w13_weight, w2_weight) into 12-bit exact p12 planes (~25% VRAM reduction).
+- Packs 3D CUDA BF16 MoE expert weights (w13_weight, w2_weight) into lossless P11B planes.
 - Leaves kt_kv_hot_lend shadow modules untouched so dynamic hot-slot lending keeps working cleanly.
 - Decode (M <= 16): fused 2-kernel CUDA MoE GEMV (w13 + SwiGLU/GeGLU -> w2 + topk reduce) in registers.
 - Prefill (M > 16): argsort + bincount + chunked range unpack (<= 24 MiB scratch) + cuBLAS GEMM.

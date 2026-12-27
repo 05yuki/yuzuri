@@ -714,7 +714,7 @@ def main():
             # KT_KV_HOT_LEND is off (e.g. non-gated MXFP4): fill card VRAM that host-KV does not hold
             kv_total = float(plan.get("terms", {}).get("kv_pool") or 0.0)
             if plan.get("card_context", context) < context and kv_total > 0:
-                p12_so = os.path.join(HERE, "..", "python/yuzuri/tree/srt/layers/quantization/libyuzuri_p12.so")
+                p12_so = os.path.join(HERE, "..", "python/yuzuri/tree/srt/layers/quantization/libyuzuri_p11b.so")
                 p12_on = os.path.exists(p12_so) and os.environ.get("YUZURI_P12", "1") != "0"
                 # Post-P12 runtime room (KV pool reserve after host-KV offloading)
                 kv_reserve = min(kv_total, (0.5 if p12_on else 2.5) * (1 << 30))

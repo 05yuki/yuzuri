@@ -237,7 +237,7 @@
   },
   {
    "name": "p12-bf16",
-   "for": "Koyori 12-bit exact lossless BF16 linear and MoE weights (on where libyuzuri_p12.so is built; YUZURI_P12=0 turns it off)",
+   "for": "Koyori P11B lossless BF16 linear and MoE weights (on where libyuzuri_p11b.so is built; YUZURI_P12=0 turns it off)",
    "requires": [],
    "off": {
     "YUZURI_P12": "0",

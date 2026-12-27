@@ -1,14 +1,14 @@
-"""Koyori (p12) 12-bit exact lossless BF16 weight runtime for Yuzuri.
+"""Koyori P11B exact lossless BF16 weight runtime for Yuzuri.
 
 Each BF16 weight is stored losslessly as:
   - sm:     uint8  [rows, cols]       sign (bit 7) + 7-bit mantissa (bits 0..6)
-  - ex:     uint8  [rows, cols // 2]  packed 4-bit exponent codes (base..base+14; 15 = escape)
+  - ex:     uint8  flat split-b3 pairs with sparse high masks and a byte offset header
   - rowptr: int32  [rows + 1]         CSR row offsets for sparse escapes (~0.03% of weights)
   - ecol:   int32  [n_esc]            escape column indices
   - ev:     float32[n_esc]            exact FP32 values of escaped BF16 weights
 
 Decode (M <= 16) runs fused CUDA GEMV / MoE kernels that reconstruct exact BF16 in registers
-and accumulate in FP32, transferring 25% fewer weight bytes than BF16.
+and accumulate in FP32.
 Prefill (M > 16) unpacks to a bounded scratch buffer (inside kt_lend.scratch_region() when
 prefill-lend is active) and runs cuBLAS BF16 GEMM / batched matmul.
 """
@@ -30,16 +30,16 @@ def _find_lib_path() -> str:
     if env_path and os.path.exists(env_path):
         return env_path
     here = os.path.dirname(os.path.abspath(__file__))
-    cand = os.path.join(here, "libyuzuri_p12.so")
+    cand = os.path.join(here, "libyuzuri_p11b.so")
     if os.path.exists(cand):
         return cand
     raise FileNotFoundError(
-        f"yuzuri: libyuzuri_p12.so not found at {cand} (run ./setup.sh --package <venv> or set YUZURI_P12_LIB)"
+        f"yuzuri: libyuzuri_p11b.so not found at {cand} (run ./setup.sh --package <venv> or set YUZURI_P12_LIB)"
     )
 
 
 def present() -> bool:
-    """libyuzuri_p12.so is where _lib loads it from (setup.sh builds it where nvcc is)."""
+    """libyuzuri_p11b.so is where _lib loads it from (setup.sh builds it where nvcc is)."""
     try:
         _find_lib_path()
         return True
@@ -65,7 +65,7 @@ def _lib():
         return _LIB
     lib = ctypes.CDLL(_find_lib_path())
 
-    # Linear kernels (Koyori core p12_v2.cu ABI: 16-byte exp_lut as int64 lut_lo, int64 lut_hi)
+    # Linear kernels (Koyori core p11b_v2.cu ABI: 16-byte exp_lut as int64 lut_lo, int64 lut_hi)
     lib.unpack_bf16_u16.restype = None
     lib.unpack_bf16_u16.argtypes = [
         ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
@@ -76,21 +76,35 @@ def _lib():
         ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
         ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int64, ctypes.c_int64, ctypes.c_void_p,
     ]
-    lib.gemv_p12_bf16.restype = None
-    lib.gemv_p12_bf16.argtypes = [
+    lib.gemv_p11b_bf16.restype = None
+    lib.gemv_p11b_bf16.argtypes = [
         ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
         ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int,
         ctypes.c_int64, ctypes.c_int64, ctypes.c_void_p,
     ]
-    lib.gemv_p12_h16.restype = None
-    lib.gemv_p12_h16.argtypes = [
+    lib.gemv_p11b_h16.restype = None
+    lib.gemv_p11b_h16.argtypes = [
         ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
         ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int,
         ctypes.c_int64, ctypes.c_int64, ctypes.c_void_p,
     ]
 
+    ptr, size = ctypes.c_void_p, ctypes.c_size_t
+    lib.yuzuri_pack_pairs.argtypes = [ptr, ptr, size, size, size, size, ptr, ptr, ptr]
+    lib.yuzuri_pack_pairs.restype = None
+    lib.yuzuri_unpack_tile.argtypes = [ptr] * 6 + [ctypes.c_int] * 2 + [
+        ctypes.c_int64, ctypes.c_int64, size, ctypes.c_int, size, ptr]
+    lib.yuzuri_unpack_tile.restype = None
+
+    for name in ("p11b_gemv_bf16_cuda", "p11b_gemv_h16_cuda", "p11b_unpack_bf16_cuda"):
+        fn = getattr(lib, name)
+        gemv = "gemv" in name
+        fn.argtypes = [ptr] * (8 + gemv) + [ctypes.c_int] * (2 + gemv) + [
+            ctypes.c_int64, ctypes.c_int64, ptr]
+        fn.restype = ctypes.c_int
+
     # MoE kernels
-    for name in ("p12_moe_fwd_bf16", "p12_moe_fwd_h16"):
+    for name in ("p11b_moe_fwd_bf16", "p11b_moe_fwd_h16"):
         fn = getattr(lib, name)
         fn.restype = None
         fn.argtypes = [
@@ -103,7 +117,7 @@ def _lib():
             ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
             ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
         ]
-    for name in ("p12_moe_unpack_range_bf16", "p12_moe_unpack_range_h16"):
+    for name in ("p11b_moe_unpack_range_bf16", "p11b_moe_unpack_range_h16"):
         fn = getattr(lib, name)
         fn.restype = None
         fn.argtypes = [
@@ -162,7 +176,7 @@ def _stream(dev: torch.device) -> ctypes.c_void_p:
 
 
 def _lut_pair(base_or_lut: int) -> Tuple[int, int]:
-    """Encode a contiguous 15-exponent window [base..base+14, 0] as (lut_lo, lut_hi) int64 pair."""
+    """Expand the HC exponent window or split a packed top-15 LUT into two signed words."""
     v = int(base_or_lut)
     if 0 <= v < 256:
         b = bytes([(v + i) & 0xFF for i in range(15)] + [0])
@@ -189,38 +203,89 @@ def _kt_lend_mod():
 _PACK_TMP_BYTES = 48
 
 
+def _split_ex(weights, inv, dev, chunk_elems, *, native=False):
+    """Count masks first so the persistent allocation includes only live masks."""
+    stride = weights.shape[-2] * weights.shape[-1]
+    n = weights.numel()
+    pairs = (n + 1023) // 1024
+    offsets = torch.zeros(2 * pairs + 1, device=dev, dtype=torch.int32)
+    step = max(1, chunk_elems // 1024) * 1024
+    width = weights.shape[-1] if weights.ndim == 2 else stride
+
+    def run(out):
+        for i in range(0, n, step):
+            end = min(i + step, n)
+            block = weights[i // width:(end + width - 1) // width]
+            src = block.contiguous().view(-1)[i % width: i % width + end-i].to(dev)
+            _lib().yuzuri_pack_pairs(_ptr(src), _ptr(inv), src.numel(), i // 1024,
+                                     stride, pairs if native else 0, _ptr(offsets), out, _stream(dev))
+
+    with torch.cuda.device(dev):
+        run(None)
+        offsets = offsets.cumsum(0, dtype=torch.int32)
+        header = 8 + 400 * pairs
+        ex = torch.empty(header + 2 * int(offsets[-1]), device=dev, dtype=torch.uint8)
+        ex[:8].view(torch.int64).fill_(header)
+        run(_ptr(ex))
+    # A leading singleton marks separate words/meta arrays. The flat ABI
+    # interleaves them and is used for narrow rows, fused HC, and MoE.
+    return ex.unsqueeze(0) if native else ex
+
+
+def _native_planes(ex, rows, cols, row=0):
+    pairs = rows * cols // 1024
+    offset = row * cols // 1024
+    data = ex.data_ptr() + 8
+    return data + offset * 384, data + pairs * 384 + offset * 16, data + pairs * 400
+
+
+def _check_cuda(status):
+    if status:
+        raise RuntimeError(f"Koyori P11B CUDA launch failed with status {status}")
+
+
+def _inverse_lut(lut):
+    inv = torch.full((*lut.shape[:-1], 256), 15, device=lut.device, dtype=torch.uint8)
+    codes = torch.arange(15, device=lut.device, dtype=torch.uint8)
+    return inv.scatter_(-1, lut[..., :15].long(), codes.expand_as(lut[..., :15]))
+
+
 def pack_linear_bf16_gpu(
     w_2d: torch.Tensor,
     chunk_rows: Optional[int] = None,
     *,
     free_src_on_tight_vram: bool = False,
+    contiguous_lut: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int, int]:
-    """Bit-exact GPU p12 packing for a 2D [N, K] BF16 weight matrix (-0.0 -> +0.0).
+    """Bit-exact GPU P11B packing for a 2D [N, K] BF16 weight matrix (-0.0 -> +0.0).
     Packs in chunks of rows. A chunk's temporaries (int32 and bool planes of the chunk, _PACK_TMP_BYTES an element
     at the peak) take at most half of what the card has free after the planes are made, whatever the width.
-    When `free_src_on_tight_vram=True` and VRAM cannot hold both the BF16 source and the 12-bit planes simultaneously,
-    the source is staged to host RAM and its GPU storage released before allocating the smaller 12-bit planes."""
+    When `free_src_on_tight_vram=True` and VRAM cannot hold both the BF16 source and the P11B planes simultaneously,
+    the source is staged to host RAM and its GPU storage released before allocating the smaller P11B planes."""
     assert w_2d.dim() == 2 and w_2d.dtype == torch.bfloat16, f"expected 2D bf16, got {w_2d.shape} {w_2d.dtype}"
     rows, cols = w_2d.shape
     assert cols % 2 == 0, f"cols must be even, got {cols}"
     dev = w_2d.device
     w_src = w_2d
+    # Each pair holds 96 words, 4 metadata words and at most 64 masks.
+    pairs = (rows * cols + 1023) // 1024
+    plane_bytes = rows * cols + 8 + pairs * (400 + 64 * 2) + (2 * pairs + 1) * 4
     if chunk_rows is None:
         # what the driver has after torch's cache goes back: cached blocks are in pieces a chunk may not fit
         torch.cuda.synchronize(dev)
         torch.cuda.empty_cache()
-        room = torch.cuda.mem_get_info(dev)[0] - rows * cols * 3 // 2
+        room = torch.cuda.mem_get_info(dev)[0] - plane_bytes
         if room < 2 * cols * _PACK_TMP_BYTES and free_src_on_tight_vram and w_2d.is_cuda:
             w_src = w_2d.detach().to("cpu", non_blocking=False)
             w_2d.untyped_storage().resize_(0)
             torch.cuda.synchronize(dev)
             torch.cuda.empty_cache()
-            room = torch.cuda.mem_get_info(dev)[0] - rows * cols * 3 // 2
+            room = torch.cuda.mem_get_info(dev)[0] - plane_bytes
         if room < 2 * cols * _PACK_TMP_BYTES:
             raise RuntimeError(
-                f"p12: packing a [{rows}, {cols}] BF16 weight needs {rows * cols * 3 / 2**21:.0f} MiB for its planes and "
+                f"p12: packing a [{rows}, {cols}] BF16 weight needs {plane_bytes / 2**20:.0f} MiB for its planes and "
                 f"{2 * cols * _PACK_TMP_BYTES / 2**20:.1f} MiB to pack a row; {dev} has "
-                f"{(room + rows * cols * 3 // 2) / 2**20:.0f} MiB")
+                f"{(room + plane_bytes) / 2**20:.0f} MiB")
         chunk_rows = max(1, min(rows, room // 2 // (cols * _PACK_TMP_BYTES)))
 
     # Pass 1: exponent histogram over non-zero weights (chunked to avoid OOM on large vocab lm_head)
@@ -235,14 +300,21 @@ def pack_linear_bf16_gpu(
             h += torch.bincount(exp_nz, minlength=256).double()
         del chunk_bf16, u, nz_mask, exp_nz
     cs = torch.cat([torch.zeros(1, dtype=torch.float64, device=dev), h.cumsum(0)])
-    base = int((cs[15:] - cs[:-15]).argmax().item())
+    if contiguous_lut:  # HC uses base + code in its fused decoder
+        base = int((cs[15:] - cs[:-15]).argmax().item())
+        lut = torch.arange(base, base + 15, device=dev)
+    else:
+        lut = h.topk(15).indices
+        base = int.from_bytes(bytes(lut.tolist()), "little")
+    inv = _inverse_lut(lut)
 
     # Pass 2: pack sm, ex, and CSR escapes chunk by chunk
     # the planes stay: they get segments of their own, not the cached blocks of the first pass's temporaries
     del h, cs
     torch.cuda.empty_cache()
     sm = torch.empty((rows, cols), dtype=torch.uint8, device=dev)
-    ex = torch.empty((rows, cols // 2), dtype=torch.uint8, device=dev)
+    ex = _split_ex(w_src, inv, dev, chunk_rows * cols,
+                   native=not contiguous_lut and cols % 1024 == 0)
     row_counts = torch.zeros(rows, dtype=torch.int32, device=dev)
     ecol_parts = []
     ev_parts = []
@@ -252,12 +324,9 @@ def pack_linear_bf16_gpu(
         chunk_bf16 = w_src[r0:r1].to(dev, non_blocking=False) if not w_src.is_cuda else w_src[r0:r1]
         u = chunk_bf16.contiguous().view(torch.int16).to(torch.int32) & 0xFFFF
         exp = (u >> 7) & 0xFF
-        code = exp - base
-        esc = (code < 0) | (code > 14)
+        esc = (inv[exp] == 15) | ((u & 32767) == 0)
         sm_c = (((u >> 8) & 0x80) | (u & 0x7F)).to(torch.uint8)
         sm[r0:r1].copy_(torch.where(esc, torch.zeros_like(sm_c), sm_c))
-        code_u8 = torch.where(esc, torch.full_like(code, 15), code).to(torch.uint8)
-        ex[r0:r1].copy_(code_u8[:, 0::2] | (code_u8[:, 1::2] << 4))
         nz = esc & (u != 0) & (u != 0x8000)
         idx = nz.nonzero(as_tuple=False)
         if idx.numel() > 0:
@@ -268,7 +337,7 @@ def pack_linear_bf16_gpu(
             ev_parts.append(ebits.view(torch.bfloat16).float())
         n_esc += int(esc.sum().item())
         rows_nz = cols_nz = ebits = None
-        del chunk_bf16, u, exp, code, esc, sm_c, code_u8, nz, idx
+        del chunk_bf16, u, exp, esc, sm_c, nz, idx
 
     rowptr = torch.zeros(rows + 1, dtype=torch.int32, device=dev)
     rowptr[1:] = row_counts.cumsum(0).to(torch.int32)
@@ -296,10 +365,15 @@ def unpack_linear_bf16(
     cols: int,
     out: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """Bit-exact CUDA unpack from p12 planes back to [rows, cols] bfloat16."""
+    """Bit-exact CUDA unpack from P11B planes back to [rows, cols] bfloat16."""
     if out is None:
         out = torch.empty((rows, cols), dtype=torch.bfloat16, device=sm.device)
     lut_lo, lut_hi = _lut_pair(base)
+    if ex.ndim == 2:
+        _check_cuda(_lib().p11b_unpack_bf16_cuda(
+            _ptr(sm), *_native_planes(ex, rows, cols), _ptr(rowptr), _ptr(ecol), _ptr(ev),
+            _ptr(out), rows, cols, lut_lo, lut_hi, _stream(sm.device)))
+        return out
     _lib().unpack_bf16_u16(
         _ptr(sm), _ptr(ex), _ptr(rowptr), _ptr(ecol), _ptr(ev),
         _ptr(out), rows, cols, lut_lo, lut_hi, _stream(sm.device),
@@ -333,6 +407,11 @@ def linear_forward(
     bias: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Forward pass for a p12-packed BF16 linear layer (M <= 16 fused GEMV, M > 16 unpack + cuBLAS)."""
+    need = rows * cols
+    native = ex.ndim == 2
+    if (sm.numel() != need or ex.numel() < 8 + 400 * ((need + 1023) // 1024)
+            or ex.ndim not in (1, 2) or (native and (ex.shape[0] != 1 or cols % 1024))):
+        raise RuntimeError("P11B packed plane shape mismatch")
     orig_shape = x.shape
     x2 = x.reshape(-1, cols)
     if not x2.is_contiguous():
@@ -355,13 +434,17 @@ def linear_forward(
     lut_lo, lut_hi = _lut_pair(base)
     if can_gemv:
         out = torch.empty((m, rows), dtype=x2.dtype, device=dev)
-        if is_bf16:
-            lib.gemv_p12_bf16(
+        if ex.ndim == 2:
+            fn = lib.p11b_gemv_bf16_cuda if is_bf16 else lib.p11b_gemv_h16_cuda
+            _check_cuda(fn(_ptr(sm), *_native_planes(ex, rows, cols), _ptr(rowptr), _ptr(ecol),
+                           _ptr(ev), _ptr(x2), _ptr(out), m, rows, cols, lut_lo, lut_hi, st))
+        elif is_bf16:
+            lib.gemv_p11b_bf16(
                 _ptr(sm), _ptr(ex), _ptr(rowptr), _ptr(ecol), _ptr(ev),
                 _ptr(x2), _ptr(out), m, rows, cols, lut_lo, lut_hi, st,
             )
         else:
-            lib.gemv_p12_h16(
+            lib.gemv_p11b_h16(
                 _ptr(sm), _ptr(ex), _ptr(rowptr), _ptr(ecol), _ptr(ev),
                 _ptr(x2), _ptr(out), m, rows, cols, lut_lo, lut_hi, st,
             )
@@ -370,14 +453,24 @@ def linear_forward(
         return out.reshape(*orig_shape[:-1], rows)
 
     # Prefill / large-M path: unpack to BF16/FP16 scratch + cuBLAS F.linear
-    need = rows * cols
-    if sm.numel() != need or ex.numel() != rows * (cols // 2):
-        raise RuntimeError(
-            f"p12 linear_forward: packed plane mismatch (sm={tuple(sm.shape)} ex={tuple(ex.shape)} vs {(rows, cols)})"
-        )
+    def unpack_into(out, row=0):
+        count = out.shape[0]
+        if native and is_bf16:
+            _check_cuda(lib.p11b_unpack_bf16_cuda(
+                _ptr(sm[row:]), *_native_planes(ex, rows, cols, row), _ptr(rowptr[row:]),
+                _ptr(ecol), _ptr(ev), _ptr(out), count, cols, lut_lo, lut_hi, st))
+        elif native or count != rows:
+            lib.yuzuri_unpack_tile(
+                _ptr(sm[row:]), _ptr(ex), _ptr(rowptr[row:]), _ptr(ecol), _ptr(ev),
+                _ptr(out), count, cols, lut_lo, lut_hi, row * cols, is_bf16,
+                need // 1024 if native else 0, st)
+        else:
+            fn = lib.unpack_bf16_u16 if is_bf16 else lib.unpack_h16
+            fn(_ptr(sm), _ptr(ex), _ptr(rowptr), _ptr(ecol), _ptr(ev),
+               _ptr(out), rows, cols, lut_lo, lut_hi, st)
+
     kt_lend = _kt_lend_mod()
     if kt_lend is not None and kt_lend.phase() == "prefill":
-        unpack_fn = lib.unpack_bf16_u16 if is_bf16 else lib.unpack_h16
         # Only allocate the reusable weight-unpack scratch inside kt_lend.scratch_region().
         # Never run F.linear/cuBLAS inside scratch_region(): PyTorch caches cuBLAS workspaces
         # per device and pausing TAG_SCRATCH on to-decode would unmap that workspace.
@@ -390,21 +483,14 @@ def linear_forward(
                 r1 = min(rows, r0 + chunk_r)
                 nr = r1 - r0
                 w_slice = w_flat[: nr * cols].view(nr, cols)
-                rp_slice = rowptr[r0 : r1 + 1]
-                unpack_fn(
-                    _ptr(sm[r0:r1]), _ptr(ex[r0:r1]), _ptr(rp_slice), _ptr(ecol), _ptr(ev),
-                    _ptr(w_slice), nr, cols, lut_lo, lut_hi, st,
-                )
+                unpack_into(w_slice, r0)
                 b_slice = bias[r0:r1] if bias is not None else None
                 out[:, r0:r1].copy_(F.linear(x2, w_slice, b_slice))
         else:
             with kt_lend.scratch_region():
                 w_flat = _get_lend_scratch(dev, need, x2.dtype)
             w = w_flat[:need].view(rows, cols)
-            unpack_fn(
-                _ptr(sm), _ptr(ex), _ptr(rowptr), _ptr(ecol), _ptr(ev),
-                _ptr(w), rows, cols, lut_lo, lut_hi, st,
-            )
+            unpack_into(w)
             out = F.linear(x2, w, bias)
     else:
         # Cap temporary unpacked weight buffer to <= 16 MiB via row-tiling so tight-VRAM
@@ -414,44 +500,29 @@ def linear_forward(
             out = torch.empty((m, rows), dtype=x2.dtype, device=dev)
             chunk_r = max(256, min(rows, ((max_tile_bytes // max(cols * 2, 1)) // 128) * 128 or 256))
             w_buf = torch.empty((chunk_r, cols), dtype=x2.dtype, device=dev)
-            unpack_fn = lib.unpack_bf16_u16 if is_bf16 else lib.unpack_h16
             for r0 in range(0, rows, chunk_r):
                 r1 = min(rows, r0 + chunk_r)
                 nr = r1 - r0
                 w_slice = w_buf[:nr]
-                rp_slice = rowptr[r0 : r1 + 1]
-                unpack_fn(
-                    _ptr(sm[r0:r1]), _ptr(ex[r0:r1]), _ptr(rp_slice), _ptr(ecol), _ptr(ev),
-                    _ptr(w_slice), nr, cols, lut_lo, lut_hi, st,
-                )
+                unpack_into(w_slice, r0)
                 b_slice = bias[r0:r1] if bias is not None else None
                 out[:, r0:r1].copy_(F.linear(x2, w_slice, b_slice))
             del w_buf
         else:
             w = torch.empty((rows, cols), dtype=x2.dtype, device=dev)
-            if is_bf16:
-                lib.unpack_bf16_u16(
-                    _ptr(sm), _ptr(ex), _ptr(rowptr), _ptr(ecol), _ptr(ev),
-                    _ptr(w), rows, cols, lut_lo, lut_hi, st,
-                )
-            else:
-                lib.unpack_h16(
-                    _ptr(sm), _ptr(ex), _ptr(rowptr), _ptr(ecol), _ptr(ev),
-                    _ptr(w), rows, cols, lut_lo, lut_hi, st,
-                )
+            unpack_into(w)
             out = F.linear(x2, w, bias)
             del w
     return out.reshape(*orig_shape[:-1], rows)
 
 
 def pack_moe_bf16_gpu(w_3d: torch.Tensor, chunk_experts: int = 32) -> Dict[str, object]:
-    """Bit-exact per-expert GPU p12 packing for [E, R, C] BF16 MoE weights."""
+    """Bit-exact per-expert GPU P11B packing for [E, R, C] BF16 MoE weights."""
     assert w_3d.dim() == 3 and w_3d.dtype == torch.bfloat16, f"expected 3D bf16, got {w_3d.shape} {w_3d.dtype}"
     E, R, C = w_3d.shape
     assert C % 2 == 0, f"C must be even, got {C}"
     dev = w_3d.device if w_3d.is_cuda else torch.device("cuda", torch.cuda.current_device())
     sm_all = torch.empty((E, R, C), dtype=torch.uint8, device=dev)
-    ex_all = torch.empty((E, R, C // 2), dtype=torch.uint8, device=dev)
     bases = torch.zeros((E, 16), dtype=torch.uint8, device=dev)
     row_counts = torch.zeros(E * R, dtype=torch.int32, device=dev)
     ecol_parts = []
@@ -469,17 +540,11 @@ def pack_moe_bf16_gpu(w_3d: torch.Tensor, chunk_experts: int = 32) -> Dict[str, 
             nz_mask = (u != 0) & (u != 0x8000)
             exp_nz = exp[nz_mask]
             h = torch.bincount(exp_nz, minlength=256).double() if exp_nz.numel() > 0 else torch.zeros(256, dtype=torch.float64, device=dev)
-            cs = torch.cat([torch.zeros(1, dtype=torch.float64, device=dev), h.cumsum(0)])
-            base = int((cs[15:] - cs[:-15]).argmax().item())
-            bases[e_idx, :15] = torch.arange(base, base + 15, dtype=torch.int32, device=dev).bitwise_and(0xFF).to(torch.uint8)
-            bases[e_idx, 15] = 0
-            code = exp - base
-            esc = (code < 0) | (code > 14)
+            bases[e_idx, :15] = h.topk(15).indices
+            esc = (_inverse_lut(bases[e_idx])[exp] == 15) | ~nz_mask
             sm = (((u >> 8) & 0x80) | (u & 0x7F)).to(torch.uint8)
             sm = torch.where(esc, torch.zeros_like(sm), sm)
-            code_u8 = torch.where(esc, torch.full_like(code, 15), code).to(torch.uint8)
             sm_all[e_idx].copy_(sm)
-            ex_all[e_idx].copy_(code_u8[:, 0::2] | (code_u8[:, 1::2] << 4))
             nz = esc & (u != 0) & (u != 0x8000)
             idx = nz.nonzero(as_tuple=False)
             if idx.numel() > 0:
@@ -502,7 +567,7 @@ def pack_moe_bf16_gpu(w_3d: torch.Tensor, chunk_experts: int = 32) -> Dict[str, 
         ev = torch.empty(0, dtype=torch.float32, device=dev)
     return dict(
         sm=sm_all,
-        ex=ex_all,
+        ex=_split_ex(w_3d, _inverse_lut(bases), dev, chunk_experts * R * C),
         rowptr=rowptr,
         ecol=ecol,
         ev=ev,
@@ -546,7 +611,7 @@ def moe_forward(
     if M <= 16:
         mid = torch.empty((M * K, I), dtype=x.dtype, device=dev)
         out = torch.empty((M, H), dtype=x.dtype, device=dev)
-        fn = lib.p12_moe_fwd_bf16 if is_bf16 else lib.p12_moe_fwd_h16
+        fn = lib.p11b_moe_fwd_bf16 if is_bf16 else lib.p11b_moe_fwd_h16
         fn(
             _ptr(w13_sm), _ptr(w13_ex), _ptr(w13_rowptr), _ptr(w13_ecol), _ptr(w13_ev), _ptr(w13_bases),
             _ptr(w2_sm), _ptr(w2_ex), _ptr(w2_rowptr), _ptr(w2_ecol), _ptr(w2_ev), _ptr(w2_bases),
@@ -576,7 +641,7 @@ def moe_forward(
 
     per_e_bytes = (two_I * H + H * I) * 2
     chunk_e = max(1, min(E, (24 * 1024 * 1024) // max(per_e_bytes, 1)))
-    unpack_fn = lib.p12_moe_unpack_range_bf16 if is_bf16 else lib.p12_moe_unpack_range_h16
+    unpack_fn = lib.p11b_moe_unpack_range_bf16 if is_bf16 else lib.p11b_moe_unpack_range_h16
 
     kt_lend = _kt_lend_mod()
     use_lend_scratch = kt_lend is not None and kt_lend.phase() == "prefill"

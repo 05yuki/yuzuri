@@ -83,9 +83,9 @@ for name in sorted(_patched.MODULES):
     mv "$bounce_lib.new" "$bounce_lib"
     echo "built $bounce_lib"
   fi
-  # libyuzuri_p12.so: pinned Koyori core (p12_v2.cu, p12_moe.cu, p12_lora.cu) + Yuzuri KT hot/arena kernels (p12_hot_arena.cu)
+  # libyuzuri_p11b.so: pinned Koyori core (p11b_v2.cu, p11b_moe.cu, p11b_lora.cu) + Yuzuri KT hot/arena kernels (p12_hot_arena.cu)
   KOYORI_REPO="${KOYORI_REPO:-https://github.com/05yuki/koyori.git}"
-  KOYORI_COMMIT="${KOYORI_COMMIT:-2f72977c950ed16c79248ddaa35c1bbb4b07d174}"
+  KOYORI_COMMIT="${KOYORI_COMMIT:-d0892d6c140bf3d9ddb3996566412e64f1636f90}"
   p12_core_dir="${KOYORI_DIR:-}"
   if [[ -z "$p12_core_dir" ]]; then
     p12_cache="${YUZURI_CACHE:-$HOME/.cache/yuzuri}/koyori"
@@ -102,14 +102,19 @@ for name in sorted(_patched.MODULES):
     fi
     p12_core_dir="$p12_cache"
   fi
-  p12_src1="${p12_core_dir:+$p12_core_dir/csrc/p12_v2.cu}"
-  p12_src2="${p12_core_dir:+$p12_core_dir/csrc/p12_moe.cu}"
+  p12_src1="${p12_core_dir:+$p12_core_dir/csrc/p11b_v2.cu}"
+  p12_src2="${p12_core_dir:+$p12_core_dir/csrc/p11b_moe.cu}"
   p12_src3="$here/python/yuzuri/csrc/p12_hot_arena.cu"
-  p12_src4="${p12_core_dir:+$p12_core_dir/csrc/p12_lora.cu}"
-  p12_hdr="${p12_core_dir:+$p12_core_dir/csrc/p12_common.cuh}"
-  p12_lib="$here/python/yuzuri/tree/srt/layers/quantization/libyuzuri_p12.so"
-  if [[ -n "$p12_src1" && -f "$p12_src1" && -f "$p12_src2" && -f "$p12_src3" && -f "$p12_src4" ]] && \
-     [[ ! -f "$p12_lib" || "$p12_src1" -nt "$p12_lib" || "$p12_src2" -nt "$p12_lib" || "$p12_src3" -nt "$p12_lib" || "$p12_src4" -nt "$p12_lib" || ( -f "$p12_hdr" && "$p12_hdr" -nt "$p12_lib" ) ]]; then
+  p12_src4="${p12_core_dir:+$p12_core_dir/csrc/p11b_lora.cu}"
+  native_src="$p12_core_dir/csrc/p11b.cu"
+  pack_src="$here/python/yuzuri/csrc/p11b_pack.cu"
+  p12_lib="$here/python/yuzuri/tree/srt/layers/quantization/libyuzuri_p11b.so"
+  rebuild=0
+  for src in "$p12_src1" "$p12_src2" "$p12_src3" "$p12_src4" "$native_src" "$pack_src" "$p12_core_dir"/csrc/{runtime,split_planes,p11b_common}.cuh; do
+    [[ -f "$src" ]] || { echo "Missing Koyori P11B source: $src" >&2; exit 1; }
+    if [[ ! -f "$p12_lib" || "$src" -nt "$p12_lib" ]]; then rebuild=1; fi
+  done
+  if (( rebuild )); then
     nvcc_bin=""
     for c in ${CUDA_HOME:+"$CUDA_HOME/bin/nvcc"} /usr/local/cuda/bin/nvcc "$site"/nvidia/*/bin/nvcc "$(command -v nvcc 2>/dev/null || true)"; do
       [[ -n "$c" && -x "$c" ]] && { nvcc_bin="$c"; break; }
@@ -117,7 +122,7 @@ for name in sorted(_patched.MODULES):
     if [[ -n "$nvcc_bin" ]]; then
       sm_arch="$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -1 | tr -d ".[:space:]" || true)"
       gencode="${sm_arch:+-arch=sm_${sm_arch}}"
-      "$nvcc_bin" -O3 --shared -Xcompiler -fPIC ${gencode:-} -I"$p12_core_dir/csrc" "$p12_src1" "$p12_src2" "$p12_src3" "$p12_src4" -o "$p12_lib.new"
+      "$nvcc_bin" -O3 --shared -Xcompiler -fPIC ${gencode:-} -I"$p12_core_dir/csrc" "$p12_src1" "$p12_src2" "$p12_src3" "$p12_src4" "$native_src" "$pack_src" -o "$p12_lib.new"
       mv "$p12_lib.new" "$p12_lib"
       echo "built $p12_lib (${gencode:-default arch}; Koyori @ ${KOYORI_COMMIT:0:7})"
     else
@@ -156,10 +161,10 @@ for name in sorted(_patched.MODULES):
       echo "built $fp4_lib (${gencode:-default arch})"
     fi
   fi
-  # libyuzuri_hc_mix_p12.so: fused p12 mHC mix CUDA kernel
+  # libyuzuri_hc_mix_p11b.so: fused p12 mHC mix CUDA kernel
   hc_src="$here/python/yuzuri/csrc/hc_mix_p12.cu"
-  hc_lib="$here/python/yuzuri/hooks/libyuzuri_hc_mix_p12.so"
-  if [[ -f "$hc_src" && ( ! -f "$hc_lib" || "$hc_src" -nt "$hc_lib" ) ]]; then
+  hc_lib="$here/python/yuzuri/hooks/libyuzuri_hc_mix_p11b.so"
+  if [[ -f "$hc_src" && ( ! -f "$hc_lib" || "$hc_src" -nt "$hc_lib" || "$p12_core_dir/csrc/split_planes.cuh" -nt "$hc_lib" ) ]]; then
     nvcc_bin=""
     for c in ${CUDA_HOME:+"$CUDA_HOME/bin/nvcc"} /usr/local/cuda/bin/nvcc "$site"/nvidia/*/bin/nvcc "$(command -v nvcc 2>/dev/null || true)"; do
       [[ -n "$c" && -x "$c" ]] && { nvcc_bin="$c"; break; }
@@ -167,7 +172,7 @@ for name in sorted(_patched.MODULES):
     if [[ -n "$nvcc_bin" ]]; then
       sm_arch="$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -1 | tr -d ".[:space:]" || true)"
       gencode="${sm_arch:+-arch=sm_${sm_arch}}"
-      "$nvcc_bin" -O3 --shared -Xcompiler -fPIC ${gencode:-} "$hc_src" -o "$hc_lib.new"
+      "$nvcc_bin" -O3 --shared -Xcompiler -fPIC ${gencode:-} -I"$p12_core_dir/csrc" "$hc_src" -o "$hc_lib.new"
       mv "$hc_lib.new" "$hc_lib"
       echo "built $hc_lib (${gencode:-default arch})"
     fi

@@ -2,6 +2,7 @@
 #include <cuda_runtime.h>
 #include <stdint.h>
 #include <math.h>
+#include "split_planes.cuh"
 
 __device__ __forceinline__ float2 decode2_p12(uint32_t s01, uint32_t e01, uint32_t base) {
     uint32_t s0 = s01 & 0xFFu, e0 = e01 & 0xFu;
@@ -37,13 +38,12 @@ __global__ void k_down_v4(
     int chunk = n_vec16 / SK;
     int i0 = sk * chunk, i1 = (sk == SK - 1) ? n_vec16 : (i0 + chunk);
     const uint4* sm_row = reinterpret_cast<const uint4*>(sm + (size_t)r * K);
-    const uint2* ex_row = reinterpret_cast<const uint2*>(ex + (size_t)r * (K >> 1));
     const uint4* x_v = reinterpret_cast<const uint4*>(x);
 
     float acc = 0.0f;
     for (int i = i0 + tid; i < i1; i += blockDim.x) {
         uint4 sv = __ldg(sm_row + i);
-        uint2 ev2 = __ldg(ex_row + i);
+        uint2 ev2 = split_load16(ex, (size_t)r * n_vec16 + i);
         uint4 xv0 = __ldg(x_v + (i << 1));
         uint4 xv1 = __ldg(x_v + (i << 1) + 1);
         acc += dot4_fast(sv.x, ev2.x & 0xFFFFu, base, xv0.x, xv0.y);
@@ -108,12 +108,12 @@ __global__ void k_up_v4_contig(
     int row = j * HC + g;
     int n_vec8 = LOW >> 3;
     const uint2* sm_row = reinterpret_cast<const uint2*>(sm + (size_t)row * LOW);
-    const uint32_t* ex_row = reinterpret_cast<const uint32_t*>(ex + (size_t)row * (LOW >> 1));
 
     float acc = 0.0f;
     for (int i = sub; i < n_vec8; i += 8) {
         uint2 sv = __ldg(sm_row + i);
-        uint32_t ew = __ldg(ex_row + i);
+        size_t q = (size_t)row * n_vec8 + i;
+        uint32_t ew = split_load4(ex, q*2) | (split_load4(ex, q*2+1) << 16);
         int b2 = i << 2;
         float2 w0 = decode2_p12(sv.x,       ew,        base);
         float2 w1 = decode2_p12(sv.x >> 16, ew >> 8,   base);

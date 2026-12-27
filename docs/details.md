@@ -32,7 +32,7 @@ It does nothing unless `YUZURI_PACKAGE=1`, which `serve.py --package` sets.
 - `manifest.json` records the SGLang commit the hooks were checked on (`sglang_checked`). Nothing compares it.
 - `csrc/kv_vmm.c` is the KV library (`libkv_vmm.so`), built by `setup.sh --package` next to `kt_kv_vmm.py`.
 - `csrc/p12_hot_arena.cu` holds Yuzuri's KT hot-lend and `P12B` arena CUDA kernels, compiled together with the pinned
-  [Koyori](https://github.com/05yuki/koyori) core (`csrc/p12_v2.cu`, `csrc/p12_moe.cu`) into `libyuzuri_p12.so`
+  [Koyori](https://github.com/05yuki/koyori) core (`csrc/p11b.cu`, `csrc/p11b_v2.cu`, `csrc/p11b_moe.cu`) into `libyuzuri_p11b.so`
   by `setup.sh --package` next to `p12_runtime.py` whenever `nvcc` is available.
 
 ### Install mechanics and undo
@@ -105,7 +105,7 @@ Every 32 decode steps, outside the CUDA graph, each layer swaps up to 16 of its 
 The copies come straight from kt-kernel's expert memory, on a side stream.
 Every slot is given back when a prefill starts or the pool needs its pages.
 A lent expert runs in the GPU kernel instead of kt-kernel's, so decode differs from the CPU's by rounding.
-The slot formats: bf16 (`p12` by default when `libyuzuri_p12.so` is built), NVFP4 on cuTile (ModelOpt and
+The slot formats: bf16 (`p12` by default when `libyuzuri_p11b.so` is built), NVFP4 on cuTile (ModelOpt and
 compressed-tensors names), MXFP4 on Marlin, non-gated MXFP4 (`ReLU²` / softcap), and GGUF rows.
 When `KT_KV_HOT_LEND=1` and the checkpoint uses a capable backend (`BF16`, `FP8`, `MXFP4`, `NVFP4`, `LLAMAFILE`),
 `tools/serve.py` defaults to `--kt-num-gpu-experts 0` (zero fixed resident experts) so every GPU expert slot is managed
@@ -134,34 +134,24 @@ For non-gated MXFP4 checkpoints (`kt_stream_prefill_mxfp4_ng.py`), `host_banks` 
 under `KT_KV_HOT_LEND=1` (matching both `--hot 0` and `--hot N`) and accumulates routed outputs deterministically via
 `add_routes`.
 
-## Lossless 12-bit BF16 (`p12`)
+## Lossless BF16 packing
 
 `p12` (`p12_runtime.py`, `hooks/p12_linear.py`, `hooks/p12_moe.py`, `hooks/lora_kt.py`, `kt_kv_hot_lend.py`) builds
-`libyuzuri_p12.so` from pinned [Koyori](https://github.com/05yuki/koyori) (`csrc/p12_v2.cu`, `csrc/p12_moe.cu`,
-`csrc/p12_lora.cu`) together with Yuzuri's KT hot-lend and CPU-arena kernels (`python/yuzuri/csrc/p12_hot_arena.cu`).
-All variants perform bit-exact zero-normalized BF16 packing (`-0.0` maps to `+0.0`). **Format note:** `p12_lora` and
-dynamic `hot-lend` slots use `Koyori`'s per-tensor Top-15 non-contiguous exponent LUT (`p12-lut`), while static dense
-weights (`hooks/p12_linear.py`) use a contiguous `base..base+14` 15-exponent window + CSR escapes, and CPU arenas use the
-64-byte-header `P12B` layout — these wire layouts are documented side by side in [Koyori `FORMAT.md`](https://github.com/05yuki/koyori/blob/main/FORMAT.md) and are not byte-interchangeable with one another.
+`libyuzuri_p11b.so` from pinned [Koyori](https://github.com/05yuki/koyori) (`csrc/p11b.cu`, `csrc/p11b_v2.cu`, `csrc/p11b_moe.cu`,
+`csrc/p11b_lora.cu`) together with Yuzuri's KT hot-lend and CPU-arena kernels (`python/yuzuri/csrc/p12_hot_arena.cu`).
+The feature name `p12-bf16`, parameter names and environment switches remain compatible.
 
 ### Format
 
-A BF16 value has 1 sign bit, 8 exponent bits, and 7 mantissa bits (16 bits). Because nearly all non-zero weights in a
-neural-network matrix concentrate in 15 exponent values, `p12` splits each matrix into:
-
-- **`sm`** (`uint8 [rows, cols]`): sign bit (bit 7) + 7-bit mantissa (bits 0..6) — 8 bits per element.
-- **`ex`** (`uint8 [rows, cols // 2]`): two packed 4-bit exponent codes per byte — 4 bits per element (`0..14` map to
-  an exponent, `15` marks zero or an escaped value).
-- **Sparse escapes** (~0.01%–0.03% of elements): exact BF16 values for any non-zero weight whose exponent falls outside
-  the 15 encoded exponents.
-  - Static weights (`hooks/p12_linear.py`, `hooks/p12_moe.py`) pick the densest contiguous 15-exponent window
-    `base..base+14` and store escapes in CSR (`rowptr`, `ecol`, `ev`).
-  - Dynamic BF16 `hot-lend` slots (`kt_kv_hot_lend.py`) pick each matrix's **top-15 most frequent exponents** into a
-    16-byte LUT (`luts`), handling bimodal exponent distributions cleanly, and pack each expert asynchronously on GPU
-    with zero host sync into a self-contained VMM slot blob plus a per-layer escape ring buffer (`esc_ring`) that
-    compacts atomically when stale entries accumulate.
-
-Total storage is ~12 bits/weight (~25% smaller than BF16) with bit-exact reconstruction (`-0.0` normalizes to `+0.0`).
+- Static linear and standalone MoE weights store sign and mantissa in one byte. P11B packs the low three
+  exponent-code bits and records a 16-bit mask only for lanes that need the fourth bit. Each matrix or expert
+  selects its 15 most frequent nonzero-weight exponents. Code 15 represents zero or a CSR escape.
+  Linear and MoE normalize negative zero to positive zero. Storage depends on mask and escape counts.
+- Linear widths divisible by 1024 use Koyori's separate word, metadata and mask arrays for native BF16 MMA
+  on supported GPUs. Other widths and standalone MoE use the flat split-plane ABI. Fused HC uses the flat
+  ABI with a contiguous exponent window. LoRA uses row-padded planes and per-slot mask offsets.
+- KT hot-lend slots retain their own four-bit codes and escape ring. CPU arenas use the 64-byte `P12B` header.
+  These formats have independent readers and cannot be interchanged.
 
 ### Paths and interactions
 
@@ -170,16 +160,16 @@ Total storage is ~12 bits/weight (~25% smaller than BF16) with bit-exact reconst
   frees the original BF16 tensor, and registers `p12_sm`/`p12_ex` as `nn.Parameter` so `prefill-lend` lends and
   restores them automatically. Automatically skips small matrices (`< SGLANG_P12_MIN_ELEMS`, default 131,072), tied
   embeddings, `enable_fp32_lm_head`, and any child weight read directly as `.weight` by a custom runtime method.
-- **BF16 hot-lend expert slots** (`kt_kv_hot_lend.py`): when `KT_KV_HOT_P12` is active (default when `libyuzuri_p12.so`
+- **BF16 hot-lend expert slots** (`kt_kv_hot_lend.py`): when `KT_KV_HOT_P12` is active (default when `libyuzuri_p11b.so`
   is built), BF16 experts copied from kt-kernel's arenas are staged and packed into `p12` VMM slots on GPU on the side
   stream, allowing ~1/3 more BF16 experts to fit in the same lent VRAM. Decode runs the CUDA-graph-safe fused 2-kernel
   MoE GEMV (`p12_moe_hot_fwd_bf16`: `w13` + SwiGLU/GeGLU then `w2` + top-k weighted reduction).
-- **Unified `P12B` CPU expert arenas & streamed prefill** (`kt_stream_prefill_bf16.py`, `kt_kv_hot_lend.py`, `csrc/p12_moe.cu`): when `KT_BF16_P12_ARENA=1` (set in `FORMAT_ENV["BF16"]` by `tools/auto_profile.py`), kt-kernel packs each CPU expert matrix into a 64-byte `P12B` header (`sm`, 32-elem SIMD `ex`, inline escapes) inside its `memfd` arenas (~0.76× host RAM, zero duplicate host cache). Both AVX2 CPU decode and zero-copy GPU DMA (`p12_unpack_arena_mat_bf16`, CUDA-Graph-safe) read the same arena directly; rare experts exceeding the inline escape cap (`HAS_EXTRA_ESC`) are patched bit-exact on GPU via sparse `(idx, val)` diffs (~156–380 KB VRAM).
+- **Unified `P12B` CPU expert arenas & streamed prefill** (`kt_stream_prefill_bf16.py`, `kt_kv_hot_lend.py`, `csrc/p12_hot_arena.cu`): when `KT_BF16_P12_ARENA=1` (set in `FORMAT_ENV["BF16"]` by `tools/auto_profile.py`), kt-kernel packs each CPU expert matrix into a 64-byte `P12B` header (`sm`, 32-elem SIMD `ex`, inline escapes) inside its `memfd` arenas (~0.76× host RAM, zero duplicate host cache). Both AVX2 CPU decode and zero-copy GPU DMA (`p12_unpack_arena_mat_bf16`, CUDA-Graph-safe) read the same arena directly; rare experts exceeding the inline escape cap (`HAS_EXTRA_ESC`) are patched bit-exact on GPU via sparse `(idx, val)` diffs (~156–380 KB VRAM).
 - **Standalone GPU BF16 MoE** (`hooks/p12_moe.py`): packs 3D GPU BF16 MoE weights when not managed by `hot-lend`.
-- **GDN fused `in_proj` & `hc_mix` Split-K** (`hooks/p12_linear.py`, `hooks/hc_mix_m1.py`): packs GDN fused input projections (`in_proj_qkvz`) losslessly under `p12_linear`, and runs Split-K `hc_mix` kernels for `M=1..4` decode batches.
+- **GDN fused `in_proj` & `hc_mix` Split-K** (`hooks/p12_linear.py`, `hooks/hc_mix_m1.py`): packs GDN fused input projections (`in_proj_qkvz`) losslessly under `p12_linear`, and uses the fused CUDA HC kernel for eligible single-token decode and packed linear projections otherwise.
 - **Decode vs prefill**:
   - `M <= SGLANG_P12_GEMV_MAX_M` (default `16`): fused CUDA GEMV / MoE GEMV decodes exact BF16 in registers and
-    accumulates in FP32, transferring 25% fewer bytes from VRAM.
+    accumulates in FP32.
   - `M > 16`: unpacks into a bounded scratch buffer (allocated inside `kt_lend.scratch_region()` during prefill so it
     holds 0 physical VRAM during decode, and chunked for large matrices such as `lm_head`) and calls cuBLAS BF16 GEMM.
 
@@ -190,11 +180,11 @@ On the latter, 131K prefill throughput increased by 34.0%.
 
 ### Build and switches
 
-- Built automatically by `setup.sh --package` into `python/yuzuri/tree/srt/layers/quantization/libyuzuri_p12.so` when
+- Built automatically by `setup.sh --package` into `python/yuzuri/tree/srt/layers/quantization/libyuzuri_p11b.so` when
   `nvcc` is present (override library path with `YUZURI_P12_LIB`).
-- Active by default on BF16 checkpoints whenever `libyuzuri_p12.so` is present.
+- Active by default on BF16 checkpoints whenever `libyuzuri_p11b.so` is present.
 - Global off: `YUZURI_P12=0` or `serve.py ... --without p12-bf16`.
-- **Bit-exact `p12 LoRA` decode fast path** (`hooks/lora_kt.py`, `csrc/p12_lora.cu`): when `KT_P12_LORA=1`, BF16 LoRA `A` and `B` pools are packed in place into static `p12-lut` buffers (`B^T` coalesced layout, fixed `max_esc` CSR escape budget) for `M <= 8` decode steps. Works inside captured `bs=1..4` CUDA graphs and under `YUZURI_PARK=1`.
+- **Bit-exact `p12 LoRA` decode fast path** (`hooks/lora_kt.py`, `csrc/p11b_lora.cu`): when `KT_P12_LORA=1`, BF16 LoRA `A` and `B` pools are packed in place into static `P11B` buffers (`B^T` coalesced layout, fixed `max_esc` CSR escape budget) for `M <= 8` decode steps. Works inside captured `bs=1..4` CUDA graphs and under `YUZURI_PARK=1`.
 - **Per-path overrides**: `SGLANG_P12_LINEAR=0|1`, `SGLANG_P12_MOE=0|1`, `KT_KV_HOT_P12=0|1`, `KT_BF16_P12_ARENA=0|1`, `KT_P12_LORA=0|1`.
 - Tuning: `SGLANG_P12_GEMV_MAX_M` (`16`), `SGLANG_P12_MIN_ELEMS` (`131072`), `SGLANG_P12_SKIP_LM_HEAD` (`0`),
   `KT_KV_HOT_P12_RING_CAP` (`524288`).

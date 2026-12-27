@@ -320,9 +320,12 @@ def pf2_native_and_kt_kernel(cpu_only: bool = False) -> tuple[list[Finding], dic
             False,
         ),
         (
-            "libp12_hot_arena.so",
-            os.path.join(PKG_DIR, "tree", "srt", "layers", "quantization", "libp12_hot_arena.so"),
-            (),
+            "libyuzuri_p11b.so",
+            os.path.join(PKG_DIR, "tree", "srt", "layers", "quantization", "libyuzuri_p11b.so"),
+            ("yuzuri_pack_pairs", "yuzuri_unpack_tile", "p11b_unpack_bf16_cuda",
+             "p11b_gemv_bf16_cuda", "p11b_gemv_h16_cuda", "gemv_p11b_bf16",
+             "p11b_moe_fwd_bf16", "p11b_lora_shrink_bf16", "p11b_lora_expand_add_bf16",
+             "p12_pack_hot_slot_bf16_async", "p12_unpack_arena_mat_bf16"),
             False,
         ),
     ]
@@ -826,24 +829,22 @@ def pf5_gpu_vmm_qsa_p12_smoke(cpu_only: bool = False) -> list[Finding]:
     except Exception as exc:  # noqa: BLE001
         findings.append(Finding("PF-5", "FAIL", f"live CUDA VMM smoke raised {type(exc).__name__}: {exc}"))
 
-    # 3) Live GPU p12 BF16 block-exponent pack/unpack smoke
+    # Exercise both Koyori ABIs using the same runtime as the linear hook.
     try:
-        from sglang.srt.layers.quantization import p12_runtime
+        from yuzuri.tree.srt.layers.quantization import p12_runtime
 
-        dev = torch.cuda.current_device()
-        x = torch.randn((64, 128), dtype=torch.bfloat16, device=dev)
-        if hasattr(p12_runtime, "quantize_p12_bf16") and hasattr(p12_runtime, "dequantize_p12_bf16"):
-            packed, scales = p12_runtime.quantize_p12_bf16(x)
-            y = p12_runtime.dequantize_p12_bf16(packed, scales, x.shape)
-            rel_err = float((x.float() - y.float()).norm() / x.float().norm().clamp(min=1e-12))
-            if not torch.isfinite(y).all() or rel_err > 0.05:
-                findings.append(Finding("PF-5", "FAIL", f"p12 BF16 round-trip error too high ({rel_err:.4f})"))
-            else:
-                findings.append(Finding("PF-5", "INFO", f"live CUDA p12 BF16 round-trip OK (rel_err={rel_err:.4e})"))
-    except ImportError:
-        pass
+        if p12_runtime.switched_on():
+            for cols in (1024, 1040):
+                x = torch.randn((64, cols), dtype=torch.bfloat16, device=torch.cuda.current_device())
+                packed = p12_runtime.pack_linear_bf16_gpu(x, chunk_rows=17)
+                y = p12_runtime.unpack_linear_bf16(*packed[:6], *x.shape)
+                if not torch.equal(x, y):
+                    findings.append(Finding("PF-5", "FAIL", f"P11B round-trip mismatch at width {cols}"))
+                else:
+                    findings.append(Finding("PF-5", "INFO", f"P11B round-trip exact at width {cols}"))
+                del x, y, packed
     except Exception as exc:  # noqa: BLE001
-        findings.append(Finding("PF-5", "FAIL", f"p12 smoke raised {type(exc).__name__}: {exc}"))
+        findings.append(Finding("PF-5", "FAIL", f"P11B smoke raised {type(exc).__name__}: {exc}"))
 
     # 4) 2-second Tight-VRAM Balloon Smoke (simulates ~98% full GPU without loading any checkpoint;
     #    catches multi-subsystem tight-VRAM interaction OOMs: BUG-23 logprob cap, BUG-24 SPOTS vs
@@ -1101,7 +1102,7 @@ _BLAST_RULES: tuple[tuple[str, tuple[str, ...], bool, tuple[str, ...]], ...] = (
     ("mxfp4_nongated", ("kt_stream_prefill_mxfp4_ng", "mistral5_mtp", "sm120_decode"), False, ("nemo-tp1", "nemo-tp2", "nemo422-tp2")),
     ("multimodal", ("mm_encoder_on_demand", "mm_on_demand"), False, ("nemo422-tp2", "gemma-on")),
     ("gguf_cache_stream", ("kt_gguf", "kt_stream_prefill_gguf", "pcie_hybrid"), False, ("fngguf1-on", "v41-gguf-s1-64g", "iq1s-s1-64g")),
-    ("p12_bf16", ("p12_", "hc_mix"), True, ("qwen4-tp1", "fnbf1-on", "nemo-tp1")),
+    ("p12_bf16", ("p12_", "p11b_", "hc_mix"), True, ("qwen4-tp1", "fnbf1-on", "nemo-tp1")),
     ("launcher_sizing", ("serve.py", "plan-launch.py", "auto_profile.py", "modelprobe.py", "hostprobe.py"), True, ("fn1-on", "nemo422-tp2", "v41-gguf-s1-64g")),
 )
 

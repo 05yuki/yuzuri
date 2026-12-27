@@ -647,19 +647,19 @@ def _load_p12_lora_lib():
         _P12_LORA_LIB[0] = None
         return None
     here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    so = os.path.join(here, "tree", "srt", "layers", "quantization", "libyuzuri_p12.so")
+    so = os.path.join(here, "tree", "srt", "layers", "quantization", "libyuzuri_p11b.so")
     if not os.path.isfile(so):
         _P12_LORA_LIB[0] = None
         return None
     try:
         lib = ctypes.CDLL(so)
-        if not (hasattr(lib, "p12_lora_shrink_bf16") and hasattr(lib, "p12_lora_expand_add_bf16")):
+        if not (hasattr(lib, "p11b_lora_shrink_bf16") and hasattr(lib, "p11b_lora_expand_add_bf16")):
             _P12_LORA_LIB[0] = None
             return None
-        lib.p12_lora_shrink_bf16.argtypes = [ctypes.c_void_p] * 10 + [ctypes.c_int] * 5 + [ctypes.c_void_p]
-        lib.p12_lora_shrink_bf16.restype = None
-        lib.p12_lora_expand_add_bf16.argtypes = [ctypes.c_void_p] * 11 + [ctypes.c_int] * 6 + [ctypes.c_void_p]
-        lib.p12_lora_expand_add_bf16.restype = None
+        lib.p11b_lora_shrink_bf16.argtypes = [ctypes.c_void_p] * 12 + [ctypes.c_int] * 5 + [ctypes.c_void_p]
+        lib.p11b_lora_shrink_bf16.restype = None
+        lib.p11b_lora_expand_add_bf16.argtypes = [ctypes.c_void_p] * 13 + [ctypes.c_int] * 6 + [ctypes.c_void_p]
+        lib.p11b_lora_expand_add_bf16.restype = None
         _P12_LORA_LIB[0] = lib
         return lib
     except OSError:
@@ -728,6 +728,45 @@ def _maybe_park_buffers():
     return contextlib.nullcontext()
 
 
+def _lora_planes(slots, rows, cols, dev, prefix):
+    import torch
+
+    tiles = (cols + 511) // 512
+    return {
+        prefix + "_words": torch.zeros((slots, rows, (tiles + 1) // 2, 96), dtype=torch.int32, device=dev),
+        prefix + "_meta": torch.zeros((slots, rows, tiles, 2), dtype=torch.int32, device=dev),
+        prefix + "_masks": torch.zeros((slots, rows * ((cols + 15) // 16)), dtype=torch.int16, device=dev),
+    }
+
+
+def _write_lora_planes(state, slot, prefix, ex):
+    """Koyori P11BPlanes pairs tiles within each row. Mask offsets span slots."""
+    import numpy as np
+    import torch
+
+    rows, half = ex.shape
+    tiles = (2 * half + 511) // 512
+    pairs = (tiles + 1) // 2
+    codes = np.zeros((rows, pairs * 1024), dtype=np.uint8)
+    codes[:, :2*half:2] = ex.numpy() & 15
+    codes[:, 1:2*half:2] = ex.numpy() >> 4
+    lanes = codes.reshape(rows, pairs, 2, 32, 16)
+    low = (lanes & 7) @ (1 << (3 * np.arange(16, dtype=np.int64)))
+    a, b = low[:, :, 0], low[:, :, 1]
+    words = np.concatenate((a, (a >> 32) | (b << 16), b >> 16), axis=-1).astype(np.int32)
+    high = ((lanes >> 3) @ (1 << np.arange(16))).reshape(rows, -1, 32)[:, :tiles]
+    flags = high != 0
+    counts = flags.sum(axis=-1)
+    masks = state[prefix + "_masks"][slot]
+    meta = np.empty((rows, tiles, 2), dtype=np.int32)
+    meta[..., 0] = flags @ (1 << np.arange(32))
+    meta[..., 1] = counts.cumsum().reshape(counts.shape) - counts + slot * masks.numel()
+    packed = high[flags].astype(np.int16)
+    masks[:packed.size].copy_(torch.from_numpy(packed), non_blocking=True)
+    state[prefix + "_words"][slot].copy_(torch.from_numpy(words), non_blocking=True)
+    state[prefix + "_meta"][slot].copy_(torch.from_numpy(meta), non_blocking=True)
+
+
 def _alloc_p12_lora_state(A_buf, B_buf):
     """Allocate static CUDA-graph-safe p12-lut buffers mirroring [S, rows_a, K] and [S, N, max_r]."""
     import torch
@@ -759,13 +798,13 @@ def _alloc_p12_lora_state(A_buf, B_buf):
             "max_esc_a": max_esc_a,
             "max_esc_b": max_esc_b,
             "a_sm": torch.zeros((S, rows_a, K), dtype=torch.uint8, device=dev),
-            "a_ex": torch.zeros((S, rows_a, K >> 1), dtype=torch.uint8, device=dev),
+            **_lora_planes(S, rows_a, K, dev, "a"),
             "a_lut": torch.zeros((S, 2), dtype=torch.int64, device=dev),
             "a_rp": torch.zeros((S, rows_a + 1), dtype=torch.int32, device=dev),
             "a_ec": torch.zeros((S, max_esc_a), dtype=torch.int32, device=dev),
             "a_ev": torch.zeros((S, max_esc_a), dtype=torch.float32, device=dev),
             "b_sm": torch.zeros((S, max_r, N), dtype=torch.uint8, device=dev),
-            "b_ex": torch.zeros((S, max_r, N >> 1), dtype=torch.uint8, device=dev),
+            **_lora_planes(S, max_r, N, dev, "b"),
             "b_lut": torch.zeros((S, 2), dtype=torch.int64, device=dev),
             "b_cp": torch.zeros((S, N + 1), dtype=torch.int32, device=dev),
             "b_ek": torch.zeros((S, max_esc_b), dtype=torch.int32, device=dev),
@@ -786,14 +825,14 @@ def _pack_slot_into_p12_state(state: dict, slot: int, A_slot, B_slot) -> None:
     a_sm, a_ex, a_lut, a_rp, a_ec, a_ev, a_cnt = pa
     b_sm, b_ex, b_lut, b_cp, b_ek, b_ev, b_cnt = pb
     state["a_sm"][slot].copy_(a_sm, non_blocking=True)
-    state["a_ex"][slot].copy_(a_ex, non_blocking=True)
+    _write_lora_planes(state, slot, "a", a_ex)
     state["a_lut"][slot].copy_(a_lut, non_blocking=True)
     state["a_rp"][slot].copy_(a_rp, non_blocking=True)
     if a_cnt:
         state["a_ec"][slot, :a_cnt].copy_(a_ec, non_blocking=True)
         state["a_ev"][slot, :a_cnt].copy_(a_ev, non_blocking=True)
     state["b_sm"][slot].copy_(b_sm, non_blocking=True)
-    state["b_ex"][slot].copy_(b_ex, non_blocking=True)
+    _write_lora_planes(state, slot, "b", b_ex)
     state["b_lut"][slot].copy_(b_lut, non_blocking=True)
     state["b_cp"][slot].copy_(b_cp, non_blocking=True)
     if b_cnt:
@@ -843,10 +882,12 @@ def _run_p12_lora_decode(layer, base_output, x, first_output_dim: int):
         _P12_LORA_Y_MID[key] = y_mid
 
     stream = torch.cuda.current_stream(x.device).cuda_stream
-    lib.p12_lora_shrink_bf16(
+    lib.p11b_lora_shrink_bf16(
         x.data_ptr(),
         state["a_sm"].data_ptr(),
-        state["a_ex"].data_ptr(),
+        state["a_words"].data_ptr(),
+        state["a_meta"].data_ptr(),
+        state["a_masks"].data_ptr(),
         state["a_lut"].data_ptr(),
         state["a_rp"].data_ptr(),
         state["a_ec"].data_ptr(),
@@ -861,10 +902,12 @@ def _run_p12_lora_decode(layer, base_output, x, first_output_dim: int):
         state["max_esc_a"],
         stream,
     )
-    lib.p12_lora_expand_add_bf16(
+    lib.p11b_lora_expand_add_bf16(
         y_mid.data_ptr(),
         state["b_sm"].data_ptr(),
-        state["b_ex"].data_ptr(),
+        state["b_words"].data_ptr(),
+        state["b_meta"].data_ptr(),
+        state["b_masks"].data_ptr(),
         state["b_lut"].data_ptr(),
         state["b_cp"].data_ptr(),
         state["b_ek"].data_ptr(),

@@ -1,8 +1,8 @@
-"""Koyori (p12) 12-bit exact lossless BF16 linear weights for Yuzuri.
+"""Koyori P11B lossless BF16 linear weights for Yuzuri.
 
-On where libyuzuri_p12.so is installed; SGLANG_P12_LINEAR=0 or YUZURI_P12=0 turns it off.
+On where libyuzuri_p11b.so is installed; SGLANG_P12_LINEAR=0 or YUZURI_P12=0 turns it off.
 Hooks:
-- UnquantizedLinearMethod.{process_weights_after_loading, apply}: packs 2D CUDA BF16 linears (~25% VRAM saved, 0-bit loss).
+- UnquantizedLinearMethod.{process_weights_after_loading, apply}: packs 2D CUDA BF16 linears.
 - Qwen3_5GatedDeltaNet._forward_input_proj: packs fused BF16 _fused_in_proj_weight (in_proj_qkvz + in_proj_ba).
 - GatedResidual / hc_mix: packs input_mix_weight_down & input_mix_weight_up (unless KT_HC_MIX_FP8=1).
 - LogitsProcessor._compute_lm_head: packs target lm_head (skips draft models that share target lm_head).
@@ -36,7 +36,7 @@ def _get_hc_cuda_lib():
     if _HC_CUDA_LIB[0] is not None:
         return _HC_CUDA_LIB[0] or None
     import ctypes
-    so = os.path.join(os.path.dirname(os.path.abspath(__file__)), "libyuzuri_hc_mix_p12.so")
+    so = os.path.join(os.path.dirname(os.path.abspath(__file__)), "libyuzuri_hc_mix_p11b.so")
     if not os.path.isfile(so):
         _HC_CUDA_LIB[0] = False
         return None
@@ -53,8 +53,6 @@ def _get_hc_cuda_lib():
         _HC_CUDA_LIB[0] = False
         return None  # module class -> {child attr name: "Class.method"} for runtime direct .weight reads
 _HC_GATE_KERNEL = [None]
-_HC_FUSED_KERNELS = [None]
-_HC_TBUFS = {}
 _SETUP_METHOD_NAMES = frozenset({
     "__init__",
     "__post_init__",
@@ -318,13 +316,13 @@ def _install(m):
     wrap(cls, "apply", ["self", "layer", "x", "bias"], _make_apply)
 
 
-def _pack_and_register_p12(mod, w_src, *, prefix: str = "p12_", attr_prefix: str = "_p12_"):
+def _pack_and_register_p12(mod, w_src, *, contiguous_lut=False, prefix: str = "p12_", attr_prefix: str = "_p12_"):
     import torch.nn as nn
     from yuzuri.tree.srt.layers.quantization import p12_runtime
 
     rows, cols = w_src.shape
     sm, ex, rowptr, ecol, ev, base, n_esc = p12_runtime.pack_linear_bf16_gpu(
-        w_src, free_src_on_tight_vram=True
+        w_src, free_src_on_tight_vram=True, contiguous_lut=contiguous_lut
     )
     mod.register_parameter(f"{prefix}sm", nn.Parameter(sm, requires_grad=False))
     mod.register_parameter(f"{prefix}ex", nn.Parameter(ex, requires_grad=False))
@@ -396,7 +394,7 @@ def _pack_one_gated_residual(mod) -> bool:
         if is_up == 1 and use_hc_cuda and hc_cnt == 4 and rows % hc_cnt == 0 and cols % 16 == 0:
             w_src = w_src.view(hc_cnt, rows // hc_cnt, cols).transpose(0, 1).contiguous().view(rows, cols)
             contig_up = True
-        _pack_and_register_p12(lin, w_src)
+        _pack_and_register_p12(lin, w_src, contiguous_lut=True)
         lin._p12_hc_contig = contig_up
         w.data = torch.empty((0,), dtype=orig_dtype, device=dev)
         w._p12_hc_mod = lin
@@ -541,252 +539,6 @@ def _install_qwen35(m):
 
 
 
-def _get_hc_fused_p12_kernels():
-    ks = _HC_FUSED_KERNELS[0]
-    if ks is not None:
-        return ks
-    import triton
-    import triton.language as tl
-
-    @triton.jit
-    def _hc_down_p12_sk(
-        x_u32_ptr, x_bf16_ptr, sm_u16_ptr, ex_ptr, rowptr_ptr, ecol_ptr, ev_ptr, t_ptr,
-        base_u32,
-        M: tl.constexpr, K_HALF: tl.constexpr, LOW: tl.constexpr,
-        BN: tl.constexpr, BK_HALF: tl.constexpr, SPLIT_K: tl.constexpr,
-    ):
-        pid_n = tl.program_id(0)
-        pid_k = tl.program_id(1)
-        n0 = pid_n * BN
-        n = n0 + tl.arange(0, BN)
-        mn = n < LOW
-        k_per = K_HALF // SPLIT_K
-        k_start = pid_k * k_per
-
-        acc0 = tl.zeros((BN,), dtype=tl.float32)
-        acc1 = tl.zeros((BN,), dtype=tl.float32)
-        acc2 = tl.zeros((BN,), dtype=tl.float32)
-        acc3 = tl.zeros((BN,), dtype=tl.float32)
-
-        for k0 in range(k_start, k_start + k_per, BK_HALF):
-            k2 = k0 + tl.arange(0, BK_HALF)
-            off = n[:, None] * K_HALF + k2[None, :]
-            sm_p = tl.load(sm_u16_ptr + off, mask=mn[:, None], other=0).to(tl.uint32)
-            ex_p = tl.load(ex_ptr + off, mask=mn[:, None], other=0xFF).to(tl.uint32)
-
-            s0 = sm_p & 0xFF
-            e0 = ex_p & 0x0F
-            w0 = tl.where(e0 == 15, 0, ((s0 & 0x80) << 8) | ((e0 + base_u32) << 7) | (s0 & 0x7F)).to(tl.uint16).to(tl.bfloat16, bitcast=True).to(tl.float32)
-
-            s1 = (sm_p >> 8) & 0xFF
-            e1 = (ex_p >> 4) & 0x0F
-            w1 = tl.where(e1 == 15, 0, ((s1 & 0x80) << 8) | ((e1 + base_u32) << 7) | (s1 & 0x7F)).to(tl.uint16).to(tl.bfloat16, bitcast=True).to(tl.float32)
-
-            xp0 = tl.load(x_u32_ptr + k2)
-            x0_0 = (xp0 & 0xFFFF).to(tl.uint16).to(tl.bfloat16, bitcast=True).to(tl.float32)
-            x0_1 = ((xp0 >> 16) & 0xFFFF).to(tl.uint16).to(tl.bfloat16, bitcast=True).to(tl.float32)
-            acc0 += tl.sum(w0 * x0_0[None, :] + w1 * x0_1[None, :], axis=1)
-
-            if M >= 2:
-                xp1 = tl.load(x_u32_ptr + K_HALF + k2)
-                x1_0 = (xp1 & 0xFFFF).to(tl.uint16).to(tl.bfloat16, bitcast=True).to(tl.float32)
-                x1_1 = ((xp1 >> 16) & 0xFFFF).to(tl.uint16).to(tl.bfloat16, bitcast=True).to(tl.float32)
-                acc1 += tl.sum(w0 * x1_0[None, :] + w1 * x1_1[None, :], axis=1)
-            if M >= 3:
-                xp2 = tl.load(x_u32_ptr + 2 * K_HALF + k2)
-                x2_0 = (xp2 & 0xFFFF).to(tl.uint16).to(tl.bfloat16, bitcast=True).to(tl.float32)
-                x2_1 = ((xp2 >> 16) & 0xFFFF).to(tl.uint16).to(tl.bfloat16, bitcast=True).to(tl.float32)
-                acc2 += tl.sum(w0 * x2_0[None, :] + w1 * x2_1[None, :], axis=1)
-            if M >= 4:
-                xp3 = tl.load(x_u32_ptr + 3 * K_HALF + k2)
-                x3_0 = (xp3 & 0xFFFF).to(tl.uint16).to(tl.bfloat16, bitcast=True).to(tl.float32)
-                x3_1 = ((xp3 >> 16) & 0xFFFF).to(tl.uint16).to(tl.bfloat16, bitcast=True).to(tl.float32)
-                acc3 += tl.sum(w0 * x3_0[None, :] + w1 * x3_1[None, :], axis=1)
-
-        if pid_k == 0:
-            rs_v = tl.load(rowptr_ptr + n, mask=mn, other=0)
-            re_v = tl.load(rowptr_ptr + n + 1, mask=mn, other=0)
-            if tl.max(re_v - rs_v, axis=0) > 0:
-                K_FULL = K_HALF * 2
-                for bi in tl.static_range(BN):
-                    row_i = n0 + bi
-                    if row_i < LOW:
-                        rs = tl.load(rowptr_ptr + row_i)
-                        re = tl.load(rowptr_ptr + row_i + 1)
-                        if rs < re:
-                            e0_acc = 0.0
-                            e1_acc = 0.0
-                            e2_acc = 0.0
-                            e3_acc = 0.0
-                            for idx in range(rs, re):
-                                col = tl.load(ecol_ptr + idx)
-                                val = tl.load(ev_ptr + idx)
-                                e0_acc += val * tl.load(x_bf16_ptr + col).to(tl.float32)
-                                if M >= 2:
-                                    e1_acc += val * tl.load(x_bf16_ptr + K_FULL + col).to(tl.float32)
-                                if M >= 3:
-                                    e2_acc += val * tl.load(x_bf16_ptr + 2 * K_FULL + col).to(tl.float32)
-                                if M >= 4:
-                                    e3_acc += val * tl.load(x_bf16_ptr + 3 * K_FULL + col).to(tl.float32)
-                            mask_bi = tl.arange(0, BN) == bi
-                            acc0 += tl.where(mask_bi, e0_acc, 0.0)
-                            if M >= 2:
-                                acc1 += tl.where(mask_bi, e1_acc, 0.0)
-                            if M >= 3:
-                                acc2 += tl.where(mask_bi, e2_acc, 0.0)
-                            if M >= 4:
-                                acc3 += tl.where(mask_bi, e3_acc, 0.0)
-
-        tl.store(t_ptr + pid_k * LOW + n, acc0, mask=mn)
-        if M >= 2:
-            tl.store(t_ptr + (SPLIT_K + pid_k) * LOW + n, acc1, mask=mn)
-        if M >= 3:
-            tl.store(t_ptr + (2 * SPLIT_K + pid_k) * LOW + n, acc2, mask=mn)
-        if M >= 4:
-            tl.store(t_ptr + (3 * SPLIT_K + pid_k) * LOW + n, acc3, mask=mn)
-
-    @triton.jit
-    def _hc_up_p12_sk(
-        x_bf16_ptr, sm_u16_ptr, ex_ptr, rowptr_ptr, ecol_ptr, ev_ptr, t_ptr, out_ptr,
-        base_u32,
-        M: tl.constexpr, HS: tl.constexpr, LOW: tl.constexpr, LOW_HALF: tl.constexpr, LOW_HALF_PAD: tl.constexpr,
-        HC: tl.constexpr, BJ: tl.constexpr, SPLIT_K: tl.constexpr, inv_hc,
-    ):
-        pid_j = tl.program_id(0)
-        j0 = pid_j * BJ
-        j = j0 + tl.arange(0, BJ)
-        mj = j < HS
-        rh = tl.arange(0, LOW_HALF_PAD)
-        mrh = rh < LOW_HALF
-        r0 = rh * 2
-        r1 = r0 + 1
-
-        a0_e = tl.zeros((LOW_HALF_PAD,), dtype=tl.float32)
-        a0_o = tl.zeros((LOW_HALF_PAD,), dtype=tl.float32)
-        for sk in tl.static_range(SPLIT_K):
-            a0_e += tl.load(t_ptr + sk * LOW + r0, mask=mrh, other=0.0)
-            a0_o += tl.load(t_ptr + sk * LOW + r1, mask=mrh, other=0.0)
-        a0_e *= inv_hc
-        a0_o *= inv_hc
-        t0_e = (a0_e * tl.sigmoid(a0_e)).to(tl.bfloat16).to(tl.float32)
-        t0_o = (a0_o * tl.sigmoid(a0_o)).to(tl.bfloat16).to(tl.float32)
-
-        if M >= 2:
-            a1_e = tl.zeros((LOW_HALF_PAD,), dtype=tl.float32)
-            a1_o = tl.zeros((LOW_HALF_PAD,), dtype=tl.float32)
-            for sk in tl.static_range(SPLIT_K):
-                a1_e += tl.load(t_ptr + (SPLIT_K + sk) * LOW + r0, mask=mrh, other=0.0)
-                a1_o += tl.load(t_ptr + (SPLIT_K + sk) * LOW + r1, mask=mrh, other=0.0)
-            a1_e *= inv_hc
-            a1_o *= inv_hc
-            t1_e = (a1_e * tl.sigmoid(a1_e)).to(tl.bfloat16).to(tl.float32)
-            t1_o = (a1_o * tl.sigmoid(a1_o)).to(tl.bfloat16).to(tl.float32)
-        if M >= 3:
-            a2_e = tl.zeros((LOW_HALF_PAD,), dtype=tl.float32)
-            a2_o = tl.zeros((LOW_HALF_PAD,), dtype=tl.float32)
-            for sk in tl.static_range(SPLIT_K):
-                a2_e += tl.load(t_ptr + (2 * SPLIT_K + sk) * LOW + r0, mask=mrh, other=0.0)
-                a2_o += tl.load(t_ptr + (2 * SPLIT_K + sk) * LOW + r1, mask=mrh, other=0.0)
-            a2_e *= inv_hc
-            a2_o *= inv_hc
-            t2_e = (a2_e * tl.sigmoid(a2_e)).to(tl.bfloat16).to(tl.float32)
-            t2_o = (a2_o * tl.sigmoid(a2_o)).to(tl.bfloat16).to(tl.float32)
-        if M >= 4:
-            a3_e = tl.zeros((LOW_HALF_PAD,), dtype=tl.float32)
-            a3_o = tl.zeros((LOW_HALF_PAD,), dtype=tl.float32)
-            for sk in tl.static_range(SPLIT_K):
-                a3_e += tl.load(t_ptr + (3 * SPLIT_K + sk) * LOW + r0, mask=mrh, other=0.0)
-                a3_o += tl.load(t_ptr + (3 * SPLIT_K + sk) * LOW + r1, mask=mrh, other=0.0)
-            a3_e *= inv_hc
-            a3_o *= inv_hc
-            t3_e = (a3_e * tl.sigmoid(a3_e)).to(tl.bfloat16).to(tl.float32)
-            t3_o = (a3_o * tl.sigmoid(a3_o)).to(tl.bfloat16).to(tl.float32)
-
-        out0 = tl.zeros((BJ,), dtype=tl.float32)
-        out1 = tl.zeros((BJ,), dtype=tl.float32)
-        out2 = tl.zeros((BJ,), dtype=tl.float32)
-        out3 = tl.zeros((BJ,), dtype=tl.float32)
-        K_FULL = HC * HS
-
-        for g in tl.static_range(HC):
-            row = g * HS + j
-            off = row[:, None] * LOW_HALF + rh[None, :]
-            mask_w = mj[:, None] & mrh[None, :]
-            sm_p = tl.load(sm_u16_ptr + off, mask=mask_w, other=0).to(tl.uint32)
-            ex_p = tl.load(ex_ptr + off, mask=mask_w, other=0xFF).to(tl.uint32)
-
-            s0 = sm_p & 0xFF
-            e0 = ex_p & 0x0F
-            w0 = tl.where(e0 == 15, 0, ((s0 & 0x80) << 8) | ((e0 + base_u32) << 7) | (s0 & 0x7F)).to(tl.uint16).to(tl.bfloat16, bitcast=True).to(tl.float32)
-            s1 = (sm_p >> 8) & 0xFF
-            e1 = (ex_p >> 4) & 0x0F
-            w1 = tl.where(e1 == 15, 0, ((s1 & 0x80) << 8) | ((e1 + base_u32) << 7) | (s1 & 0x7F)).to(tl.uint16).to(tl.bfloat16, bitcast=True).to(tl.float32)
-
-            acc0 = tl.sum(w0 * t0_e[None, :] + w1 * t0_o[None, :], axis=1)
-            if M >= 2:
-                acc1 = tl.sum(w0 * t1_e[None, :] + w1 * t1_o[None, :], axis=1)
-            if M >= 3:
-                acc2 = tl.sum(w0 * t2_e[None, :] + w1 * t2_o[None, :], axis=1)
-            if M >= 4:
-                acc3 = tl.sum(w0 * t3_e[None, :] + w1 * t3_o[None, :], axis=1)
-
-            rs_v = tl.load(rowptr_ptr + row, mask=mj, other=0)
-            re_v = tl.load(rowptr_ptr + row + 1, mask=mj, other=0)
-            if tl.max(re_v - rs_v, axis=0) > 0:
-                for bi in tl.static_range(BJ):
-                    row_i = g * HS + j0 + bi
-                    if (j0 + bi) < HS:
-                        rs = tl.load(rowptr_ptr + row_i)
-                        re = tl.load(rowptr_ptr + row_i + 1)
-                        if rs < re:
-                            mask_bi = tl.arange(0, BJ) == bi
-                            for idx in range(rs, re):
-                                col = tl.load(ecol_ptr + idx)
-                                val = tl.load(ev_ptr + idx)
-                                a_s = 0.0
-                                for sk in tl.static_range(SPLIT_K):
-                                    a_s += tl.load(t_ptr + sk * LOW + col)
-                                a_s *= inv_hc
-                                acc0 += tl.where(mask_bi, val * (a_s * tl.sigmoid(a_s)).to(tl.bfloat16).to(tl.float32), 0.0)
-                                if M >= 2:
-                                    a_s = 0.0
-                                    for sk in tl.static_range(SPLIT_K):
-                                        a_s += tl.load(t_ptr + (SPLIT_K + sk) * LOW + col)
-                                    a_s *= inv_hc
-                                    acc1 += tl.where(mask_bi, val * (a_s * tl.sigmoid(a_s)).to(tl.bfloat16).to(tl.float32), 0.0)
-                                if M >= 3:
-                                    a_s = 0.0
-                                    for sk in tl.static_range(SPLIT_K):
-                                        a_s += tl.load(t_ptr + (2 * SPLIT_K + sk) * LOW + col)
-                                    a_s *= inv_hc
-                                    acc2 += tl.where(mask_bi, val * (a_s * tl.sigmoid(a_s)).to(tl.bfloat16).to(tl.float32), 0.0)
-                                if M >= 4:
-                                    a_s = 0.0
-                                    for sk in tl.static_range(SPLIT_K):
-                                        a_s += tl.load(t_ptr + (3 * SPLIT_K + sk) * LOW + col)
-                                    a_s *= inv_hc
-                                    acc3 += tl.where(mask_bi, val * (a_s * tl.sigmoid(a_s)).to(tl.bfloat16).to(tl.float32), 0.0)
-
-            out0 += tl.sigmoid(acc0) * tl.load(x_bf16_ptr + row, mask=mj, other=0.0).to(tl.float32)
-            if M >= 2:
-                out1 += tl.sigmoid(acc1) * tl.load(x_bf16_ptr + K_FULL + row, mask=mj, other=0.0).to(tl.float32)
-            if M >= 3:
-                out2 += tl.sigmoid(acc2) * tl.load(x_bf16_ptr + 2 * K_FULL + row, mask=mj, other=0.0).to(tl.float32)
-            if M >= 4:
-                out3 += tl.sigmoid(acc3) * tl.load(x_bf16_ptr + 3 * K_FULL + row, mask=mj, other=0.0).to(tl.float32)
-
-        tl.store(out_ptr + j, (out0 * inv_hc).to(out_ptr.dtype.element_ty), mask=mj)
-        if M >= 2:
-            tl.store(out_ptr + HS + j, (out1 * inv_hc).to(out_ptr.dtype.element_ty), mask=mj)
-        if M >= 3:
-            tl.store(out_ptr + 2 * HS + j, (out2 * inv_hc).to(out_ptr.dtype.element_ty), mask=mj)
-        if M >= 4:
-            tl.store(out_ptr + 3 * HS + j, (out3 * inv_hc).to(out_ptr.dtype.element_ty), mask=mj)
-
-    _HC_FUSED_KERNELS[0] = (_hc_down_p12_sk, _hc_up_p12_sk)
-    return _HC_FUSED_KERNELS[0]
-
-
 def _p12_hc_mix_forward(hyper_input_normed, wd_mod, wu_mod, hc, hs):
     import torch
     import torch.nn.functional as F
@@ -797,7 +549,7 @@ def _p12_hc_mix_forward(hyper_input_normed, wd_mod, wu_mod, hc, hs):
     r_d, c_d = wd_mod._p12_shape
     r_u, c_u = wu_mod._p12_shape
 
-    # Fast-path M=1 decode (BF16, hc=4): fused contiguous CUDA C++ P12 hc_mix (15.7 us vs 19.2 us BF16 Triton, -315 MiB VRAM)
+    # Fast-path M=1 decode (BF16, hc=4): fused contiguous CUDA C++ P12 hc_mix
     if (
         rows == 1
         and hc == 4
@@ -824,53 +576,6 @@ def _p12_hc_mix_forward(hyper_input_normed, wd_mod, wu_mod, hc, hs):
                 wu_mod.p12_sm.data_ptr(), wu_mod.p12_ex.data_ptr(),
                 wu_mod.p12_rowptr.data_ptr(), wu_mod.p12_ecol.data_ptr(), wu_mod.p12_ev.data_ptr(), int(wu_mod._p12_base),
                 t_part.data_ptr(), out.data_ptr(), int(hs), int(r_d), int(hc), st,
-            )
-            return out
-
-    # Fast-path decode & MTP verify (M in 1..4, BF16): single weight read across all M tokens via Split-K Triton
-    if (
-        1 <= rows <= 4
-        and not getattr(wu_mod, "_p12_hc_contig", False)
-        and hyper_input_normed.dtype == torch.bfloat16
-        and hyper_input_normed.is_cuda
-        and r_d <= 1024
-        and r_d % 2 == 0
-        and c_d == hc * hs
-    ):
-        k_half = c_d // 2
-        if k_half % (10 * 256) == 0:
-            sk, bk_half = 10, 256
-        elif k_half % (8 * 128) == 0:
-            sk, bk_half = 8, 128
-        else:
-            sk = 0
-        if sk:
-            import triton
-
-            x_c = hyper_input_normed if hyper_input_normed.is_contiguous() else hyper_input_normed.contiguous()
-            down_k, up_k = _get_hc_fused_p12_kernels()
-            low_half = r_d // 2
-            low_half_pad = 1 << (low_half - 1).bit_length()
-            dev = x_c.device
-            key = (dev, r_d, sk)
-            t_buf = _HC_TBUFS.get(key)
-            if t_buf is None:
-                t_buf = _HC_TBUFS[key] = torch.empty((4, sk, r_d), dtype=torch.float32, device=dev)
-            out = torch.empty((rows, hs), dtype=x_c.dtype, device=dev)
-            down_k[(triton.cdiv(r_d, 4), sk)](
-                x_c.view(torch.uint32), x_c,
-                wd_mod.p12_sm.view(torch.uint16), wd_mod.p12_ex,
-                wd_mod.p12_rowptr, wd_mod.p12_ecol, wd_mod.p12_ev, t_buf,
-                wd_mod._p12_base,
-                M=rows, K_HALF=k_half, LOW=r_d, BN=4, BK_HALF=bk_half, SPLIT_K=sk, num_warps=4,
-            )
-            up_k[(triton.cdiv(hs, 8),)](
-                x_c,
-                wu_mod.p12_sm.view(torch.uint16), wu_mod.p12_ex,
-                wu_mod.p12_rowptr, wu_mod.p12_ecol, wu_mod.p12_ev, t_buf, out,
-                wu_mod._p12_base,
-                M=rows, HS=hs, LOW=r_d, LOW_HALF=low_half, LOW_HALF_PAD=low_half_pad,
-                HC=hc, BJ=8, SPLIT_K=sk, inv_hc=1.0 / hc, num_warps=4,
             )
             return out
 

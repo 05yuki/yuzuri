@@ -1,11 +1,10 @@
 // p12_hot_arena.cu: Yuzuri-specific KT VMM hot-lend slot & P12B arena CUDA kernels.
-// Core linear/MoE p12 kernels live in 05yuki/koyori (csrc/p12_v2.cu, csrc/p12_moe.cu).
+// Core linear/MoE p12 kernels live in 05yuki/koyori (csrc/p11b_v2.cu, csrc/p11b_moe.cu).
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
 #include <stdint.h>
 #include <stddef.h>
-#include "p12_common.cuh"
 
 __device__ __forceinline__ float bf16_to_f32(uint16_t b) {
   return __uint_as_float((uint32_t)b << 16);

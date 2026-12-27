@@ -112,7 +112,7 @@ Serving 100B–600B MoE models on consumer-sized GPUs (e.g. 16 GB cards) hits fi
 | **Trapped VRAM & long-context OOM** | Static pools trap gigabytes between prefill scratch, KV, and dense weights—capping chunks at ~4K and OOMing long before 1M context. | **Dynamic VRAM Lending** (`kv-vmm`, `prefill-lend`, `stream-prefill`, `host-kv`) |
 | **Domain shift misses / pruning loss** | Static hot-expert lists drop in hit rate when topics shift (prose → code), while expert pruning permanently discards model knowledge. | **Dynamic Hot Expert Slots** (`hot-lend`, lossless live swapping) |
 | **Idle GPU waiting on CPU experts** | During CPU-bound GGUF decode, the GPU finishes hot experts early and stalls while the CPU runs the remaining routed experts serially. | **PCIe Hybrid Parallel Decode** (`pcie-hybrid`, online bandit) |
-| **BF16 memory-bandwidth ceiling** | BF16 weights waste 4 exponent bits on 99.98% of values and force separate CPU/GPU weight layouts. | **Lossless 12-bit BF16** (`p12` / `P12B`, 75% size, bit-exact) |
+| **BF16 memory-bandwidth ceiling** | BF16 weights waste 4 exponent bits on 99.98% of values and force separate CPU/GPU weight layouts. | **Lossless BF16** (`P11B` / `P12B`) |
 | **Fragile manual tuning per machine** | Hand-tuned chunk/hot/cache settings break or OOM across 64 GB / 256 GB / 512 GB RAM and 1–2 GPU hosts. | **Zero-Config Auto-Planning** (`--profile auto` & `front.py`) |
 
 ---
@@ -138,10 +138,11 @@ Serving 100B–600B MoE models on consumer-sized GPUs (e.g. 16 GB cards) hits fi
 
 ![PCIe Hybrid CPU+GPU Parallel Decode](docs/media/pcie-hybrid.webp)
 
-### 4. [Lossless 12-bit BF16 packing](docs/details.md#lossless-12-bit-bf16-p12) (`p12` / `P12B`)
+### 4. [Lossless BF16 packing](docs/details.md#lossless-bf16-packing) (`P11B` / `P12B`)
 
-**Bottleneck:** BF16 decode and streamed prefill are strictly memory-bandwidth bound, yet 99.98% of trained BF16 weights use only 15 of 256 possible exponents—wasting 25% of RAM, VRAM, and bandwidth.  
-**Solution:** `p12` folds the 8-bit exponent into a 4-bit Top-15 LUT index with inline escapes (~0.02%) for 100% bit-exact restoration, and `P12B` shares one packed arena directly across CPU AVX2 decode, GPU streamed prefill, and fused `p12` GEMV.
+**Bottleneck:** Reading BF16 weights consumes much of the memory bandwidth during decode.
+
+**Solution:** Koyori P11B stores three exponent bits per weight and a sparse fourth bit per group of 16 weights. CPU decode and streamed prefill share the KT `P12B` arena.
 
 ![Lossless 12-bit BF16 Packing](docs/media/p12-bf16.webp)
 
@@ -173,7 +174,7 @@ yuzuri/tools/serve.py ... --features stream-prefill,prefill-lend
 | `swa-lend` | Sliding-window attention needs a large pool during prefill chunks that sits idle during decode | Sizes the sliding-window pool for peak chunks and lends unused space outside prefill | `kv-lend-plan` |
 | `hot-lend` | Routing every MoE expert to CPU stalls decode; static hot lists miss when topics shift | Caches frequently selected experts in spare GPU memory and swaps dynamically | `kv-vmm`, `prefill-lend`, `stream-prefill`, `kv-lend-plan` |
 | `host-kv` | 1M-token KV exceeds 16 GB VRAM and causes OOM on long prompts | Stores KV entries beyond GPU capacity in pinned host RAM | `kv-vmm`, `kv-lend-plan` |
-| `p12-bf16` | BF16 weights waste 4 exponent bits on 99.98% of values, capping bandwidth and VRAM capacity | Packs BF16 linear weights, `lm_head`, and GPU experts into bit-exact 12-bit `p12`/`P12B` | |
+| `p12-bf16` | BF16 weights waste 4 exponent bits on 99.98% of values, capping bandwidth and VRAM capacity | Packs BF16 linear weights, `lm_head`, and GPU experts into lossless Koyori P11B | |
 | `cutile-nvfp4` | Dequantizing NVFP4 weights to BF16 wastes VRAM and bandwidth on SM120 | Runs NVFP4 experts directly from native bytes with FlashInfer cuTile | |
 | `cpu-gpu-overlap` | Running shared GPU experts and routed CPU experts serially leaves one side idle | Starts CPU routed experts before running the GPU shared expert | |
 | `host-allreduce` | PCIe-only multi-GPU cards without NVLink/P2P stall on NCCL all-reduce | Uses pinned host memory for low-latency all-reduce without peer access | |
@@ -187,7 +188,7 @@ yuzuri/tools/serve.py ... --features stream-prefill,prefill-lend
 
 - **[Persistent memory](docs/details.md#persistent-sparse-kv-memory-yuzuri_memt).** Set `YUZURI_MEMT=1` to save selected KV entries and recurrent state for later requests.
 - **[Dynamic LoRA](docs/details.md#dynamic-dense-lora-under-kt-kernel-lora_kt).** Use SGLang's `--enable-lora` and `--lora-paths` to load dense adapters (including DeepSeek-V4.1 Dense-LoRA across `LateLayerTail` pruning).
-  Set `KT_P12_LORA=1` to pack BF16 LoRA weights into bit-exact `p12` decode kernels (`M <= 8`, CUDA-graph and `YUZURI_PARK=1` safe).
+  Set `KT_P12_LORA=1` to pack BF16 LoRA weights into bit-exact `P11B` decode kernels (`M <= 8`, CUDA-graph and `YUZURI_PARK=1` safe).
   Adapters targeting routed experts are unsupported.
 - **Huge pages.** Set `KT_EXPERT_SHM_HUGEPAGE=1` to request huge pages for NVFP4 shared-memory expert arenas.
 
@@ -235,7 +236,7 @@ See [test commands and GPU checks](docs/details.md#tests).
 
 ## Related work
 
-- [Koyori](https://github.com/05yuki/koyori) — exact 12-bit lossless BF16 weight packing (`p12`), pinned by `setup.sh` for Yuzuri's BF16 linear, MoE, hot-lend and `p12 LoRA` paths.
+- [Koyori](https://github.com/05yuki/koyori) — P11B lossless BF16 weight packing, pinned by `setup.sh` for linear, standalone MoE and LoRA kernels.
 - [Strata](https://github.com/Niko1221/Strata) — lends GPU expert-cache slots to the prompt path inside its own engine; Yuzuri lends dense weights and KV pool pages as well, inside SGLang.
 
 ## License

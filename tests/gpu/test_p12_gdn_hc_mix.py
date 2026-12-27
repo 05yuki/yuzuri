@@ -43,7 +43,7 @@ def _ref_hc_mix(x: torch.Tensor, wd: torch.Tensor, wu: torch.Tensor, hc: int, hs
     return (g.unflatten(-1, (hc, hs)) * x.unflatten(-1, (hc, hs))).mean(dim=-2)
 
 
-@unittest.skipUnless(torch.cuda.is_available() and p12_runtime.present(), "CUDA + libyuzuri_p12.so required")
+@unittest.skipUnless(torch.cuda.is_available() and p12_runtime.present(), "CUDA + libyuzuri_p11b.so required")
 class TestP12GdnAndHcMix(unittest.TestCase):
     def test_gdn_fused_in_proj_pack_and_accuracy(self):
         dev = torch.device("cuda", 0)
@@ -104,6 +104,8 @@ class TestP12GdnAndHcMix(unittest.TestCase):
             unpacked = p12_runtime.unpack_linear_bf16(
                 lin.p12_sm, lin.p12_ex, lin.p12_rowptr, lin.p12_ecol, lin.p12_ev, lin._p12_base, r, c
             )
+            if getattr(lin, "_p12_hc_contig", False):
+                unpacked = unpacked.view(hs, hc, c).transpose(0, 1).reshape(r, c)
             self.assertTrue(torch.equal(unpacked, ref))
 
         # Forward check across M=1, 2, 4, 16, 64, and 4200 (> 4096 chunk boundary!)

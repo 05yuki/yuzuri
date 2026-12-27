@@ -1,0 +1,55 @@
+"""Koyori split-b3 boundaries and per-slot LoRA ABI."""
+from types import SimpleNamespace
+
+import torch
+import torch.nn.functional as F
+
+from yuzuri.hooks import lora_kt
+from yuzuri.tree.srt.layers.quantization import p12_runtime as rt
+
+
+def test_tiles():
+    for cols in (1040, 1024):
+        _check_tiles(cols)
+
+
+def _check_tiles(cols):
+    torch.manual_seed(17)
+    w = torch.randn(cols, 803, device="cuda", dtype=torch.bfloat16).T
+    w[::7, ::3] = 0
+    w[:, 7] = 1e-20
+    sm, ex, rp, ec, ev, lut, _ = rt.pack_linear_bf16_gpu(w, chunk_rows=17)
+    assert ex.flatten()[:8].view(torch.int64).item() == 8 + 400 * ((w.numel()+1023)//1024)
+    assert torch.equal(rt.unpack_linear_bf16(sm, ex, rp, ec, ev, lut, *w.shape), w)
+    from unittest.mock import patch
+    with patch.dict("os.environ", YUZURI_P12_TILE_MB="1"):
+        for dtype in (torch.bfloat16, torch.float16):
+            x = torch.randn(32, w.shape[1], device="cuda", dtype=dtype)
+            y = rt.linear_forward(sm, ex, rp, ec, ev, lut, *w.shape, x)
+            ref = torch.cat([F.linear(x, t.contiguous().to(dtype)) for t in w.split(384 if cols == 1040 else 512)], dim=1)
+            assert torch.equal(y, ref), (dtype, (y - ref).abs().max())
+
+
+def test_lora():
+    torch.manual_seed(27)
+    kw = dict(device="cuda", dtype=torch.bfloat16)
+    a = torch.randn(2, 16, 1044, **kw)
+    b = torch.randn(2, 516, 16, **kw)
+    a[:, :, 31] = 1e-20
+    state = lora_kt._alloc_p12_lora_state(a, b)
+    for i in range(2):
+        lora_kt._pack_slot_into_p12_state(state, i, a[i], b[i])
+    x = torch.randn(2, 1044, **kw)
+    bi = SimpleNamespace(bs=2, req_weight_indices=torch.tensor([1, 0], device="cuda", dtype=torch.int32),
+                         lora_ranks=torch.tensor([16, 16], device="cuda", dtype=torch.int32),
+                         scalings=torch.ones(2, device="cuda"))
+    layer = SimpleNamespace(_yuzuri_p12_lora=state, lora_backend=SimpleNamespace(get_batch_info=lambda: bi))
+    out = lora_kt._run_p12_lora_decode(layer, torch.zeros(2, 516, **kw), x, 0)
+    ref = torch.stack([b[1-i].float() @ (a[1-i].float() @ x[i].float()) for i in range(2)])
+    torch.testing.assert_close(out.float(), ref, atol=0.002, rtol=0.005)
+
+
+if __name__ == "__main__":
+    test_tiles()
+    test_lora()
+    print("P11B tiles and LoRA passed")
