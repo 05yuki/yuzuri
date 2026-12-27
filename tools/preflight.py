@@ -33,6 +33,7 @@ import mmap
 import os
 import re
 import subprocess
+import shutil
 import sys
 import time
 import types
@@ -289,6 +290,14 @@ def pf1_ast_imports_and_hooks() -> list[Finding]:
     return findings
 
 
+def _check_jit_ninja(venv_bin: str) -> list[Finding]:
+    """FlashInfer may build a kernel on first graph capture (BUG-26)."""
+    path = os.pathsep.join([venv_bin, *os.get_exec_path()])
+    if shutil.which("ninja", path=path) is None:
+        return [Finding("PF-2", "FAIL", "FlashInfer JIT needs ninja in the server venv or PATH")]
+    return []
+
+
 def pf2_native_and_kt_kernel(cpu_only: bool = False) -> tuple[list[Finding], dict[str, Any]]:
     """[PF-2] Native .so entrypoints and kt-kernel patch / activation capabilities."""
     findings: list[Finding] = []
@@ -331,6 +340,8 @@ def pf2_native_and_kt_kernel(cpu_only: bool = False) -> tuple[list[Finding], dic
     ]
 
     is_linux_cuda = sys.platform.startswith("linux") and not cpu_only
+    if is_linux_cuda and importlib.util.find_spec("flashinfer") is not None:
+        findings.extend(_check_jit_ninja(os.path.dirname(sys.executable)))
     for label, path, syms, required_on_gpu in so_specs:
         if not os.path.isfile(path):
             lvl = "FAIL" if (is_linux_cuda and required_on_gpu) else "INFO"
@@ -716,9 +727,24 @@ def pf4_multirank_and_hot_zero_symmetry() -> list[Finding]:
     return findings
 
 
+def _check_probe_ladder(source: str) -> list[Finding]:
+    """BUG-27: compilation time must not decide which windows get measured."""
+    for node in ast.walk(ast.parse(source)):
+        if not isinstance(node, (ast.If, ast.While)):
+            continue
+        timed = any(isinstance(x, ast.Attribute) and x.attr in ("time", "monotonic", "perf_counter")
+                    for x in ast.walk(node.test))
+        if timed and any(isinstance(x, (ast.Break, ast.Return)) for x in ast.walk(node)):
+            return [Finding("PF-5", "FAIL", "elapsed time can truncate the prefill probe ladder")]
+    return []
+
+
 def pf5_gpu_vmm_qsa_p12_smoke(cpu_only: bool = False) -> list[Finding]:
     """[PF-5] Verify VMM stream-sync invariants, LIFO req_generation, QSA host-KV hook, and optional GPU VMM smoke."""
     findings: list[Finding] = []
+
+    with open(os.path.join(PKG_DIR, "hooks", "warmup_prefill.py"), encoding="utf-8") as f:
+        findings.extend(_check_probe_ladder(f.read()))
 
     # 1) Static C/Python invariant checks for Issue #10 stream-sync, LIFO req_generation, and QSA host-KV prefill
     vmm_c = os.path.join(PKG_DIR, "csrc", "kv_vmm.c")
@@ -1096,7 +1122,7 @@ _IPV4_RE = re.compile(r"\b(?!127\.0\.0\.1\b|0\.0\.0\.0\b|255\.255\.255\.\d+\b)(?
 
 _BLAST_RULES: tuple[tuple[str, tuple[str, ...], bool, tuple[str, ...]], ...] = (
     ("vmm_lend", ("kv_vmm", "kt_kv_hot_lend", "kt_kv_prefill_lend", "kt_ledger", "lazy_rope_table"), True, ("fn1-on", "v41-mxfp4-s1")),
-    ("prefill_plan", ("kt_prefill_plan", "swa.py", "prefix_cache_replay_window"), True, ("fn1-on", "v41-gguf-s1-64g")),
+    ("prefill_plan", ("warmup_prefill", "kt_prefill_plan", "swa.py", "prefix_cache_replay_window"), True, ("fn1-on", "v41-gguf-s1-64g")),
     ("qsa_mla", ("qsa_host_kv_prefill", "sparse_mla", "indexer.py"), False, ("fn1-on", "qwen4-tp1", "v41-mxfp4-tp2")),
     ("nvfp4_cutile", ("kt_cutile_nvfp4", "kt_nvfp4_decode", "kt_stream_prefill_nvfp4"), False, ("glm-on", "fn-on", "fn1-on")),
     ("mxfp4_nongated", ("kt_stream_prefill_mxfp4_ng", "mistral5_mtp", "sm120_decode"), False, ("nemo-tp1", "nemo-tp2", "nemo422-tp2")),

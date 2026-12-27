@@ -45,13 +45,10 @@ def _install(m):
 
     @warmup("prefill_plan")
     async def prefill_plan(disaggregation_mode: str, tokenizer_manager):
-        """A setup's first launch: the prefill plan (kt_prefill_plan) has no forwards of an earlier launch to plan the
-        first window from. Fresh prompts before the server reports ready, each twice the last, from two of the first
-        chunk (KT_PREFILL_PLAN_SAFE) to the chunk ceiling (KT_PREFILL_LEND_MAX_CHUNK): the plan measures its
-        chunks on them, equal chunks along one sequence among them, and leaves them to the next launch in the lend's hint
-        file. The fallback ladder runs no longer than the launch has taken so far (the next prompt is skipped when twice
-        the last one's time would pass that); the fake-prefix probes run to their end. The prompts leave the cache
-        after."""
+        """Measure this launch's windows through the request and chunk limits.
+        First-use JIT time must not truncate the ladder: the largest measured
+        window caps every subsequent prompt until the server exits.
+        """
         import os
         import time
 
@@ -60,21 +57,6 @@ def _install(m):
         if first <= 0 or ceiling <= 0:
             return
         limit = int(getattr(tokenizer_manager, "max_req_input_len", None) or tokenizer_manager.context_len) - 64
-        top = min(2 * ceiling, limit)
-        lengths, n = [], 2 * first
-        while n < top:
-            lengths.append(n)
-            n *= 2
-        if not lengths:
-            # (a last prompt of `top` tokens went in three chunks smaller than the ones before it had measured: 28 s of
-            # 68 for nothing new. The last doubling's chunks are at least half the ceiling, all the plan's cap asks)
-            lengths.append(top)
-        try:
-            import psutil
-
-            budget = time.time() - psutil.Process().create_time()
-        except Exception:
-            budget = 600.0
         rng = np.random.default_rng(1)
 
         def request(size: int, new: int, rid=None) -> GenerateReqInput:
@@ -94,7 +76,7 @@ def _install(m):
         # read their KV in host memory: 32,768 tokens took 36 s for 5, and the ladder stopped there (Qwen3.5, 11-10)
         async for _ in tokenizer_manager.generate_request(request(64, 4), None):
             pass
-        t0, last = time.time(), 0.0
+        t0 = time.monotonic()
 
         async def one(size: int, rid=None) -> None:
             """A prompt alone in the pool, as a served one is: read to its end, then out of the cache. Left in, the
@@ -120,7 +102,7 @@ def _install(m):
             for _ in range(kt_stream_threshold.REPS):
                 for size in sizes:
                     await one(size)
-            logger.info("Prefill plan: a window's cost on prompts of %s tokens, %.0f s", sizes, time.time() - t0)
+            logger.info("Prefill plan: a window's cost on prompts of %s tokens, %.0f s", sizes, time.monotonic() - t0)
         # The plan's first windows, of known sizes and ends: a rows and 2a rows without a prefix, then one prompt of
         # 3a tokens in chunks of a (the name asks for the chunk), whose windows end at a, 2a and 3a. a is twice the
         # smallest prompt that streams, so every probe runs the streamed path
@@ -173,10 +155,8 @@ def _install(m):
                         prefix + tail,
                         prefix,
                     )
-                    t1 = time.time()
                     try:
                         await one(prefix + tail, rid)
-                        last = time.time() - t1
                         fake_done = True
                     except Exception as e:
                         logger.info("Prefill plan: fake-prefix probe failed (%s), falling back to ladder", e)
@@ -195,16 +175,10 @@ def _install(m):
                 # fallback ladder: prompts the plan chunks as it chunks any, up to the chunk ceiling
                 n, chunk = 0, 4 * a
                 while chunk <= ceiling and 3 * chunk <= limit:
-                    if time.time() - t0 + 2 * last > budget:
-                        logger.info("Prefill plan: stopped before a probe of %d tokens (the launch took %.0f s)", 3 * chunk,
-                                    budget)
-                        break
                     logger.info("Prefill plan: a probe of %d tokens, its chunks up to %d", 3 * chunk, chunk)
-                    t1 = time.time()
                     await one(3 * chunk, f"kt-probe-up-{n}")
-                    last = time.time() - t1
                     n, chunk = n + 1, 2 * chunk
-        logger.info("Prefill plan: %.0f s", time.time() - t0)
+        logger.info("Prefill plan: %.0f s", time.monotonic() - t0)
 
 
 after_import("sglang.srt.entrypoints.warmup", _install)

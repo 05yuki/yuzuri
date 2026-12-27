@@ -1,4 +1,4 @@
-"""Real-GPU bit-exact roundtrip, forward accuracy, seam, and SM120 bandwidth tests for Koyori (p12)."""
+"""Real-GPU bit-exact roundtrip, forward accuracy, seam, and SM120 bandwidth tests for Koyori P11B."""
 import os
 import time
 import torch
@@ -98,6 +98,24 @@ def test_moe_forward():
             print(f"[PASS] moe_forward {act_name} M={m:2d}: rel_err={rel_err:.4e}")
 
 
+def _graph_us(fn, launches, replays):
+    """Time a captured sequence so eager Python dispatch cannot starve the GPU."""
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        for _ in range(launches):
+            output = fn()
+    graph.replay()
+    torch.testing.assert_close(output, fn(), atol=0, rtol=0)
+    start = torch.cuda.Event(enable_timing=True)
+    end = torch.cuda.Event(enable_timing=True)
+    start.record()
+    for _ in range(replays):
+        graph.replay()
+    end.record()
+    end.synchronize()
+    return start.elapsed_time(end) * 1000 / (launches * replays)
+
+
 def bench_sm120_gemv():
     dev = torch.device("cuda:0")
     print(f"\n=== SM120 GEMV microbench on {torch.cuda.get_device_name(0)} ===")
@@ -130,11 +148,16 @@ def bench_sm120_gemv():
         us_p12 = (time.perf_counter() - t0) * 1e6 / iters
 
         bf16_gb = rows * cols * 2 / 1e9
-        p12_gb = (sm.nbytes + ex.nbytes) / 1e9
+        p12_gb = sum(t.nbytes for t in (sm, ex, rowptr, ecol, ev)) / 1e9
+        graph_bf16 = _graph_us(lambda: F.linear(x, w), 100, 10)
+        graph_p11b = _graph_us(
+            lambda: rt.linear_forward(sm, ex, rowptr, ecol, ev, base, rows, cols, x), 100, 10
+        )
         print(
-            f"{name:24s}: bf16={us_bf16:6.1f} us ({bf16_gb/(us_bf16*1e-6):5.0f} GB/s) | "
-            f"p12={us_p12:6.1f} us ({p12_gb/(us_p12*1e-6):5.0f} GB/s eff={bf16_gb/(us_p12*1e-6):5.0f} GB/s) | "
-            f"speedup={us_bf16/us_p12:.2f}x"
+            f"{name:24s}: eager bf16={us_bf16:6.1f} us ({bf16_gb/(us_bf16*1e-6):5.0f} GB/s) | "
+            f"P11B={us_p12:6.1f} us ({p12_gb/(us_p12*1e-6):5.0f} GB/s eff={bf16_gb/(us_p12*1e-6):5.0f} GB/s) | "
+            f"speedup={us_bf16/us_p12:.2f}x | graph bf16={graph_bf16:.2f} us "
+            f"P11B={graph_p11b:.2f} us speedup={graph_bf16/graph_p11b:.2f}x"
         )
 
 

@@ -13,6 +13,7 @@ Prefill (M > 16) unpacks to a bounded scratch buffer (inside kt_lend.scratch_reg
 prefill-lend is active) and runs cuBLAS BF16 GEMM / batched matmul.
 """
 import ctypes
+from functools import lru_cache
 import os
 import struct
 from typing import Dict, Optional, Tuple
@@ -175,6 +176,7 @@ def _stream(dev: torch.device) -> ctypes.c_void_p:
     return ctypes.c_void_p(torch.cuda.current_stream(dev).cuda_stream)
 
 
+@lru_cache(maxsize=None)
 def _lut_pair(base_or_lut: int) -> Tuple[int, int]:
     """Expand the HC exponent window or split a packed top-15 LUT into two signed words."""
     v = int(base_or_lut)
@@ -413,44 +415,44 @@ def linear_forward(
             or ex.ndim not in (1, 2) or (native and (ex.shape[0] != 1 or cols % 1024))):
         raise RuntimeError("P11B packed plane shape mismatch")
     orig_shape = x.shape
-    x2 = x.reshape(-1, cols)
+    x2 = x if x.ndim == 2 and x.shape[1] == cols else x.reshape(-1, cols)
     if not x2.is_contiguous():
         x2 = x2.contiguous()
     m = x2.shape[0]
     dev = x2.device
     lib = _lib()
-    st = _stream(dev)
+    st = torch.cuda.current_stream(dev).cuda_stream
     is_bf16 = x2.dtype == torch.bfloat16
     is_f16 = x2.dtype == torch.float16
 
     max_gemv_m = int(os.environ.get("SGLANG_P12_GEMV_MAX_M", "16") or 16)
+    sm_addr, ex_addr = sm.data_ptr(), ex.data_ptr()
     can_gemv = (
         (is_bf16 or is_f16)
         and 1 <= m <= max_gemv_m
         and (cols & 15) == 0
-        and (sm.data_ptr() & 15) == 0
-        and (ex.data_ptr() & 7) == 0
+        and (sm_addr & 15) == 0
+        and (ex_addr & 7) == 0
     )
     lut_lo, lut_hi = _lut_pair(base)
     if can_gemv:
         out = torch.empty((m, rows), dtype=x2.dtype, device=dev)
-        if ex.ndim == 2:
+        # ctypes already converts integer addresses through the c_void_p
+        # argtypes. Read live tensor pointers on every call (VMM/LoRA).
+        if native:
             fn = lib.p11b_gemv_bf16_cuda if is_bf16 else lib.p11b_gemv_h16_cuda
-            _check_cuda(fn(_ptr(sm), *_native_planes(ex, rows, cols), _ptr(rowptr), _ptr(ecol),
-                           _ptr(ev), _ptr(x2), _ptr(out), m, rows, cols, lut_lo, lut_hi, st))
-        elif is_bf16:
-            lib.gemv_p11b_bf16(
-                _ptr(sm), _ptr(ex), _ptr(rowptr), _ptr(ecol), _ptr(ev),
-                _ptr(x2), _ptr(out), m, rows, cols, lut_lo, lut_hi, st,
-            )
+            pairs = need // 1024
+            data = ex_addr + 8
+            _check_cuda(fn(sm_addr, data, data + pairs * 384, data + pairs * 400,
+                           rowptr.data_ptr(), ecol.data_ptr(), ev.data_ptr(), x2.data_ptr(),
+                           out.data_ptr(), m, rows, cols, lut_lo, lut_hi, st))
         else:
-            lib.gemv_p11b_h16(
-                _ptr(sm), _ptr(ex), _ptr(rowptr), _ptr(ecol), _ptr(ev),
-                _ptr(x2), _ptr(out), m, rows, cols, lut_lo, lut_hi, st,
-            )
+            fn = lib.gemv_p11b_bf16 if is_bf16 else lib.gemv_p11b_h16
+            fn(sm_addr, ex_addr, rowptr.data_ptr(), ecol.data_ptr(), ev.data_ptr(),
+               x2.data_ptr(), out.data_ptr(), m, rows, cols, lut_lo, lut_hi, st)
         if bias is not None:
             out.add_(bias)
-        return out.reshape(*orig_shape[:-1], rows)
+        return out if x2 is x else out.reshape(*orig_shape[:-1], rows)
 
     # Prefill / large-M path: unpack to BF16/FP16 scratch + cuBLAS F.linear
     def unpack_into(out, row=0):

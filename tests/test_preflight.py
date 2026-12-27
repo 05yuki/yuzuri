@@ -239,6 +239,16 @@ class TestPreflightGates(unittest.TestCase):
         self.assertTrue(common_blast["full_pass_required"])
         self.assertIn("fn1-on", common_blast["recommended_canaries"])
 
+    def test_pf2_jit_ninja_in_server_path(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {"PATH": d}):
+            exe = os.path.join(d, "ninja")
+            self.assertEqual(self.pf._check_jit_ninja(d)[0].level, "FAIL")
+            with open(exe, "w") as f:
+                f.write("#!/bin/sh\n")
+            os.chmod(exe, 0o755)
+            self.assertEqual(self.pf._check_jit_ninja(d), [])
+            self.assertEqual(self.pf._check_jit_ninja(os.path.join(d, "other")), [])
+
     def test_pf2_native_cpu_only_runs_without_failure(self):
         findings, caps = self.pf.pf2_native_and_kt_kernel(cpu_only=True)
         self.assertEqual([f for f in findings if f.level == "FAIL"], [])
@@ -292,6 +302,11 @@ class TestPreflightGates(unittest.TestCase):
         with mock.patch("builtins.open", side_effect=fake_open_bad_exchange):
             f_bad = self.pf.pf4_multirank_and_hot_zero_symmetry()
         self.assertTrue(any("EBADF" in f.message and f.level == "FAIL" for f in f_bad), f_bad)
+
+    def test_pf5_probe_ladder_ignores_jit_time(self):
+        bad = "while chunk <= ceiling:\n    if time.time() - start > budget:\n        break"
+        self.assertEqual(self.pf._check_probe_ladder(bad)[0].level, "FAIL")
+        self.assertEqual(self.pf._check_probe_ladder("while chunk <= ceiling: chunk *= 2"), [])
 
     def test_pf5_static_vmm_qsa_invariants_pass_under_cpu_only(self):
         findings = self.pf.pf5_gpu_vmm_qsa_p12_smoke(cpu_only=True)
