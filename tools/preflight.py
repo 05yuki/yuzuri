@@ -745,6 +745,12 @@ def _check_probe_ladder(source: str) -> list[Finding]:
     return []
 
 
+def _pf5_check_ex_storage(ex):
+    if ex.storage_offset() or ex.untyped_storage().nbytes() != ex.nbytes or not ex.is_contiguous():
+        return [Finding("PF-5", "FAIL", "P11B exponent plane is a view that park cannot move")]
+    return []
+
+
 def pf5_gpu_vmm_qsa_p12_smoke(cpu_only: bool = False) -> list[Finding]:
     """[PF-5] Verify VMM stream-sync invariants, LIFO req_generation, QSA host-KV hook, and optional GPU VMM smoke."""
     findings: list[Finding] = []
@@ -869,6 +875,7 @@ def pf5_gpu_vmm_qsa_p12_smoke(cpu_only: bool = False) -> list[Finding]:
             for cols in (1024, 1040):
                 x = torch.randn((64, cols), dtype=torch.bfloat16, device=torch.cuda.current_device())
                 packed = p12_runtime.pack_linear_bf16_gpu(x, chunk_rows=17)
+                findings.extend(_pf5_check_ex_storage(packed[1]))
                 y = p12_runtime.unpack_linear_bf16(*packed[:6], *x.shape)
                 if not torch.equal(x, y):
                     findings.append(Finding("PF-5", "FAIL", f"P11B round-trip mismatch at width {cols}"))

@@ -39,7 +39,8 @@ def test_decode_graph():
             w[:, 24::17] = 0
             packed = rt.pack_linear_bf16_gpu(w, flat_ex=flat)
             assert packed[3].numel()
-            assert (packed[1].data_ptr() + 8) % 128 == 0
+            assert packed[1].storage_offset() == 0
+            assert packed[1].untyped_storage().nbytes() == packed[1].nbytes
             args = (*packed[:6], *w.shape)
             x = torch.randn(1, cols, device="cuda", dtype=w.dtype)
             rt.linear_forward(*args, x)

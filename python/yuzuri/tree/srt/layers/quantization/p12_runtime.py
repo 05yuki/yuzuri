@@ -229,10 +229,8 @@ def _split_ex(weights, inv, dev, chunk_elems, *, native=False):
         run(None)
         offsets = offsets.cumsum(0, dtype=torch.int32)
         header = 8 + 400 * pairs
-        # Keep the eight-byte ABI header, but start the first warp's 32
-        # uint32 loads on a 128-byte boundary. The prefix is never read.
-        prefix = 32 * 4 - 8
-        ex = torch.empty(prefix + header + 2 * int(offsets[-1]), device=dev, dtype=torch.uint8)[prefix:]
+        # Park can only move standalone tensors that own the complete storage.
+        ex = torch.empty(header + 2 * int(offsets[-1]), device=dev, dtype=torch.uint8)
         ex[:8].view(torch.int64).fill_(header)
         run(_ptr(ex))
     # A leading singleton marks separate words/meta arrays. The flat ABI

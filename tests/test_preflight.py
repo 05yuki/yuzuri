@@ -309,6 +309,14 @@ class TestPreflightGates(unittest.TestCase):
             f_bad = self.pf.pf4_multirank_and_hot_zero_symmetry()
         self.assertTrue(any("EBADF" in f.message and f.level == "FAIL" for f in f_bad), f_bad)
 
+    def test_pf5_packed_storage(self):
+        ex = mock.Mock(nbytes=128)
+        ex.is_contiguous.return_value = True
+        for offset, size in ((0, 128), (0, 256), (120, 248)):
+            ex.storage_offset.return_value = offset
+            ex.untyped_storage.return_value.nbytes.return_value = size
+            self.assertEqual(bool(self.pf._pf5_check_ex_storage(ex)), size != 128)
+
     def test_pf5_probe_ladder_ignores_jit_time(self):
         bad = "while chunk <= ceiling:\n    if time.time() - start > budget:\n        break"
         self.assertEqual(self.pf._check_probe_ladder(bad)[0].level, "FAIL")
