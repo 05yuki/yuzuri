@@ -109,6 +109,13 @@ def held_mask(layers, shape, res, new):
     return M
 
 
+def published_hits(seen, prefix, ids, held):
+    """Only newly available experts' routes since publication are extra hits."""
+    i, e = zip(*ids)
+    delta = seen[i, e] - prefix[i, e]
+    return float(np.maximum(delta[~held[i, e]], 0).sum())
+
+
 def counted_mask(D, layers, shape, res):
     C = D["counted"]
     if C is None or C.shape != shape:

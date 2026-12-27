@@ -36,6 +36,9 @@ def _load_hot():
     fake_moe = types.ModuleType("sglang.srt.layers.moe")
     fake_moe.kt_kv_vmm = fake_vmm
     stubs = {
+        # patch.dict restores sys.modules after every load. Do not import
+        # Triton's native bindings repeatedly inside that temporary scope.
+        "triton": None,
         "torch": fake_torch,
         "torch.distributed": fake_dist,
         "sglang": types.ModuleType("sglang"),
@@ -81,6 +84,37 @@ def _sglang_stubs(fake_prefill):
 
 
 class TestHotLendRankAgreement(unittest.TestCase):
+    def test_publish_ready_slots(self):
+        hot = _load_hot()
+        layer = types.SimpleNamespace(idx=0, k=1, held=[7])
+        event = mock.Mock()
+        hot.DYN.update(p12_swaps=[(layer, 0, 0, 1, 7)], pending=[1], ev_copy=event, res=False)
+        hot._world = mock.Mock(return_value=2)
+        hot._ep = lambda _: False
+        hot._publish_pending = mock.Mock()
+        hot.torch.empty_like = mock.Mock()
+        driver = dict(masks=["initial"], period=8, since=2)
+        hot._publish_ready_slots(None, driver)
+        event.query.assert_not_called()
+        hot._world.return_value = 1
+        event.query.return_value = False
+        hot._publish_ready_slots(None, driver)
+        hot._publish_pending.assert_not_called()
+        event.query.return_value = True
+        layer.held[0] = 8
+        hot._publish_ready_slots(None, driver)
+        hot._publish_pending.assert_not_called()
+        layer.held[0] = 7
+        hot._ep = lambda _: True
+        hot._publish_ready_slots(None, driver)
+        hot._publish_pending.assert_not_called()
+        hot._ep = lambda _: False
+        hot.STATE["cnt"] = 1
+        hot._publish_ready_slots(None, driver)
+        hot._publish_pending.assert_called_once()
+        self.assertEqual(driver["masks"][0][:2], ("initial", [(0, 7)]))
+        self.assertEqual(hot.DYN["saved_steps"], 6)
+
     def test_plan_finishes_current_pass_when_a_layer_is_blocked(self):
         hot = _load_hot()
         hot.LAYERS[:] = [_FakeLayer() for _ in range(3)]

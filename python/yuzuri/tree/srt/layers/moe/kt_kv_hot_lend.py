@@ -49,7 +49,8 @@ placement's 21 a layer catch 3-6% of the routes of code, JSON or math, 10-21):
   (its routes go to the CPU, which holds every non-resident expert), the new one
   is copied into the slot on a side stream from kt-kernel's expert arenas (the
   zero-copy mapping the streamed prefill registered: no host copy) and enters
-  the table on the next round, behind the copy;
+  the table on the next round, or between forwards for completed single-rank
+  BF16 slot loads after checking their escape stores;
 - the decisions use only the counts, the same on every rank, and the slot counts
   are the smallest over the ranks: the CPU (rank 0's routing) skips exactly the
   routes every rank's slots take;
@@ -2553,6 +2554,46 @@ def _ck(name: str) -> None:
         _DYN_T["ck_t"] = t
 
 
+def _publish_pending(dev):
+    _p12_pending_settle(dev)
+    if DYN["pending"] is not None:
+        torch.cuda.current_stream(dev).wait_event(DYN["ev_copy"])
+        if DYN_VERIFY and DYN.get("pending_swaps"):
+            _AsyncGGUF.verify(DYN["pending_swaps"])
+        DYN["pending_swaps"] = None
+        for which, t in DYN["pending"]:  # split on the host
+            table = STATE["tbl"] if which == 0 else STATE.get("rtbl")
+            if table is not None:  # (no resident rows' table without KT_KV_HOT_DYNAMIC_RESIDENT)
+                table[t[:, 0], t[:, 1]] = t[:, 2]
+        DYN["pending"] = None
+
+
+def _publish_ready_slots(dev, driver):
+    """Between forwards, publish completed BF16 swaps on a single rank only.
+
+    Other ranks may see a different event state. They keep the synchronized
+    round boundary, as do staged and resident loads.
+    """
+    swaps = DYN.get("p12_swaps")
+    if not swaps or not DYN.get("pending") or not driver["masks"]:
+        return
+    if DYN.get("res") or DYN.get("pending_swaps") or _world() != 1 or _ep(swaps[0][0]):
+        return
+    if not DYN["ev_copy"].query():
+        return
+    if not all(w == 0 and i < L.k and L.held[i] == e for L, w, i, _, e in swaps):
+        return
+    # Counts before publication were CPU routes. The normal ev_cnt fence
+    # covers this snapshot too, and the mask retains it until consumption.
+    prefix = torch.empty_like(DYN["buf"], pin_memory=True)
+    prefix.copy_(STATE["cnt"], non_blocking=True)
+    _publish_pending(dev)
+    ids = [(L.idx, e) for L, _, _, _, e in swaps]
+    driver["masks"][-1] = (driver["masks"][-1], ids, prefix)
+    DYN["early_slots"] = DYN.get("early_slots", 0) + len(ids)
+    DYN["saved_steps"] = DYN.get("saved_steps", 0) + len(ids) * (driver["period"] - driver["since"])
+
+
 def _dyn_round_impl(dev) -> None:
     """Every period of decode forwards, outside the graph: last round's copies enter
     the table, last round's counts become scores, and each layer swaps held experts
@@ -2562,6 +2603,7 @@ def _dyn_round_impl(dev) -> None:
     t_in = time.perf_counter()
     window = policy.advance(D, t_in, DYN_HALF_LIFE)
     if window is None:
+        _publish_ready_slots(dev, D)
         return
     period, win = window
     t_load = 0.0
@@ -2569,17 +2611,7 @@ def _dyn_round_impl(dev) -> None:
     tbl = STATE["tbl"]
     rtbl = STATE.get("rtbl")
     _ck("start")
-    _p12_pending_settle(dev)
-    if DYN["pending"] is not None:
-        cur.wait_event(DYN["ev_copy"])
-        if DYN_VERIFY and DYN.get("pending_swaps"):
-            _AsyncGGUF.verify(DYN["pending_swaps"])
-        DYN["pending_swaps"] = None
-        for which, t in DYN["pending"]:  # split on the host
-            table = tbl if which == 0 else rtbl
-            if table is not None:  # (no resident rows' table without KT_KV_HOT_DYNAMIC_RESIDENT)
-                table[t[:, 0], t[:, 1]] = t[:, 2]
-        DYN["pending"] = None
+    _publish_pending(dev)
     # a batch whose rows are staged goes to its slots now; its table entries the
     # round after (pending, above)
     _ck("apply pending")
@@ -2619,9 +2651,15 @@ def _dyn_round_impl(dev) -> None:
     resident = bool(DYN.get("res"))
     shape = DYN["scores"].shape
     M = D["masks"].pop(0) if len(D["masks"]) >= 2 else None
+    added = 0.0
+    if isinstance(M, tuple):
+        M, ids, prefix = M
+        if seen is not None and M.shape == seen.shape:
+            added = policy.published_hits(seen, prefix.numpy(), ids, M)
+            DYN["early_hits"] = DYN.get("early_hits", 0.0) + added
     if seen is not None and M is not None and M.shape == seen.shape:
         C = policy.counted_mask(D, LAYERS, shape, resident)
-        hit, every = float(seen[M & C].sum()), float(seen[C].sum())
+        hit, every = float(seen[M & C].sum()) + added, float(seen[C].sum())
         DYN["hit"] = DYN.get("hit", 0.0) + hit
         DYN["all"] = DYN.get("all", 0.0) + every
         if win is not None and win[0] is not None:
@@ -2689,6 +2727,10 @@ def _dyn_round_impl(dev) -> None:
     D["masks"].append(policy.held_mask(LAYERS, shape, resident, incoming))
     policy.observe_swaps(D, moved, len(swaps), period, DYN_HALF_LIFE)
     if DYN["calls"] - DYN.get("calls_logged", 0) >= DYN_LOG and DYN["seen"] is not None:
+        if DYN.get("early_slots"):
+            count = DYN.pop("early_slots")
+            _log(f"{count} slots published early, {DYN.pop('saved_steps') / count:.1f} forwards sooner"
+                 f" on average, {DYN.pop('early_hits', 0):.0f} routes counted after publication")
         res = bool(DYN.get("res"))
         hit, cpu = DYN.pop("hit", 0.0), DYN.pop("all", 0.0)
         # Under EP a rank's slots hold only its own experts, and the counts are every rank's routes: the share is

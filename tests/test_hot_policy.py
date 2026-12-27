@@ -16,6 +16,13 @@ def layer(idx, held, *, gguf=False, ep=False):
 
 
 class HotPolicyTests(unittest.TestCase):
+    def test_mid_window_publication(self):
+        held = np.array([[False, True], [False, False]])
+        seen = np.array([[9, 8], [4, 1]])
+        before = np.array([[3, 1], [4, 2]])
+        ids = [(0, 0), (0, 1), (1, 0), (1, 1)]
+        self.assertEqual(policy.published_hits(seen, before, ids, held), 6)
+
     def test_period_and_pause(self):
         d = policy.new_driver(4)
         windows = [policy.advance(d, t, 16) for t in (0, 1, 2, 3, 4, 5, 6, 100)]
