@@ -86,3 +86,99 @@ extern "C" void yuzuri_unpack_tile(const uint8_t* sm, const uint8_t* ex, const i
                                    size_t start, int bf16, size_t native_pairs, cudaStream_t stream) {
     unpack_tile<<<rows,256,0,stream>>>(sm,ex,rp,ec,ev,out,cols,start,make_ulonglong2(lo,hi),bf16,native_pairs);
 }
+
+// M=1 decode. Each warp reads an entire split-b3 tile (32 lanes x 16
+// elements). For short grids, assign several warps to a row and reduce
+// within a single CTA. No intermediate weight or partial-sum buffer.
+#include <cuda_bf16.h>
+
+template<int Warps, int Steps>
+__global__ void p11b_row_gemv(
+    const uint4* __restrict__ sm, const uint8_t* __restrict__ ex,
+    const int* __restrict__ rp, const int* __restrict__ ec, const float* __restrict__ ev,
+    const uint4* __restrict__ x, __nv_bfloat16* __restrict__ out,
+    int rows, int cols, P11BLut4 lut, bool native) {
+    constexpr int Rows = Warps == 1 ? 4 : 1;
+    int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+    int r = blockIdx.x * Rows + warp / Warps;
+    int sub = warp % Warps;
+    if (r >= rows) return;
+
+    p11b_pdl_wait();
+    int start = rp[r], end = rp[r + 1];
+    float extra = 0;
+    for (int e = start + lane + sub * 32; e < end; e += Warps * 32) {
+        float input = __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(x)[ec[e]]);
+        extra = fmaf(ev[e], input, extra);
+    }
+
+    // The native ABI groups metadata after all words. The flat ABI
+    // interleaves it with each pair. Both have four metadata words per pair.
+    size_t base = size_t(r) * (cols / 16);
+    size_t pairs = (size_t(rows) * cols + 1023) / 1024;
+    const auto* data = reinterpret_cast<const uint32_t*>(ex + 8);
+    const auto* masks = reinterpret_cast<const uint16_t*>(data + 100 * pairs);
+    float acc = 0;
+    #pragma unroll
+    for (int it = 0; it < Steps; ++it) {
+        int i = (sub + it * Warps) * 32 + lane;
+        size_t q = base + i;
+        size_t pair = q / 64;
+        int t = (q / 32) % 2;
+        const auto* p = data + pair * (native ? 96 : 100);
+        const auto* meta = native ? data + pairs * 96 + pair * 4 : p + 96;
+        uint2 m = __ldg(reinterpret_cast<const uint2*>(meta) + t);
+        uint4 v = __ldg(sm + q);
+        uint4 a = __ldg(x + i * 2), b = __ldg(x + i * 2 + 1);
+        uint32_t mid = p[32 + lane], tail = p[64 * t + lane];
+        uint32_t high = ((m.x >> lane) & 1) ? masks[m.y + __popc(m.x & ((1u << lane) - 1))] : 0;
+        uint64_t bits = t ? (mid >> 16) | (uint64_t(tail) << 16) : tail | (uint64_t(mid) << 32);
+        uint32_t w[4] = {v.x, v.y, v.z, v.w};
+        uint32_t xv[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            uint32_t y0, y1;
+            p11b_decode4_bf16x2(w[j], bits >> (12*j), (high >> (4*j)) & 15, lut, y0, y1);
+            acc = fmaf(__uint_as_float(y0 << 16), __uint_as_float(xv[2*j] << 16), acc);
+            acc = fmaf(__uint_as_float(y0 & 0xffff0000), __uint_as_float(xv[2*j] & 0xffff0000), acc);
+            acc = fmaf(__uint_as_float(y1 << 16), __uint_as_float(xv[2*j+1] << 16), acc);
+            acc = fmaf(__uint_as_float(y1 & 0xffff0000), __uint_as_float(xv[2*j+1] & 0xffff0000), acc);
+        }
+    }
+    acc += extra;
+    for (int d = 16; d; d /= 2) acc += __shfl_down_sync(0xffffffffu, acc, d);
+    if constexpr (Warps > 1) {
+        __shared__ float sums[Warps];
+        if (!lane) sums[sub] = acc;
+        __syncthreads();
+        if (!sub && !lane) {
+            #pragma unroll
+            for (int j = 1; j < Warps; ++j) acc += sums[j];
+        }
+    }
+    p11b_pdl_trigger();
+    if (!sub && !lane) out[r] = __float2bfloat16(acc);
+}
+
+extern "C" cudaError_t yuzuri_gemv_m1(
+    const uint4* sm, const uint8_t* ex, const int* rp, const int* ec, const float* ev,
+    const uint4* x, __nv_bfloat16* out, int rows, int cols, uint64_t lo, uint64_t hi,
+    int native, int resident_warps, cudaStream_t stream) {
+    P11BLut4 lut = p11b_make_lut4(lo, hi);
+    if (cols % 512 != 0) return cudaErrorInvalidValue;
+    const int tiles = cols / 512;
+    const bool split = rows * tiles <= resident_warps;
+    // Specialize whole warp tiles only. Partial tiles use Koyori's general loader.
+    #define LAUNCH(W, S) p11b_launch_pdl(p11b_row_gemv<W, S>, \
+        dim3(W == 1 ? (rows + 3) / 4 : rows), W == 1 ? 128 : 32 * W, 0, stream, \
+        sm, ex, rp, ec, ev, x, out, rows, cols, lut, native != 0)
+    switch (tiles) {
+        case 1: LAUNCH(1, 1); break;
+        case 2: if (split) LAUNCH(2, 1); else LAUNCH(1, 2); break;
+        case 4: if (split) LAUNCH(4, 1); else LAUNCH(1, 4); break;
+        case 8: if (split) LAUNCH(8, 1); else LAUNCH(1, 8); break;
+        default: return cudaErrorInvalidValue;
+    }
+    #undef LAUNCH
+    return cudaGetLastError();
+}

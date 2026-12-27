@@ -329,9 +329,15 @@ def pf2_native_and_kt_kernel(cpu_only: bool = False) -> tuple[list[Finding], dic
             False,
         ),
         (
+            "libyuzuri_hc_mix_p11b.so",
+            os.path.join(PKG_DIR, "hooks", "libyuzuri_hc_mix_p11b.so"),
+            ("launch_p11b",),
+            False,
+        ),
+        (
             "libyuzuri_p11b.so",
             os.path.join(PKG_DIR, "tree", "srt", "layers", "quantization", "libyuzuri_p11b.so"),
-            ("yuzuri_pack_pairs", "yuzuri_unpack_tile", "p11b_unpack_bf16_cuda",
+            ("yuzuri_pack_pairs", "yuzuri_unpack_tile", "yuzuri_gemv_m1", "p11b_unpack_bf16_cuda",
              "p11b_gemv_bf16_cuda", "p11b_gemv_h16_cuda", "gemv_p11b_bf16",
              "p11b_moe_fwd_bf16", "p11b_lora_shrink_bf16", "p11b_lora_expand_add_bf16",
              "p12_pack_hot_slot_bf16_async", "p12_unpack_arena_mat_bf16"),

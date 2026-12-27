@@ -164,7 +164,7 @@ for name in sorted(_patched.MODULES):
   # libyuzuri_hc_mix_p11b.so: fused p12 mHC mix CUDA kernel
   hc_src="$here/python/yuzuri/csrc/hc_mix_p12.cu"
   hc_lib="$here/python/yuzuri/hooks/libyuzuri_hc_mix_p11b.so"
-  if [[ -f "$hc_src" && ( ! -f "$hc_lib" || "$hc_src" -nt "$hc_lib" || "$p12_core_dir/csrc/split_planes.cuh" -nt "$hc_lib" ) ]]; then
+  if [[ -f "$hc_src" && ( ! -f "$hc_lib" || "$hc_src" -nt "$hc_lib" || "$p12_core_dir/csrc/split_planes.cuh" -nt "$hc_lib" || "$p12_core_dir/csrc/p11b_common.cuh" -nt "$hc_lib" ) ]]; then
     nvcc_bin=""
     for c in ${CUDA_HOME:+"$CUDA_HOME/bin/nvcc"} /usr/local/cuda/bin/nvcc "$site"/nvidia/*/bin/nvcc "$(command -v nvcc 2>/dev/null || true)"; do
       [[ -n "$c" && -x "$c" ]] && { nvcc_bin="$c"; break; }

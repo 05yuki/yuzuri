@@ -249,6 +249,12 @@ class TestPreflightGates(unittest.TestCase):
             self.assertEqual(self.pf._check_jit_ninja(d), [])
             self.assertEqual(self.pf._check_jit_ninja(os.path.join(d, "other")), [])
 
+    def test_pf2_stale_hc(self):
+        from unittest.mock import patch
+        with patch.object(self.pf.os.path, "isfile", return_value=True), patch("ctypes.CDLL", return_value=object()):
+            findings, _ = self.pf.pf2_native_and_kt_kernel(cpu_only=True)
+        self.assertTrue(any("launch_p11b" in str(f) for f in findings))
+
     def test_pf2_native_cpu_only_runs_without_failure(self):
         findings, caps = self.pf.pf2_native_and_kt_kernel(cpu_only=True)
         self.assertEqual([f for f in findings if f.level == "FAIL"], [])

@@ -251,6 +251,7 @@ def _read_measured_row(row_dir: str) -> dict[str, Any]:
     """Read check.json, quick.out, nll.out, first.out, and serve.txt from a pass row directory."""
     data: dict[str, Any] = {
         "up": False,
+        "model": None,
         "pool": None,
         "decode": None,
         "decode_after": None,
@@ -267,6 +268,7 @@ def _read_measured_row(row_dir: str) -> dict[str, Any]:
             with open(check_path, encoding="utf-8") as f:
                 cj = json.load(f)
             r = cj.get("rows") or {}
+            data["model"] = cj.get("model")
             data["up"] = bool(r)
             if cj.get("pool"):
                 data["pool"] = int(cj["pool"])
@@ -361,6 +363,36 @@ def _compare_rate(
     return CellDiff(metric, f"{base_val:.1f}", f"{meas_val:.1f}", f"{pct:+.1f}%", st)
 
 
+def _packed_row(directory):
+    path = os.path.join(directory, "server.log")
+    if not os.path.isfile(path):
+        return None
+    with open(path, encoding="utf-8", errors="replace") as log:
+        for line in log:
+            match = re.search(r"p12-linear: (\d+) layers.*?([\d.]+) MiB bf16 -> ([\d.]+) MiB", line)
+            if match:
+                return tuple(map(float, match.groups()))
+    return None
+
+
+def _check_packed_speed(current, reference):
+    if not reference:
+        return "missing packed reference row"
+    old, new = _packed_row(reference), _packed_row(current)
+    before, after = _read_measured_row(reference), _read_measured_row(current)
+    if not before["model"] or before["model"] != after["model"]:
+        return "missing or unmatched model in check.json"
+    if before["errors"] or not before["up"]:
+        return "invalid reference run"
+    if not old or not new or old[:2] != new[:2] or not before["pool"] or before["pool"] != after["pool"]:
+        return "missing or unmatched packed layer totals or pool"
+    if new[2] < old[2]:
+        a, b = before["decode"], after["decode"]
+        if not (a and b and 0 < float(a) < float(b) < float("inf")):
+            return f"packed {old[2]} -> {new[2]} MiB without faster decode ({a} -> {b})"
+    return None
+
+
 def audit_pass_rows(
     baselines: list[BaselineRow],
     pass_dir: str,
@@ -369,6 +401,7 @@ def audit_pass_rows(
     max_drop_pct: float = 5.0,
     warn_drop_pct: float = 2.0,
     max_nll_drift: float = 0.0050,
+    reference_dir: str | None = None,
 ) -> list[RowAudit]:
     """Audit pass_dir rows cell-by-cell against parsed README baselines."""
     row_map = row_map or {}
@@ -388,6 +421,10 @@ def audit_pass_rows(
             continue
 
         reasons: list[str] = []
+        if reference_dir:
+            issue = _check_packed_speed(rdir, _resolve_row_dir(reference_dir, b.slug, row_map))
+            if issue:
+                reasons.append(issue)
         if m["errors"] is not None and m["errors"] > 0:
             reasons.append(f"{m['errors']} server log error(s)")
         if m["first_ok"] is False:
@@ -543,6 +580,7 @@ def build_parser() -> argparse.ArgumentParser:
         required=True,
         help="Path to README.md containing Results tables (repeatable for yuzuri + recipe README)",
     )
+    p.add_argument("--reference-dir", help="Matched packed pass with server logs. Smaller weights require faster decode.")
     p.add_argument("--pass-dir", help="Pass output directory containing per-row benchmark outputs")
     p.add_argument("--plan-dir", help="Dry-run plan directory (<2s pre-launch KV Pool / sizing audit)")
     p.add_argument("--row-map", help="Optional JSON file mapping canonical row slugs to subdirectory names")
@@ -600,6 +638,7 @@ def main(argv: list[str] | None = None) -> int:
                 allow_partial=allow_partial,
                 max_drop_pct=args.max_drop_pct,
                 warn_drop_pct=args.warn_drop_pct,
+                reference_dir=args.reference_dir,
                 max_nll_drift=args.max_nll_drift,
             )
         )

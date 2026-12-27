@@ -149,7 +149,13 @@ The feature name `p12-bf16`, parameter names and environment switches remain com
   Linear and MoE normalize negative zero to positive zero. Storage depends on mask and escape counts.
 - Linear widths divisible by 1024 use Koyori's separate word, metadata and mask arrays for native BF16 MMA
   on supported GPUs. Other widths and standalone MoE use the flat split-plane ABI. Fused HC uses the flat
-  ABI with a contiguous exponent window. LoRA uses row-padded planes and per-slot mask offsets.
+  ABI with the same top-15 lookup table as linear weights. LoRA uses row-padded planes and per-slot mask offsets.
+- Single-token BF16 decode uses one warp per 512 weights on small grids with one, two, four or eight tiles per row.
+  The GPU's resident warp capacity determines whether to split rows. Grids exceeding both resident
+  warp capacity and L2 use the streaming kernel. Use `tools/bench_packed_decode.py` with real checkpoint
+  keys to isolate projection time from changes in expert routing.
+  To compare matched runs, add `--reference-dir OLD_PASS` to the pass audit and keep both server logs.
+  A smaller packed total requires higher decode throughput on the same model, GPU and launch settings.
 - KT hot-lend slots retain their own four-bit codes and escape ring. CPU arenas use the 64-byte `P12B` header.
   These formats have independent readers and cannot be interchanged.
 

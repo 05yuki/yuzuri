@@ -68,15 +68,25 @@ class TestP12GdnAndHcMix(unittest.TestCase):
         self.assertTrue(torch.equal(unpacked, ref_w), "p12 GDN unpack must be bit-exact")
 
         # Verify forward across M=1 (decode), M=2,4 (MTP verify), M=64 (prefill)
+        from unittest.mock import patch
         for m in (1, 2, 4, 16, 64):
             x = torch.randn((m, 2560), dtype=torch.bfloat16, device=dev)
             ref = F.linear(x, ref_w)
-            got = p12_runtime.linear_forward(
-                mod.p12_fused_sm, mod.p12_fused_ex, mod.p12_fused_rowptr,
-                mod.p12_fused_ecol, mod.p12_fused_ev, mod._p12_fused_base, rows, cols, x,
-            )
+            def forward():
+                return p12_runtime.linear_forward(
+                    mod.p12_fused_sm, mod.p12_fused_ex, mod.p12_fused_rowptr,
+                    mod.p12_fused_ecol, mod.p12_fused_ev, mod._p12_fused_base, rows, cols, x,
+                )
+            with patch.dict("os.environ", YUZURI_P12_TILE_MB="64"):
+                got = forward()
             if m > 16:
                 self.assertTrue(torch.equal(got, ref), f"prefill M={m} must be bit-exact")
+                # cuBLAS can choose different reduction orders for different N.
+                # Check both layouts against the same GEMM shapes on original weights.
+                with patch.dict("os.environ", YUZURI_P12_TILE_MB="16"):
+                    tiled = forward()
+                tiled_ref = torch.cat([F.linear(x, w) for w in ref_w.split(3200)], dim=1)
+                self.assertTrue(torch.equal(tiled, tiled_ref))
             else:
                 max_diff = (got.float() - ref.float()).abs().max().item()
                 self.assertLessEqual(max_diff, 1.0 / 64.0 * ref.float().abs().max().item() + 1e-2, f"M={m} diff={max_diff}")

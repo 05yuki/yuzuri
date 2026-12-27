@@ -42,11 +42,12 @@ def _get_hc_cuda_lib():
         return None
     try:
         lib = ctypes.CDLL(so)
-        lib.launch_v4.argtypes = (
-            [ctypes.c_void_p] * 6 + [ctypes.c_uint32]
-            + [ctypes.c_void_p] * 5 + [ctypes.c_uint32]
+        lib.launch_p11b.argtypes = (
+            [ctypes.c_void_p] * 6 + [ctypes.c_int64] * 2
+            + [ctypes.c_void_p] * 5 + [ctypes.c_int64] * 2
             + [ctypes.c_void_p] * 2 + [ctypes.c_int] * 3 + [ctypes.c_void_p]
         )
+        lib.launch_p11b.restype = None
         _HC_CUDA_LIB[0] = lib
         return lib
     except Exception:
@@ -316,13 +317,13 @@ def _install(m):
     wrap(cls, "apply", ["self", "layer", "x", "bias"], _make_apply)
 
 
-def _pack_and_register_p12(mod, w_src, *, contiguous_lut=False, prefix: str = "p12_", attr_prefix: str = "_p12_"):
+def _pack_and_register_p12(mod, w_src, *, flat_ex=False, prefix: str = "p12_", attr_prefix: str = "_p12_"):
     import torch.nn as nn
     from yuzuri.tree.srt.layers.quantization import p12_runtime
 
     rows, cols = w_src.shape
     sm, ex, rowptr, ecol, ev, base, n_esc = p12_runtime.pack_linear_bf16_gpu(
-        w_src, free_src_on_tight_vram=True, contiguous_lut=contiguous_lut
+        w_src, free_src_on_tight_vram=True, flat_ex=flat_ex
     )
     mod.register_parameter(f"{prefix}sm", nn.Parameter(sm, requires_grad=False))
     mod.register_parameter(f"{prefix}ex", nn.Parameter(ex, requires_grad=False))
@@ -394,7 +395,7 @@ def _pack_one_gated_residual(mod) -> bool:
         if is_up == 1 and use_hc_cuda and hc_cnt == 4 and rows % hc_cnt == 0 and cols % 16 == 0:
             w_src = w_src.view(hc_cnt, rows // hc_cnt, cols).transpose(0, 1).contiguous().view(rows, cols)
             contig_up = True
-        _pack_and_register_p12(lin, w_src, contiguous_lut=True)
+        _pack_and_register_p12(lin, w_src, flat_ex=True)
         lin._p12_hc_contig = contig_up
         w.data = torch.empty((0,), dtype=orig_dtype, device=dev)
         w._p12_hc_mod = lin
@@ -569,12 +570,14 @@ def _p12_hc_mix_forward(hyper_input_normed, wd_mod, wu_mod, hc, hs):
                 t_part = _HC_CUDA_TPART[tp_key] = torch.empty((4, r_d), dtype=torch.float32, device=dev)
             out = torch.empty((1, hs), dtype=x_c.dtype, device=dev)
             st = torch.cuda.current_stream(dev).cuda_stream
-            lib.launch_v4(
+            lib.launch_p11b(
                 x_c.data_ptr(),
                 wd_mod.p12_sm.data_ptr(), wd_mod.p12_ex.data_ptr(),
-                wd_mod.p12_rowptr.data_ptr(), wd_mod.p12_ecol.data_ptr(), wd_mod.p12_ev.data_ptr(), int(wd_mod._p12_base),
+                wd_mod.p12_rowptr.data_ptr(), wd_mod.p12_ecol.data_ptr(), wd_mod.p12_ev.data_ptr(),
+                *p12_runtime._lut_pair(wd_mod._p12_base),
                 wu_mod.p12_sm.data_ptr(), wu_mod.p12_ex.data_ptr(),
-                wu_mod.p12_rowptr.data_ptr(), wu_mod.p12_ecol.data_ptr(), wu_mod.p12_ev.data_ptr(), int(wu_mod._p12_base),
+                wu_mod.p12_rowptr.data_ptr(), wu_mod.p12_ecol.data_ptr(), wu_mod.p12_ev.data_ptr(),
+                *p12_runtime._lut_pair(wu_mod._p12_base),
                 t_part.data_ptr(), out.data_ptr(), int(hs), int(r_d), int(hc), st,
             )
             return out

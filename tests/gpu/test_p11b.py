@@ -30,6 +30,33 @@ def _check_tiles(cols):
             assert torch.equal(y, ref), (dtype, (y - ref).abs().max())
 
 
+def test_decode_graph():
+    torch.manual_seed(31)
+    for cols in (512, 1024, 1040, 2048, 4096):
+        for flat in ((False, True) if cols == 2048 else (False,)):
+            w = torch.randn(257, cols, device="cuda", dtype=torch.bfloat16)
+            w[:, :24] = 2.0 ** torch.arange(-24, 0, device="cuda")
+            w[:, 24::17] = 0
+            packed = rt.pack_linear_bf16_gpu(w, flat_ex=flat)
+            assert packed[3].numel()
+            assert (packed[1].data_ptr() + 8) % 128 == 0
+            args = (*packed[:6], *w.shape)
+            x = torch.randn(1, cols, device="cuda", dtype=w.dtype)
+            rt.linear_forward(*args, x)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                y = rt.linear_forward(*args, x)
+            x.normal_()
+            graph.replay()
+            ref = x.float() @ w.float().T
+            torch.testing.assert_close(y.float(), ref, atol=0.002, rtol=0.005)
+            # Isolate one escape column to catch dropped corrections.
+            x.zero_()
+            x[:, 0] = 1
+            graph.replay()
+            assert torch.equal(y[0], w[:, 0])
+
+
 def test_lora():
     torch.manual_seed(27)
     kw = dict(device="cuda", dtype=torch.bfloat16)
@@ -51,5 +78,6 @@ def test_lora():
 
 if __name__ == "__main__":
     test_tiles()
+    test_decode_graph()
     test_lora()
     print("P11B tiles and LoRA passed")

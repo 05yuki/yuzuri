@@ -91,6 +91,9 @@ def _lib():
     ]
 
     ptr, size = ctypes.c_void_p, ctypes.c_size_t
+    lib.yuzuri_gemv_m1.argtypes = [ptr] * 7 + [ctypes.c_int] * 2 + [
+        ctypes.c_int64, ctypes.c_int64, ctypes.c_int, ctypes.c_int, ptr]
+    lib.yuzuri_gemv_m1.restype = ctypes.c_int
     lib.yuzuri_pack_pairs.argtypes = [ptr, ptr, size, size, size, size, ptr, ptr, ptr]
     lib.yuzuri_pack_pairs.restype = None
     lib.yuzuri_unpack_tile.argtypes = [ptr] * 6 + [ctypes.c_int] * 2 + [
@@ -178,7 +181,7 @@ def _stream(dev: torch.device) -> ctypes.c_void_p:
 
 @lru_cache(maxsize=None)
 def _lut_pair(base_or_lut: int) -> Tuple[int, int]:
-    """Expand the HC exponent window or split a packed top-15 LUT into two signed words."""
+    """Expand a legacy exponent window or split a packed top-15 LUT into two signed words."""
     v = int(base_or_lut)
     if 0 <= v < 256:
         b = bytes([(v + i) & 0xFF for i in range(15)] + [0])
@@ -226,7 +229,10 @@ def _split_ex(weights, inv, dev, chunk_elems, *, native=False):
         run(None)
         offsets = offsets.cumsum(0, dtype=torch.int32)
         header = 8 + 400 * pairs
-        ex = torch.empty(header + 2 * int(offsets[-1]), device=dev, dtype=torch.uint8)
+        # Keep the eight-byte ABI header, but start the first warp's 32
+        # uint32 loads on a 128-byte boundary. The prefix is never read.
+        prefix = 32 * 4 - 8
+        ex = torch.empty(prefix + header + 2 * int(offsets[-1]), device=dev, dtype=torch.uint8)[prefix:]
         ex[:8].view(torch.int64).fill_(header)
         run(_ptr(ex))
     # A leading singleton marks separate words/meta arrays. The flat ABI
@@ -257,7 +263,7 @@ def pack_linear_bf16_gpu(
     chunk_rows: Optional[int] = None,
     *,
     free_src_on_tight_vram: bool = False,
-    contiguous_lut: bool = False,
+    flat_ex: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int, int]:
     """Bit-exact GPU P11B packing for a 2D [N, K] BF16 weight matrix (-0.0 -> +0.0).
     Packs in chunks of rows. A chunk's temporaries (int32 and bool planes of the chunk, _PACK_TMP_BYTES an element
@@ -301,22 +307,17 @@ def pack_linear_bf16_gpu(
         if exp_nz.numel() > 0:
             h += torch.bincount(exp_nz, minlength=256).double()
         del chunk_bf16, u, nz_mask, exp_nz
-    cs = torch.cat([torch.zeros(1, dtype=torch.float64, device=dev), h.cumsum(0)])
-    if contiguous_lut:  # HC uses base + code in its fused decoder
-        base = int((cs[15:] - cs[:-15]).argmax().item())
-        lut = torch.arange(base, base + 15, device=dev)
-    else:
-        lut = h.topk(15).indices
-        base = int.from_bytes(bytes(lut.tolist()), "little")
+    lut = h.topk(15).indices
+    base = int.from_bytes(bytes(lut.tolist()), "little")
     inv = _inverse_lut(lut)
 
     # Pass 2: pack sm, ex, and CSR escapes chunk by chunk
     # the planes stay: they get segments of their own, not the cached blocks of the first pass's temporaries
-    del h, cs
+    del h
     torch.cuda.empty_cache()
     sm = torch.empty((rows, cols), dtype=torch.uint8, device=dev)
     ex = _split_ex(w_src, inv, dev, chunk_rows * cols,
-                   native=not contiguous_lut and cols % 1024 == 0)
+                   native=not flat_ex and cols % 1024 == 0)
     row_counts = torch.zeros(rows, dtype=torch.int32, device=dev)
     ecol_parts = []
     ev_parts = []
@@ -396,6 +397,13 @@ def _get_lend_scratch(dev: torch.device, need_elems: int, dtype: torch.dtype) ->
     return buf
 
 
+@lru_cache(maxsize=None)
+def _decode_limits(dev: torch.device) -> tuple[int, int]:
+    props = torch.cuda.get_device_properties(dev)
+    warps = props.multi_processor_count * props.max_threads_per_multi_processor // props.warp_size
+    return warps, props.L2_cache_size
+
+
 def linear_forward(
     sm: torch.Tensor,
     ex: torch.Tensor,
@@ -439,7 +447,16 @@ def linear_forward(
         out = torch.empty((m, rows), dtype=x2.dtype, device=dev)
         # ctypes already converts integer addresses through the c_void_p
         # argtypes. Read live tensor pointers on every call (VMM/LoRA).
-        if native:
+        # One warp per 512-weight tile, with up to eight unrolled tiles.
+        # Split short rows across resident warps. A grid that needs more
+        # waves can still reuse L2, otherwise use the streaming kernel.
+        warps, l2 = _decode_limits(dev)
+        if (m == 1 and is_bf16 and 512 <= cols <= 4096 and cols & (cols - 1) == 0
+                and (rows <= warps or need + ex.numel() <= l2) and x2.data_ptr() % 16 == 0):
+            _check_cuda(lib.yuzuri_gemv_m1(
+                sm_addr, ex_addr, rowptr.data_ptr(), ecol.data_ptr(), ev.data_ptr(),
+                x2.data_ptr(), out.data_ptr(), rows, cols, lut_lo, lut_hi, native, warps, st))
+        elif native:
             fn = lib.p11b_gemv_bf16_cuda if is_bf16 else lib.p11b_gemv_h16_cuda
             pairs = need // 1024
             data = ex_addr + 8

@@ -22,6 +22,18 @@ def _load_audit():
 
 
 class TestAuditResults(unittest.TestCase):
+    def test_packed_speed(self):
+        with tempfile.TemporaryDirectory() as old, tempfile.TemporaryDirectory() as new:
+            def row(path, size, speed):
+                with open(os.path.join(path, "server.log"), "w") as f:
+                    f.write(f"p12-linear: 3 layers, 30 MiB bf16 -> {size} MiB p12")
+                with open(os.path.join(path, "check.json"), "w") as f:
+                    json.dump({"model": "test", "pool": 128, "rows": {"decode": speed}}, f)
+            row(old, 22, 80)
+            for speed in (None, 79, 80, 81):
+                row(new, 21, speed)
+                self.assertEqual(self.ar._check_packed_speed(new, old) is None, speed == 81)
+
     @classmethod
     def setUpClass(cls):
         cls.ar = _load_audit()
