@@ -337,7 +337,7 @@ def pf2_native_and_kt_kernel(cpu_only: bool = False) -> tuple[list[Finding], dic
         (
             "libyuzuri_p11b.so",
             os.path.join(PKG_DIR, "tree", "srt", "layers", "quantization", "libyuzuri_p11b.so"),
-            ("yuzuri_pack_pairs", "yuzuri_unpack_tile", "yuzuri_gemv_m1", "p11b_unpack_bf16_cuda",
+            ("yuzuri_pack_pairs", "yuzuri_unpack_tile", "yuzuri_gemv_m1_tiles", "p11b_unpack_bf16_cuda",
              "p11b_gemv_bf16_cuda", "p11b_gemv_h16_cuda", "gemv_p11b_bf16",
              "p11b_moe_fwd_bf16", "p11b_lora_shrink_bf16", "p11b_lora_expand_add_bf16",
              "p12_pack_hot_slot_bf16_async", "p12_unpack_arena_mat_bf16"),
@@ -745,6 +745,11 @@ def _check_probe_ladder(source: str) -> list[Finding]:
     return []
 
 
+def _pf5_probe_widths(tile=512, vector=16):
+    # Native, shifted last vector, and an odd number of full warp tiles.
+    return 2 * tile, 2 * tile + vector, 5 * tile
+
+
 def _pf5_check_ex_storage(ex):
     if ex.storage_offset() or ex.untyped_storage().nbytes() != ex.nbytes or not ex.is_contiguous():
         return [Finding("PF-5", "FAIL", "P11B exponent plane is a view that park cannot move")]
@@ -872,7 +877,7 @@ def pf5_gpu_vmm_qsa_p12_smoke(cpu_only: bool = False) -> list[Finding]:
         from yuzuri.tree.srt.layers.quantization import p12_runtime
 
         if p12_runtime.switched_on():
-            for cols in (1024, 1040):
+            for cols in _pf5_probe_widths():
                 x = torch.randn((64, cols), dtype=torch.bfloat16, device=torch.cuda.current_device())
                 packed = p12_runtime.pack_linear_bf16_gpu(x, chunk_rows=17)
                 findings.extend(_pf5_check_ex_storage(packed[1]))
@@ -881,7 +886,12 @@ def pf5_gpu_vmm_qsa_p12_smoke(cpu_only: bool = False) -> list[Finding]:
                     findings.append(Finding("PF-5", "FAIL", f"P11B round-trip mismatch at width {cols}"))
                 else:
                     findings.append(Finding("PF-5", "INFO", f"P11B round-trip exact at width {cols}"))
-                del x, y, packed
+                probe = x.new_zeros((1, cols))
+                probe[0, -1] = 1
+                last = p12_runtime.linear_forward(*packed[:6], *x.shape, probe)
+                if not torch.equal(last[0], x[:, -1]):
+                    findings.append(Finding("PF-5", "FAIL", f"P11B GEMV last-column mismatch at width {cols}"))
+                del x, y, packed, probe, last
     except Exception as exc:  # noqa: BLE001
         findings.append(Finding("PF-5", "FAIL", f"P11B smoke raised {type(exc).__name__}: {exc}"))
 

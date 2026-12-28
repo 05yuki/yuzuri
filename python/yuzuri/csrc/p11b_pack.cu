@@ -92,7 +92,7 @@ extern "C" void yuzuri_unpack_tile(const uint8_t* sm, const uint8_t* ex, const i
 // within a single CTA. No intermediate weight or partial-sum buffer.
 #include <cuda_bf16.h>
 
-template<int Warps, int Steps>
+template<int Warps, int Steps, bool Ragged=false>
 __global__ void p11b_row_gemv(
     const uint4* __restrict__ sm, const uint8_t* __restrict__ ex,
     const int* __restrict__ rp, const int* __restrict__ ec, const float* __restrict__ ev,
@@ -122,7 +122,10 @@ __global__ void p11b_row_gemv(
     #pragma unroll
     for (int it = 0; it < Steps; ++it) {
         int i = (sub + it * Warps) * 32 + lane;
+        if constexpr (Ragged) { if (i >= cols / 16) continue; }
         size_t q = base + i;
+        // A partial row shifts all subsequent lanes in the packed plane.
+        int packed_lane = Ragged ? int(q % 32) : lane;
         size_t pair = q / 64;
         int t = (q / 32) % 2;
         const auto* p = data + pair * (native ? 96 : 100);
@@ -130,8 +133,8 @@ __global__ void p11b_row_gemv(
         uint2 m = __ldg(reinterpret_cast<const uint2*>(meta) + t);
         uint4 v = __ldg(sm + q);
         uint4 a = __ldg(x + i * 2), b = __ldg(x + i * 2 + 1);
-        uint32_t mid = p[32 + lane], tail = p[64 * t + lane];
-        uint32_t high = ((m.x >> lane) & 1) ? masks[m.y + __popc(m.x & ((1u << lane) - 1))] : 0;
+        uint32_t mid = p[32 + packed_lane], tail = p[64 * t + packed_lane];
+        uint32_t high = ((m.x >> packed_lane) & 1) ? masks[m.y + __popc(m.x & ((1u << packed_lane) - 1))] : 0;
         uint64_t bits = t ? (mid >> 16) | (uint64_t(tail) << 16) : tail | (uint64_t(mid) << 32);
         uint32_t w[4] = {v.x, v.y, v.z, v.w};
         uint32_t xv[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
@@ -160,25 +163,35 @@ __global__ void p11b_row_gemv(
     if (!sub && !lane) out[r] = __float2bfloat16(acc);
 }
 
-extern "C" cudaError_t yuzuri_gemv_m1(
+extern "C" cudaError_t yuzuri_gemv_m1_tiles(
     const uint4* sm, const uint8_t* ex, const int* rp, const int* ec, const float* ev,
     const uint4* x, __nv_bfloat16* out, int rows, int cols, uint64_t lo, uint64_t hi,
     int native, int resident_warps, cudaStream_t stream) {
     P11BLut4 lut = p11b_make_lut4(lo, hi);
-    if (cols % 512 != 0) return cudaErrorInvalidValue;
-    const int tiles = cols / 512;
+    if (cols % 16 != 0) return cudaErrorInvalidValue;
+    const int tiles = (cols + 511) / 512;
     const bool split = rows * tiles <= resident_warps;
-    // Specialize whole warp tiles only. Partial tiles use Koyori's general loader.
-    #define LAUNCH(W, S) p11b_launch_pdl(p11b_row_gemv<W, S>, \
+    #define LAUNCH(W, S, R) p11b_launch_pdl(p11b_row_gemv<W, S, R>, \
         dim3(W == 1 ? (rows + 3) / 4 : rows), W == 1 ? 128 : 32 * W, 0, stream, \
         sm, ex, rp, ec, ev, x, out, rows, cols, lut, native != 0)
+    // One warp per tile keeps mask decoding parallel, including the
+    // final partial warp. Complete power-of-two grids can instead reuse
+    // one warp across tiles when enough rows are already in flight.
+    #define ROW(N) case N: \
+        if (cols % 512) LAUNCH(N, 1, true); else LAUNCH(N, 1, false); \
+        break
+    #define REUSE(N) case N: \
+        if (cols % 512) LAUNCH(N, 1, true); \
+        else if (split) LAUNCH(N, 1, false); else LAUNCH(1, N, false); \
+        break
     switch (tiles) {
-        case 1: LAUNCH(1, 1); break;
-        case 2: if (split) LAUNCH(2, 1); else LAUNCH(1, 2); break;
-        case 4: if (split) LAUNCH(4, 1); else LAUNCH(1, 4); break;
-        case 8: if (split) LAUNCH(8, 1); else LAUNCH(1, 8); break;
+        ROW(1); REUSE(2); ROW(3); REUSE(4);
+        ROW(5); ROW(6); ROW(7); REUSE(8);
+        ROW(9); ROW(10); ROW(11); ROW(12);
         default: return cudaErrorInvalidValue;
     }
+    #undef REUSE
+    #undef ROW
     #undef LAUNCH
     return cudaGetLastError();
 }

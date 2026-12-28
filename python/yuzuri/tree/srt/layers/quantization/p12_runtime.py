@@ -91,9 +91,9 @@ def _lib():
     ]
 
     ptr, size = ctypes.c_void_p, ctypes.c_size_t
-    lib.yuzuri_gemv_m1.argtypes = [ptr] * 7 + [ctypes.c_int] * 2 + [
+    lib.yuzuri_gemv_m1_tiles.argtypes = [ptr] * 7 + [ctypes.c_int] * 2 + [
         ctypes.c_int64, ctypes.c_int64, ctypes.c_int, ctypes.c_int, ptr]
-    lib.yuzuri_gemv_m1.restype = ctypes.c_int
+    lib.yuzuri_gemv_m1_tiles.restype = ctypes.c_int
     lib.yuzuri_pack_pairs.argtypes = [ptr, ptr, size, size, size, size, ptr, ptr, ptr]
     lib.yuzuri_pack_pairs.restype = None
     lib.yuzuri_unpack_tile.argtypes = [ptr] * 6 + [ctypes.c_int] * 2 + [
@@ -445,13 +445,16 @@ def linear_forward(
         out = torch.empty((m, rows), dtype=x2.dtype, device=dev)
         # ctypes already converts integer addresses through the c_void_p
         # argtypes. Read live tensor pointers on every call (VMM/LoRA).
-        # One warp per 512-weight tile, with up to eight unrolled tiles.
-        # Split short rows across resident warps. A grid that needs more
-        # waves can still reuse L2, otherwise use the streaming kernel.
+        # Up to twelve 512-weight tiles per row, including partial tiles.
+        # Partial tiles need extra lane remapping. Use them on short grids.
+        # Whole tiles can split work across warps for multiple waves or
+        # reuse L2. Keep large streaming projections on Koyori.
         warps, l2 = _decode_limits(dev)
-        if (m == 1 and is_bf16 and 512 <= cols <= 4096 and cols & (cols - 1) == 0
-                and (rows <= warps or need + ex.numel() <= l2) and x2.data_ptr() % 16 == 0):
-            _check_cuda(lib.yuzuri_gemv_m1(
+        if (m == 1 and is_bf16 and 512 <= cols <= 12 * 512
+                and (rows <= warps or (cols % 512 == 0 and
+                     (need + ex.numel() <= l2 or rows <= warps * (cols // 512))))
+                and x2.data_ptr() % 16 == 0):
+            _check_cuda(lib.yuzuri_gemv_m1_tiles(
                 sm_addr, ex_addr, rowptr.data_ptr(), ecol.data_ptr(), ev.data_ptr(),
                 x2.data_ptr(), out.data_ptr(), rows, cols, lut_lo, lut_hi, native, warps, st))
         elif native:

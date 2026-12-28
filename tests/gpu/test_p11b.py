@@ -32,7 +32,7 @@ def _check_tiles(cols):
 
 def test_decode_graph():
     torch.manual_seed(31)
-    for cols in (512, 1024, 1040, 2048, 4096):
+    for cols in (512, 640, 1024, 1040, 1280, 1536, 2048, 2112, 2560, 2816, 3072, 3584, 4096, 4608, 5120, 5632, 6128, 6144, 6160):
         for flat in ((False, True) if cols == 2048 else (False,)):
             w = torch.randn(257, cols, device="cuda", dtype=torch.bfloat16)
             w[:, :24] = 2.0 ** torch.arange(-24, 0, device="cuda")

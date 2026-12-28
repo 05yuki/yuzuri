@@ -323,6 +323,11 @@ class TestPreflightGates(unittest.TestCase):
             f_bad = self.pf.pf4_multirank_and_hot_zero_symmetry()
         self.assertTrue(any("EBADF" in f.message and f.level == "FAIL" for f in f_bad), f_bad)
 
+    def test_pf5_decode_covers_odd_and_partial_tiles(self):
+        widths = self.pf._pf5_probe_widths()
+        self.assertTrue(any(c % 512 and c % 16 == 0 for c in widths))
+        self.assertTrue(any(c % 512 == 0 and c // 512 > 1 and c // 512 % 2 for c in widths))
+
     def test_pf5_packed_storage(self):
         ex = mock.Mock(nbytes=128)
         ex.is_contiguous.return_value = True

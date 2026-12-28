@@ -150,9 +150,10 @@ The feature name `p12-bf16`, parameter names and environment switches remain com
 - Linear widths divisible by 1024 use Koyori's separate word, metadata and mask arrays for native BF16 MMA
   on supported GPUs. Other widths and standalone MoE use the flat split-plane ABI. Fused HC uses the flat
   ABI with the same top-15 lookup table as linear weights. LoRA uses row-padded planes and per-slot mask offsets.
-- Single-token BF16 decode uses one warp per 512 weights on small grids with one, two, four or eight tiles per row.
-  The GPU's resident warp capacity determines whether to split rows. Grids exceeding both resident
-  warp capacity and L2 use the streaming kernel. Use `tools/bench_packed_decode.py` with real checkpoint
+- Single-token BF16 decode splits rows into 512-weight tiles, up to 12 per row. The last tile can be
+  partial on short grids. Lanes locate masks by the weight's position in the full matrix, so a partial
+  row does not shift the next row's codes. Dispatch considers resident warp capacity and L2 size.
+  Use `tools/bench_packed_decode.py` with real checkpoint
   keys to isolate projection time from changes in expert routing.
   To compare matched runs, add `--reference-dir OLD_PASS` to the pass audit and keep both server logs.
   A smaller packed total requires higher decode throughput on the same model, GPU and launch settings.
