@@ -2606,6 +2606,16 @@ def _dyn_round_impl(dev) -> None:
     window = policy.advance(D, t_in, DYN_HALF_LIFE)
     if window is None:
         _publish_ready_slots(dev, D)
+        # Take a read-only snapshot one forward before selection. The full
+        # window still owns score updates, hit accounting and timing.
+        if (D["since"] + 1 == D["period"] and _world() == 1 and not DYN.get("res")
+                and not _ep(LAYERS[0]) and not _is_gguf(LAYERS[0])):
+            if "preview" not in DYN:
+                DYN["preview"] = torch.empty_like(DYN["buf"], pin_memory=True)
+                DYN["preview_event"] = torch.cuda.Event()
+            DYN["preview"].copy_(STATE["cnt"], non_blocking=True)
+            DYN["preview_event"].record(torch.cuda.current_stream(dev))
+            DYN["preview_steps"] = D["since"]
         return
     period, win = window
     t_load = 0.0
@@ -2676,8 +2686,13 @@ def _dyn_round_impl(dev) -> None:
     budget = 0 if busy else DYN_SWAPS * period  # none while a batch is out
     active = [L for L in LAYERS if L.k] if budget else []
     cap = _AsyncGGUF.cap() if DYN_ASYNC and any(_is_gguf(L) for L in active) else 0
+    scores = DYN["scores"]
+    elapsed = DYN.pop("preview_steps", 0)
+    if elapsed and DYN["preview_event"].query():
+        scores = policy.preview_scores(scores, DYN["preview"].numpy(), elapsed, DYN_HALF_LIFE)
+        DYN["previews"] = DYN.get("previews", 0) + 1
     swaps, moved = policy.select_swaps(
-        D, active, DYN["scores"], budget, resident=resident,
+        D, active, scores, budget, resident=resident,
         hysteresis=DYN_HYST, cap=cap,
     )
     for L, which, j, _, e in swaps:
@@ -2731,6 +2746,8 @@ def _dyn_round_impl(dev) -> None:
     D["masks"].append(policy.held_mask(LAYERS, shape, resident, incoming))
     policy.observe_swaps(D, moved, len(swaps), period, DYN_HALF_LIFE)
     if DYN["calls"] - DYN.get("calls_logged", 0) >= DYN_LOG and DYN["seen"] is not None:
+        if DYN.get("previews"):
+            _log(f'{DYN.pop("previews")} rounds used current route counts')
         if DYN.get("early_slots"):
             count = DYN.pop("early_slots")
             _log(f"{count} slots published early, {DYN.pop('saved_steps') / count:.1f} forwards sooner"
@@ -3048,6 +3065,16 @@ def tick(runner) -> None:
         ev0.record()
     if regrow and DYNAMIC and DYN["on"]:
         _dyn_settle(dev)
+    # If all slots were surrendered the route counters still observed the
+    # new request while regrowth was waiting. Do not refill stale rankings.
+    if (regrow and DYNAMIC and DYN["on"] and not any(base) and any(ks)
+            and not DYN.get("res") and _world() == 1 and not ep
+            and not any(_is_gguf(L) for L in LAYERS)):
+        counts = STATE["cnt"].cpu().numpy()
+        for L, k in zip(LAYERS, ks):
+            L.back = policy.regrow_order(counts[L.idx], L.n, k, getattr(L, "back", None) or [])
+        DYN.pop("preview_steps", None)
+        _log(f"regrowth ranked by {int(counts.sum())} observed routes")
     later, spread = [], False
     for L, k, b in zip(LAYERS, ks, base):
         if regrow and DYNAMIC and DYN["on"]:

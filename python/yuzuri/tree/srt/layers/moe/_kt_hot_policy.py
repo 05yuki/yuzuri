@@ -206,3 +206,18 @@ def select_swaps(D, Ls, S, budget, *, resident, hysteresis, cap):
             swaps.append((L, 1, j - L.k, old, e))
         moved += (se - so) / 2.0 + se
     return swaps, moved
+
+
+def preview_scores(scores, counts, elapsed, half_life):
+    """Estimate current scores without committing a partial window twice."""
+    return scores * (0.5 ** (elapsed / half_life)) + counts
+
+
+def regrow_order(counts, resident, places, previous):
+    """Highest current demand last for _dyn_fill's pop, then old slots as fallback."""
+    if places <= 0 or not np.any(counts[resident:] > 0):
+        return previous
+    order = np.argsort(-counts[resident:], kind="stable") + resident
+    best = [int(e) for e in order[:places] if counts[e] > 0]
+    chosen = set(best)
+    return [e for e in previous if e not in chosen] + best[::-1]

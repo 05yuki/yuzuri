@@ -16,6 +16,16 @@ def layer(idx, held, *, gguf=False, ep=False):
 
 
 class HotPolicyTests(unittest.TestCase):
+    def test_read_only_preview_and_regrow(self):
+        scores = np.array([[4., 2.]])
+        seen = np.array([[0., 4.]])
+        self.assertEqual(policy.preview_scores(scores, seen, 8, 8).tolist(), [[2., 5.]])
+        self.assertEqual(scores.tolist(), [[4., 2.]])
+        self.assertEqual(seen.tolist(), [[0., 4.]])
+        counts = np.array([10., 2., 5., 0., 2.])
+        self.assertEqual(policy.regrow_order(counts, 1, 2, [2, 3]), [3, 1, 2])
+        self.assertEqual(policy.regrow_order(counts * 0, 1, 2, [2, 3]), [2, 3])
+
     def test_mid_window_publication(self):
         held = np.array([[False, True], [False, False]])
         seen = np.array([[9, 8], [4, 1]])

@@ -756,6 +756,16 @@ def _pf5_check_ex_storage(ex):
     return []
 
 
+def _pf5_hot_preview(policy):
+    import numpy as np
+    old = np.array([1., 0.])
+    recent = np.array([0., 1.])
+    forecast = policy.preview_scores(old, recent, 1, 1)
+    if old.tolist() != [1., 0.] or policy.regrow_order(forecast, 0, 1, [0])[-1:] != [1]:
+        return [Finding("PF-5", "FAIL", "route preview modified history or restored a stale expert")]
+    return []
+
+
 def _pf5_prefix_spots(kv):
     if (kv._prefix_spots(13, 2, 8, {0, 3}, 9) != {0: 9, 1: 8, 2: 8, 3: 9}
             or kv._prefix_spots(8, 2, 8, set(), 9) != {0: 8, 1: 8}
@@ -851,6 +861,8 @@ def pf5_gpu_vmm_qsa_p12_smoke(cpu_only: bool = False) -> list[Finding]:
         dev = torch.cuda.current_device()
         torch.cuda.set_device(dev)
         _ = torch.zeros(1, device=dev)  # initialize CUDA primary context before libkv_vmm Driver API calls
+        from yuzuri.tree.srt.layers.moe import _kt_hot_policy
+        findings.extend(_pf5_hot_preview(_kt_hot_policy))
         findings.extend(_pf5_prefix_spots(kv))
         old_host = kv.HOST
         try:
