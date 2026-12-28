@@ -774,6 +774,7 @@ def _pf5_stream_cache(engine):
     cached = {1, 2}.__contains__
     choose = engine.cache_replacements
     if (choose([0, 5, 6], range(2), [0, 1], cached)
+            or choose([0, 1, 10, 10, 17], range(4), [2, 0, 1, 3], cached) != {0: 2, 3: 1}
             or choose([0, 1, 6], range(2), [2, 0], cached) != {0: 2}):
         return [Finding("PF-5", "FAIL", "stream cache replacement violated transfer order")]
     return []

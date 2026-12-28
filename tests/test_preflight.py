@@ -173,6 +173,10 @@ class TestPreflightGates(unittest.TestCase):
         early = types.SimpleNamespace(cache_replacements=lambda *_: {0: 1})
         self.assertEqual(self.pf._pf5_stream_cache(early)[0].level, "FAIL")
 
+    def test_pf5_skipped_victim(self):
+        skipped = types.SimpleNamespace(cache_replacements=lambda b, *_: {0: 2} if b == [0, 1, 6] else {})
+        self.assertEqual(self.pf._pf5_stream_cache(skipped)[0].level, "FAIL")
+
     def test_pf5_stale_routes(self):
         stale = types.SimpleNamespace(preview_scores=lambda old, *_: old, regrow_order=lambda *args: args[-1])
         self.assertEqual(self.pf._pf5_hot_preview(stale)[0].level, "FAIL")

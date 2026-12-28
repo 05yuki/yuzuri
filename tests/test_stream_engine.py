@@ -19,6 +19,13 @@ class EngineTests(unittest.TestCase):
         self.assertFalse(engine.cache_replacements([0, 10, 10], range(2), [0, 2], cached))
         self.assertFalse(engine.cache_replacements([0, 0, 1], range(2), [2, 0], lambda _: False))
 
+    def test_cache_transfer_order(self):
+        choose = engine.cache_replacements
+        self.assertEqual(choose([0, 1, 10, 10, 17], range(4), range(4),
+                                {0, 2}.__contains__), {1: 0, 3: 2})
+        self.assertEqual(choose([0, 1, 4, 12], range(3), range(3),
+                                {0}.__contains__), {2: 0})
+
     def test_cache_transfer_fence(self):
         events = []
         done = NS(synchronize=lambda: events.append("done"))
