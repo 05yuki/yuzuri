@@ -40,6 +40,13 @@ class TestAuditResults(unittest.TestCase):
             for long in (None, 39, 40, 41):
                 row(new, 21, 81, long)
                 self.assertEqual(self.ar._check_packed_speed(new, old) is None, long == 41)
+            row(new, 21, 79, 39)
+            for path, slots in ((old, 100), (new, 90)):
+                with open(os.path.join(path, "server.log"), "a") as f:
+                    f.write(f"\n[kt-mxfp4-cache] {slots} slots of 18.00 MiB (test)\n")
+            issue = self.ar._check_packed_speed(new, old)
+            for label in ("cache slots", "faster decode", "faster long decode"):
+                self.assertIn(label, issue)
             with open(os.path.join(old, "serve.txt"), "w") as f:
                 f.write("test tp 1: hot 0, threads 8 on nodes [0], context 128")
             self.assertIn("NUMA", self.ar._check_packed_speed(new, old))

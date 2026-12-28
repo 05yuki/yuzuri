@@ -395,11 +395,31 @@ def _topology(directory):
     return None
 
 
+def _expert_io(directory, live=False):
+    # Compare configured concurrency and actual capacity, independent of
+    # Linux device numbering and rounded drive probe throughput.
+    values = set()
+    path = os.path.join(directory, "server.log" if live else "serve.txt")
+    if os.path.isfile(path):
+        with open(path, encoding="utf-8", errors="replace") as log:
+            for line in log:
+                if live:
+                    match = re.search(r"\[kt-([\w-]+)-cache\] (\d+) slots of ([\d.]+) MiB", line)
+                    if match:
+                        values.add((match[1], int(match[2]), float(match[3])))
+                else:
+                    values.update(re.findall(r"\b(KT_\w+_READERS)=(\d+)", line))
+    return sorted(values)
+
+
 def _check_topology(current, reference):
     old = _topology(reference) if reference else None
     new = _topology(current)
     if not old or old != new:
         return f"missing or unmatched TP, threads, NUMA nodes ({old} -> {new})"
+    old_io, new_io = _expert_io(reference), _expert_io(current)
+    if old_io != new_io:
+        return f"unmatched expert readers ({old_io} -> {new_io})"
     return None
 
 
@@ -407,8 +427,10 @@ def _check_packed_speed(current, reference):
     if not reference:
         return "missing packed reference row"
     issue = _check_topology(current, reference)
-    if issue:
-        return issue
+    issues = [issue] if issue else []
+    old_cache, new_cache = _expert_io(reference, True), _expert_io(current, True)
+    if old_cache != new_cache:
+        issues.append(f"unmatched expert cache slots ({old_cache} -> {new_cache})")
     old, new = _packed_row(reference), _packed_row(current)
     before, after = _read_measured_row(reference), _read_measured_row(current)
     if not before["model"] or before["model"] != after["model"]:
@@ -420,11 +442,11 @@ def _check_packed_speed(current, reference):
     if new[2] < old[2]:
         a, b = before["decode"], after["decode"]
         if not (a and b and 0 < float(a) < float(b) < float("inf")):
-            return f"packed {old[2]} -> {new[2]} MiB without faster decode ({a} -> {b})"
+            issues.append(f"packed {old[2]} -> {new[2]} MiB without faster decode ({a} -> {b})")
         a, b = before["long_decode"], after["long_decode"]
         if a is not None and not (b and 0 < float(a) < float(b) < float("inf")):
-            return f"packed {old[2]} -> {new[2]} MiB without faster long decode ({a} -> {b})"
-    return None
+            issues.append(f"packed {old[2]} -> {new[2]} MiB without faster long decode ({a} -> {b})")
+    return "; ".join(issues) or None
 
 
 def audit_pass_rows(

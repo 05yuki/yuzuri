@@ -285,7 +285,9 @@ def io_threads(env: dict, checkpoint: str, cache_dir: str, nodes) -> str:
         ("KT_MXFP4_CACHE_READERS", "1024", mxc),
         ("KT_GGUF_STREAM_READERS", "2048", nvme),
     ):
-        if on and var not in env and kib in pieces:
+        if on and var in env:
+            said.append(f"{var}={env[var]} (configured)")
+        elif on and kib in pieces:
             env[var] = str(pieces[kib]["saturating_threads"])
             said.append(f"{var}={env[var]} ({pieces[kib]['best_gb_per_s']:.1f} GB/s at {kib} KiB)")
     if "KT_IO_CPUS" not in env:

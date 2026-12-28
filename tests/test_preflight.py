@@ -191,10 +191,19 @@ class TestPreflightGates(unittest.TestCase):
             self.assertTrue(audit["_fatal_server_error"](root))
         check = audit["_check_packed_speed"]
         row = dict(model="sample", pool=1, errors=0, up=True, decode=10, long_decode=8)
-        with patch.dict(check.__globals__, _check_topology=lambda *_: None,
+        with patch.dict(check.__globals__, _expert_io=lambda *_: [], _check_topology=lambda *_: None,
                         _packed_row=lambda d: (1, 3, d),
                         _read_measured_row=lambda d: row if d == 2 else dict(row, decode=11)):
             self.assertIn("long decode", check(1, 2))
+
+    def test_pf6_expert_readers(self):
+        import runpy
+        audit = runpy.run_path(os.path.join(ROOT, "tools", "audit_results.py"))
+        with tempfile.TemporaryDirectory() as old, tempfile.TemporaryDirectory() as new:
+            for path, count in ((old, 8), (new, 4)):
+                with open(os.path.join(path, "serve.txt"), "w") as f:
+                    f.write(f"test tp 1: threads 8 on nodes [0]\nKT_MXFP4_CACHE_READERS={count}")
+            self.assertIn("readers", audit["_check_topology"](new, old))
 
     def test_pf6_packed_plan_must_match_reference_topology(self):
         import runpy
