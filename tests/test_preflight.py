@@ -161,6 +161,10 @@ class TestPreflightGates(unittest.TestCase):
             self.assertEqual(len([x for x in bad_nvfp4 if x.level == "FAIL"]), 1)
             self.assertIn("1/0 -> NaN", bad_nvfp4[0].message)
 
+    def test_pf5_sparse_prefix(self):
+        kv = types.SimpleNamespace(_prefix_spots=lambda *args: {})
+        self.assertEqual(self.pf._pf5_prefix_spots(kv)[0].level, "FAIL")
+
     def test_pf6_shutdown_and_long_decode(self):
         import runpy
         from unittest.mock import patch

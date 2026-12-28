@@ -2958,7 +2958,7 @@ def tick(runner) -> None:
         # (after a window the lend stood through, the slots that stand are not asked for again)
         short = sum(_cost(L, L.x) for L in LAYERS) - have + (SPARE_FLOOR_MB << 20) - kt_kv_vmm.card_free(index)
         if short > 0:
-            kt_kv_vmm.host_yield(index, short, why="the hot slots", held_too=False)
+            kt_kv_vmm.host_yield(index, short, why="the hot slots", held_too=False, reclaim_idle=regrow)
     if SPARE_FLOOR_MB >= 0 and not more:
         torch.cuda.empty_cache()
         spare_now = kt_kv_vmm.card_free(dev.index if dev.index is not None else torch.cuda.current_device()) \

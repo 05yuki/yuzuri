@@ -1211,7 +1211,47 @@ def _rows_in_use(t) -> int:
     return min(i["rows"], keep)
 
 
-def host_yield(device: int, need: int, why: str = "the weights", held_too: bool = True) -> int:
+def _prefix_spots(rows, row_bytes, chunk, live, generation, *, outer=1, block=0):
+    """Describe a non-contiguous prefix without moving any live data."""
+    prefix = set()
+    for o in range(outer):
+        start = o * block
+        prefix.update(range(start // chunk, (start + rows * row_bytes + chunk - 1) // chunk))
+    if prefix <= live:
+        return {}
+    return {k: generation if k in live else generation - 1 for k in prefix}
+
+
+def _split_idle_prefix(ts, locs):
+    # A high active page can pin a whole prefix of unrelated cached prompts.
+    # Represent the same mappings as spots before the usual eviction pass.
+    released = 0
+    for t in ts:
+        info = _info(t)
+        if not info["dev"] or not _spot_able(t):
+            continue
+        c = chunk_of(t)
+        if info["row"] > c:
+            continue
+        # A chunk can span two blocks. Protect both ends of every row
+        # including rows past dev that share a chunk with the next block.
+        rows = locs // _tokens_a_row(t)
+        offsets = rows[(rows >= 0) & (rows < info["rows"])] * info["row"]
+        live = set()
+        for o in range(info["outer"]):
+            start = offsets + o * info["block"]
+            live.update(torch.unique(start // c).tolist())
+            live.update(torch.unique((start + info["row"] - 1) // c).tolist())
+        spots = _prefix_spots(info["dev"], info["row"], c, live, SPOT_GEN[0],
+                              outer=info["outer"], block=info["block"])
+        if spots:
+            SPOTS.setdefault(t.data_ptr(), {}).update(spots)
+            info["dev"] = 0
+            released += len(spots.keys() - live) * c
+    return released
+
+
+def host_yield(device: int, need: int, why: str = "the weights", held_too: bool = True, *, reclaim_idle=False) -> int:
     """The card's rows go back to host memory until need bytes are free: first those above what any request holds,
     then, if that is not enough, the rows the requests hold (the copy keeps their contents and the GPU reads them in
     host memory, as it reads every row past the card's share; a 58K prompt in a 64K pool held every card
@@ -1236,6 +1276,16 @@ def host_yield(device: int, need: int, why: str = "the weights", held_too: bool 
     # 131K prompt's decode sent its 1.91 GiB of card rows to host memory, its spots of the window before with
     # them: decode after the prompt 40 -> 14 tok/s (Gemma 4 26B, 11-13)
     locs = None if held_too else _flight_locs()
+
+    if reclaim_idle and not held_too and locs is not None and locs.numel() and any(SPOTS.values()):
+        future = _next_locs(1)
+        if future is not None:
+            locs = torch.cat((locs, future.to(locs.device)))
+            idle = _split_idle_prefix(ts, locs)
+            print(f"[kt-host-kv] cuda:{device}: sparse prefix, {idle >> 20} MiB reclaimable, "
+                  f"{future.numel()} future positions protected", flush=True)
+        else:
+            print(f"[kt-host-kv] cuda:{device}: keeping prefix, future positions unknown", flush=True)
 
     def read(t):
         if locs is None or not locs.numel():
@@ -1294,7 +1344,7 @@ def host_yield(device: int, need: int, why: str = "the weights", held_too: bool 
             break
     if got < need:
         # held_too=False (hot lend): evict only dead spots not read by any request in flight
-        got += _spots_out(device, keep=None if held_too else _flight_locs())
+        got += _spots_out(device, keep=locs)
     torch.cuda.synchronize(device)
     if not got and not held_too:
         return 0

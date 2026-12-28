@@ -756,6 +756,14 @@ def _pf5_check_ex_storage(ex):
     return []
 
 
+def _pf5_prefix_spots(kv):
+    if (kv._prefix_spots(13, 2, 8, {0, 3}, 9) != {0: 9, 1: 8, 2: 8, 3: 9}
+            or kv._prefix_spots(8, 2, 8, set(), 9) != {0: 8, 1: 8}
+            or kv._prefix_spots(8, 2, 8, {0, 1}, 9)):
+        return [Finding("PF-5", "FAIL", "sparse KV prefix lost a live chunk or pinned idle pages")]
+    return []
+
+
 def pf5_gpu_vmm_qsa_p12_smoke(cpu_only: bool = False) -> list[Finding]:
     """[PF-5] Verify VMM stream-sync invariants, LIFO req_generation, QSA host-KV hook, and optional GPU VMM smoke."""
     findings: list[Finding] = []
@@ -843,6 +851,7 @@ def pf5_gpu_vmm_qsa_p12_smoke(cpu_only: bool = False) -> list[Finding]:
         dev = torch.cuda.current_device()
         torch.cuda.set_device(dev)
         _ = torch.zeros(1, device=dev)  # initialize CUDA primary context before libkv_vmm Driver API calls
+        findings.extend(_pf5_prefix_spots(kv))
         old_host = kv.HOST
         try:
             kv.HOST = {"rows": {257}, "rows_of_pool": 257, "full": 256 * 256}

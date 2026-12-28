@@ -76,6 +76,39 @@ def _load_vmm():
 
 
 class WindowRowsBorrowTests(unittest.TestCase):
+    def test_sparse_prefix_keeps_partial_tail_and_existing_spots(self):
+        mod, _ = _load_vmm()
+        t = _FakeTensor(ptr=1234, dev_idx=0)
+        mod.HOST_INFO = {1234: dict(dev=13, outer=1, row=2, rows=32, block=64)}
+        mod.SPOTS = {1234: {5: 1}}
+        mod.SPOT_GEN = [9]
+        mod._tokens_a_row = lambda t: 1
+        mod._spot_able = lambda t: True
+        mod.chunk_of = lambda t: 8
+        import numpy as np
+        mod.torch.unique = np.unique
+        mod._split_idle_prefix([t], np.array([0, 12, 30]))
+        self.assertEqual(mod.SPOTS[1234], {0: 9, 1: 8, 2: 8, 3: 9, 5: 1})
+        self.assertEqual(mod.HOST_INFO[1234]["dev"], 0)
+        mod.HOST_INFO[1234]["dev"] = 13
+        mod.SPOTS[1234] = {5: 9}
+        self.assertEqual(mod._split_idle_prefix([t], np.array([21, 22])), 32)
+        self.assertEqual(mod.SPOTS[1234], {0: 8, 1: 8, 2: 8, 3: 8, 5: 9})
+
+    def test_shared_chunk_in_adjacent_blocks(self):
+        mod, _ = _load_vmm()
+        t = _FakeTensor(ptr=1234, dev_idx=0)
+        mod.HOST_INFO = {1234: dict(dev=4, outer=2, row=3, rows=10, block=30)}
+        mod.SPOTS = {}
+        mod.SPOT_GEN = [9]
+        mod._tokens_a_row = lambda t: 1
+        mod._spot_able = lambda t: True
+        mod.chunk_of = lambda t: 8
+        import numpy as np
+        mod.torch.unique = np.unique
+        self.assertEqual(mod._split_idle_prefix([t], np.array([9, 2])), 8)
+        self.assertEqual(mod.SPOTS[1234], {0: 9, 1: 9, 3: 9, 4: 9, 5: 8})
+
     def _run_rows_now(self, *, cost_mib, avail_mib, own_mib, hot_stays, standing_mib, dec_free_mib, margin_mib=128):
         mod, fake_torch = _load_vmm()
         t = _FakeTensor(ptr=1234, dev_idx=0)
