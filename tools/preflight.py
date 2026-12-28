@@ -776,6 +776,8 @@ def _pf5_hot_preview(policy):
     forecast = policy.preview_scores(old, recent, 1, 1)
     if old.tolist() != [1., 0.] or policy.regrow_order(forecast, 0, 1, [0])[-1:] != [1]:
         return [Finding("PF-5", "FAIL", "route preview modified history or restored a stale expert")]
+    if [policy.preview_steps(8, n, 2) for n in range(3)] != [0, 0, 7]:
+        return [Finding("PF-5", "FAIL", "route preview lacks unanimous TP readiness")]
     return []
 
 

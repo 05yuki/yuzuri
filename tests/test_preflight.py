@@ -173,6 +173,11 @@ class TestPreflightGates(unittest.TestCase):
         stale = types.SimpleNamespace(preview_scores=lambda old, *_: old, regrow_order=lambda *args: args[-1])
         self.assertEqual(self.pf._pf5_hot_preview(stale)[0].level, "FAIL")
 
+    def test_pf5_partial_preview(self):
+        partial = types.SimpleNamespace(preview_scores=lambda old, recent, *_: recent,
+                                        regrow_order=lambda *_: [1], preview_steps=lambda p, n, w: p-1 if n else 0)
+        self.assertEqual(self.pf._pf5_hot_preview(partial)[0].level, "FAIL")
+
     def test_pf5_partial_kv_priority(self):
         kv = types.SimpleNamespace(_order_spots=lambda s, *a, **k: s)
         self.assertEqual(self.pf._pf5_prefix_spots(kv)[0].level, "FAIL")

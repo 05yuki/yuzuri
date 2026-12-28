@@ -23,6 +23,12 @@ class HotPolicyTests(unittest.TestCase):
                     return [min(v[0], max(0, pair[1-i]))]
                 self.assertEqual(policy.lend_min_bytes(8, spare, reduce_min), expected)
 
+    def test_preview_requires_every_rank(self):
+        for world in (1, 2, 4):
+            for votes in range(world + 1):
+                self.assertEqual(policy.preview_steps(28, votes, world), 27 if votes == world else 0)
+            self.assertEqual(policy.preview_steps(1, world, world), 0)
+
     def test_read_only_preview_and_regrow(self):
         scores = np.array([[4., 2.]])
         seen = np.array([[0., 4.]])

@@ -2464,23 +2464,29 @@ def res_guard() -> None:
 _DRV = policy.new_driver(DYN_EVERY)
 
 
-def _drv_settle(period: int) -> None:
+def _drv_settle(period: int) -> int:
     """The bar and the next period from the measures, where they stand on every rank. The ranks' tables must
     hold the same experts (a slot another rank lacked leaves its share of that route uncomputed) and their rounds
     fall on the same forward, so the values are the ranks' mean, as whole numbers."""
     D = _DRV
     ok, P, T, bar = policy.proposal(D, LAYERS, DYN.get("res"), DYN_HALF_LIFE, _EVERY_ENV)
     world = _world()
+    # TP replicates routed IDs, but the async D2H event can be ready on
+    # just one GPU. Include readiness in the existing period vote.
+    elapsed = DYN.pop("preview_steps", 0)
+    votes = int(elapsed > 0 and elapsed == period - 1 and DYN["preview_event"].query())
     if world > 1:
-        v = _over_ranks([int(ok), P, T, bar], torch.distributed.ReduceOp.SUM)
+        v = _over_ranks([int(ok), P, T, bar, votes], torch.distributed.ReduceOp.SUM)
+        votes = v[4]
         ok, P, T, bar = v[0] == world, v[1] // world, v[2] // world, v[3] // world
     if not ok:
         D["bar"], D["T"] = None, None
         if not _EVERY_ENV:
             D["period"] = DYN_EVERY
-        return
-    D["period"], D["T"] = max(1, P), T
-    D["bar"] = None if _HYST_ENV else bar / 1e6
+    else:
+        D["period"], D["T"] = max(1, P), T
+        D["bar"] = None if _HYST_ENV else bar / 1e6
+    return policy.preview_steps(period, votes, world)
 
 
 def _drv_text() -> str:
@@ -2608,7 +2614,7 @@ def _dyn_round_impl(dev) -> None:
         _publish_ready_slots(dev, D)
         # Take a read-only snapshot one forward before selection. The full
         # window still owns score updates, hit accounting and timing.
-        if (D["since"] + 1 == D["period"] and _world() == 1 and not DYN.get("res")
+        if (D["since"] + 1 == D["period"] and not DYN.get("res")
                 and not _ep(LAYERS[0]) and not _is_gguf(LAYERS[0])):
             if "preview" not in DYN:
                 DYN["preview"] = torch.empty_like(DYN["buf"], pin_memory=True)
@@ -2681,14 +2687,13 @@ def _dyn_round_impl(dev) -> None:
     else:
         D["last_xy"] = None
     _ck("hit accounting")
-    _drv_settle(period)
+    elapsed = _drv_settle(period)
     _ck("settle over the ranks")
     budget = 0 if busy else DYN_SWAPS * period  # none while a batch is out
     active = [L for L in LAYERS if L.k] if budget else []
     cap = _AsyncGGUF.cap() if DYN_ASYNC and any(_is_gguf(L) for L in active) else 0
     scores = DYN["scores"]
-    elapsed = DYN.pop("preview_steps", 0)
-    if elapsed and DYN["preview_event"].query():
+    if elapsed:
         scores = policy.preview_scores(scores, DYN["preview"].numpy(), elapsed, DYN_HALF_LIFE)
         DYN["previews"] = DYN.get("previews", 0) + 1
     swaps, moved = policy.select_swaps(

@@ -208,6 +208,11 @@ def select_swaps(D, Ls, S, budget, *, resident, hysteresis, cap):
     return swaps, moved
 
 
+def preview_steps(period, votes, world):
+    """All TP ranks must select from the same completed snapshot or all skip it."""
+    return period - 1 if period > 1 and votes == world else 0
+
+
 def preview_scores(scores, counts, elapsed, half_life):
     """Estimate current scores without committing a partial window twice."""
     return scores * (0.5 ** (elapsed / half_life)) + counts
