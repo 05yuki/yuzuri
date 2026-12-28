@@ -375,9 +375,32 @@ def _packed_row(directory):
     return None
 
 
+def _topology(directory):
+    path = os.path.join(directory, "serve.txt")
+    if not os.path.isfile(path):
+        return None
+    with open(path, encoding="utf-8", errors="replace") as log:
+        for line in log:
+            match = re.search(r"\btp (\d+):.*?threads (\d+) on nodes (\[[\d, ]+\])", line)
+            if match:
+                return int(match[1]), int(match[2]), tuple(map(int, match[3][1:-1].split(",")))
+    return None
+
+
+def _check_topology(current, reference):
+    old = _topology(reference) if reference else None
+    new = _topology(current)
+    if not old or old != new:
+        return f"missing or unmatched TP, threads, NUMA nodes ({old} -> {new})"
+    return None
+
+
 def _check_packed_speed(current, reference):
     if not reference:
         return "missing packed reference row"
+    issue = _check_topology(current, reference)
+    if issue:
+        return issue
     old, new = _packed_row(reference), _packed_row(current)
     before, after = _read_measured_row(reference), _read_measured_row(current)
     if not before["model"] or before["model"] != after["model"]:
@@ -490,6 +513,7 @@ def audit_plan_dry_runs(
     plan_dir: str,
     row_map: dict[str, str] | None = None,
     allow_partial: bool = True,
+    reference_dir: str | None = None,
 ) -> list[RowAudit]:
     """2-second pre-launch dry-run plan audit: check plan.json / serve.txt KV Pool, TP, and stop==None."""
     row_map = row_map or {}
@@ -506,6 +530,11 @@ def audit_plan_dry_runs(
                 audits.append(RowAudit(b.slug, b.label, "MISSING", "dry-run plan not found", []))
                 continue
 
+        if reference_dir:
+            issue = _check_topology(rdir, _resolve_row_dir(reference_dir, b.slug, row_map))
+            if issue:
+                audits.append(RowAudit(b.slug, b.label, "FAIL", issue, []))
+                continue
         plan_obj: dict[str, Any] = {}
         if os.path.isfile(rdir) and rdir.endswith(".json"):
             with open(rdir, encoding="utf-8") as f:
@@ -628,7 +657,8 @@ def main(argv: list[str] | None = None) -> int:
     allow_partial = bool(args.allow_partial and not args.require_all_rows)
     audits: list[RowAudit] = []
     if args.plan_dir:
-        audits.extend(audit_plan_dry_runs(baselines, args.plan_dir, row_map=row_map, allow_partial=allow_partial))
+        audits.extend(audit_plan_dry_runs(baselines, args.plan_dir, row_map=row_map, allow_partial=allow_partial,
+                                         reference_dir=args.reference_dir))
     if args.pass_dir:
         audits.extend(
             audit_pass_rows(

@@ -161,6 +161,20 @@ class TestPreflightGates(unittest.TestCase):
             self.assertEqual(len([x for x in bad_nvfp4 if x.level == "FAIL"]), 1)
             self.assertIn("1/0 -> NaN", bad_nvfp4[0].message)
 
+    def test_pf6_packed_plan_must_match_reference_topology(self):
+        import runpy
+        audit = runpy.run_path(os.path.join(ROOT, "tools", "audit_results.py"))
+        with tempfile.TemporaryDirectory() as root:
+            for name, nodes in (("old", "[0]"), ("new", "[1]")):
+                os.makedirs(os.path.join(root, name, "sample"))
+                with open(os.path.join(root, name, "sample", "serve.txt"), "w") as f:
+                    f.write(f"test tp 1: threads 8 on nodes {nodes}, context 256")
+            row = types.SimpleNamespace(slug="sample", label="sample")
+            result = audit["audit_plan_dry_runs"]([row], os.path.join(root, "new"),
+                                                  reference_dir=os.path.join(root, "old"))
+            self.assertEqual(result[0].state, "FAIL")
+            self.assertIn("NUMA", result[0].reason)
+
     def test_pf6_realpath_detects_symlinked_rotational_hdd_and_split_devices(self):
         with tempfile.TemporaryDirectory() as nvme_dir, tempfile.TemporaryDirectory() as hdd_dir, tempfile.TemporaryDirectory() as link_ckpt:
             s1 = os.path.join(nvme_dir, "shard1.safetensors")
