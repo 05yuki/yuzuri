@@ -161,6 +161,10 @@ class TestPreflightGates(unittest.TestCase):
             self.assertEqual(len([x for x in bad_nvfp4 if x.level == "FAIL"]), 1)
             self.assertIn("1/0 -> NaN", bad_nvfp4[0].message)
 
+    def test_pf5_dense_escapes(self):
+        runtime = types.SimpleNamespace(pack_linear_bf16_gpu=lambda w, only_if_smaller: w)
+        self.assertEqual(self.pf._pf5_dense_escapes(runtime, object())[0].level, "FAIL")
+
     def test_pf5_lend_agreement(self):
         local = types.SimpleNamespace(lend_min_bytes=lambda floor, spare, _: max(1, floor - spare))
         self.assertEqual(self.pf._pf5_lend_agreement(local)[0].level, "FAIL")

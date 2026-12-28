@@ -8,6 +8,19 @@ from yuzuri.hooks import lora_kt
 from yuzuri.tree.srt.layers.quantization import p12_runtime as rt
 
 
+def test_dense_escapes():
+    from yuzuri.hooks import p12_linear
+    layer = torch.nn.Linear(512, 256, bias=False, device="cuda", dtype=torch.bfloat16)
+    bits = torch.arange(1, 65, device="cuda", dtype=torch.int16).mul_(128).repeat(256, 8)
+    w = layer.weight.data
+    w.copy_(bits.view(torch.bfloat16))
+    assert not p12_linear._pack_and_register_p12(layer, w, only_if_smaller=True)
+    assert not hasattr(layer, "_p12_packed") and torch.equal(w.view(torch.int16), bits)
+    w.fill_(1)
+    assert p12_linear._pack_and_register_p12(layer, w, only_if_smaller=True)
+    assert layer._p12_packed
+
+
 def test_tiles():
     for cols in (1040, 1024):
         _check_tiles(cols)
@@ -78,6 +91,7 @@ def test_lora():
 
 
 if __name__ == "__main__":
+    test_dense_escapes()
     test_tiles()
     test_decode_graph()
     test_lora()

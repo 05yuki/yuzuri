@@ -155,6 +155,9 @@ def _maybe_log_stats() -> None:
             f"{b0:.1f} MiB bf16 -> {b1:.1f} MiB p12 (saved {b0 - b1:.1f} MiB, esc {ep:.4f}%)",
             flush=True,
         )
+        if _STATS.get("raw_count"):
+            print(f"[yuzuri] included {_STATS['raw_count']} uncompressed weights "
+                  f"({_STATS['raw_bytes'] / 2**20:.1f} MiB): planes plus CSR would not save bytes", flush=True)
         for held, (n, nb) in _STATS.get("kept", {}).items():
             if n > 0:
                 print(
@@ -247,7 +250,8 @@ def _install(m):
             _STATS["kept"][held][1] += rows * cols * 2
             return
 
-        _pack_and_register_p12(layer, w.data)
+        if not _pack_and_register_p12(layer, w.data, only_if_smaller=True):
+            return
         w.data = torch.empty((0,), dtype=w.dtype, device=w.device)
         torch.cuda.empty_cache()
 
@@ -317,14 +321,23 @@ def _install(m):
     wrap(cls, "apply", ["self", "layer", "x", "bias"], _make_apply)
 
 
-def _pack_and_register_p12(mod, w_src, *, flat_ex=False, prefix: str = "p12_", attr_prefix: str = "_p12_"):
+def _pack_and_register_p12(mod, w_src, *, only_if_smaller=False, flat_ex=False, prefix: str = "p12_", attr_prefix: str = "_p12_"):
     import torch.nn as nn
     from yuzuri.tree.srt.layers.quantization import p12_runtime
 
     rows, cols = w_src.shape
-    sm, ex, rowptr, ecol, ev, base, n_esc = p12_runtime.pack_linear_bf16_gpu(
-        w_src, free_src_on_tight_vram=True, flat_ex=flat_ex
+    packed = p12_runtime.pack_linear_bf16_gpu(
+        w_src, free_src_on_tight_vram=True, flat_ex=flat_ex, only_if_smaller=only_if_smaller
     )
+    if packed is None:
+        # Keep the matched audit denominator and charge the full retained bytes.
+        _STATS["layers"] += 1
+        _STATS["bf16_bytes"] += w_src.nbytes
+        _STATS["p12_bytes"] += w_src.nbytes
+        _STATS["raw_count"] = _STATS.get("raw_count", 0) + 1
+        _STATS["raw_bytes"] = _STATS.get("raw_bytes", 0) + w_src.nbytes
+        return False
+    sm, ex, rowptr, ecol, ev, base, n_esc = packed
     mod.register_parameter(f"{prefix}sm", nn.Parameter(sm, requires_grad=False))
     mod.register_parameter(f"{prefix}ex", nn.Parameter(ex, requires_grad=False))
     mod.register_buffer(f"{prefix}rowptr", rowptr, persistent=False)
@@ -338,6 +351,7 @@ def _pack_and_register_p12(mod, w_src, *, flat_ex=False, prefix: str = "p12_", a
     _STATS["p12_bytes"] += sm.nbytes + ex.nbytes + rowptr.nbytes + ecol.nbytes + ev.nbytes
     _STATS["esc"] += n_esc
     _STATS["elems"] += rows * cols
+    return True
 
 
 def _pack_one_fused_in_proj(mod) -> bool:
@@ -494,7 +508,8 @@ def _pack_lm_head(model) -> None:
     if cols % 16 != 0 or rows * cols < 131072:
         return
 
-    _pack_and_register_p12(lm_head, w.data)
+    if not _pack_and_register_p12(lm_head, w.data, only_if_smaller=True):
+        return
     w.data = torch.empty((0,), dtype=w.dtype, device=w.device)
     torch.cuda.empty_cache()
 

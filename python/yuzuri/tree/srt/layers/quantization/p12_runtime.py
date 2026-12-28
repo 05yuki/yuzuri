@@ -262,8 +262,10 @@ def pack_linear_bf16_gpu(
     *,
     free_src_on_tight_vram: bool = False,
     flat_ex: bool = False,
-) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int, int]:
+    only_if_smaller: bool = False,
+) -> Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int, int]]:
     """Bit-exact GPU P11B packing for a 2D [N, K] BF16 weight matrix (-0.0 -> +0.0).
+    With only_if_smaller, return None with the source intact if CSR and planes do not save space.
     Packs in chunks of rows. A chunk's temporaries (int32 and bool planes of the chunk, _PACK_TMP_BYTES an element
     at the peak) take at most half of what the card has free after the planes are made, whatever the width.
     When `free_src_on_tight_vram=True` and VRAM cannot hold both the BF16 source and the P11B planes simultaneously,
@@ -273,6 +275,7 @@ def pack_linear_bf16_gpu(
     assert cols % 2 == 0, f"cols must be even, got {cols}"
     dev = w_2d.device
     w_src = w_2d
+    storage_bytes = w_2d.untyped_storage().nbytes()
     # Each pair holds 96 words, 4 metadata words and at most 64 masks.
     pairs = (rows * cols + 1023) // 1024
     plane_bytes = rows * cols + 8 + pairs * (400 + 64 * 2) + (2 * pairs + 1) * 4
@@ -311,11 +314,21 @@ def pack_linear_bf16_gpu(
 
     # Pass 2: pack sm, ex, and CSR escapes chunk by chunk
     # the planes stay: they get segments of their own, not the cached blocks of the first pass's temporaries
+    if only_if_smaller:
+        # The histogram omits signed zero, exactly as the CSR writer does.
+        escapes = int((h.sum() - h[lut].sum()).item())
     del h
     torch.cuda.empty_cache()
     sm = torch.empty((rows, cols), dtype=torch.uint8, device=dev)
     ex = _split_ex(w_src, inv, dev, chunk_rows * cols,
                    native=not flat_ex and cols % 1024 == 0)
+    if only_if_smaller and sm.nbytes + ex.nbytes + 4 * (rows + 1) + 8 * escapes >= w_2d.nbytes:
+        del sm, ex, inv, lut
+        if w_src is not w_2d:
+            torch.cuda.empty_cache()
+            w_2d.untyped_storage().resize_(storage_bytes)
+            w_2d.detach().copy_(w_src)
+        return None
     row_counts = torch.zeros(rows, dtype=torch.int32, device=dev)
     ecol_parts = []
     ev_parts = []

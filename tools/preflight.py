@@ -756,6 +756,12 @@ def _pf5_check_ex_storage(ex):
     return []
 
 
+def _pf5_dense_escapes(runtime, weight):
+    if runtime.pack_linear_bf16_gpu(weight, only_if_smaller=True) is not None:
+        return [Finding("PF-5", "FAIL", "P11B retained a representation larger than BF16")]
+    return []
+
+
 def _pf5_lend_agreement(policy):
     minima = [policy.lend_min_bytes(8, spare, lambda v: [min(v[0], 3)]) for spare in (3, 9)]
     if minima != [5, 5]:
@@ -906,6 +912,8 @@ def pf5_gpu_vmm_qsa_p12_smoke(cpu_only: bool = False) -> list[Finding]:
         from yuzuri.tree.srt.layers.quantization import p12_runtime
 
         if p12_runtime.switched_on():
+            wide = torch.arange(1, 65, device=torch.cuda.current_device(), dtype=torch.int16).mul_(128).view(torch.bfloat16).repeat(64, 1)
+            findings.extend(_pf5_dense_escapes(p12_runtime, wide))
             for cols in _pf5_probe_widths():
                 x = torch.randn((64, cols), dtype=torch.bfloat16, device=torch.cuda.current_device())
                 packed = p12_runtime.pack_linear_bf16_gpu(x, chunk_rows=17)
