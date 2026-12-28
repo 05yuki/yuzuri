@@ -12,6 +12,16 @@ serve = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(serve)
 
 
+class CacheReadTests(unittest.TestCase):
+    def test_partial_wave_and_failed_samples(self):
+        pieces = {"128": {"curve": [dict(threads=2, read_ms=1, gb_per_s=1)]},
+                  "512": {"curve": [dict(threads=1, read_ms=1.5, gb_per_s=2),
+                                    dict(threads=4, read_ms=0, gb_per_s=0)]}}
+        self.assertEqual(serve._cache_reads(pieces, 256 * 1024), (1, 2, 128))
+        self.assertEqual(serve._cache_reads(pieces, 256 * 1024 + 1), (1.5, 1, 512))
+        self.assertIsNone(serve._cache_reads(pieces, 0))
+
+
 class ServeRedactTests(unittest.TestCase):
     def test_redact_cmd_masks_api_keys(self):
         cmd = [

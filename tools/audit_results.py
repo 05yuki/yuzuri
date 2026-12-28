@@ -408,7 +408,10 @@ def _expert_io(directory, live=False):
                     if match:
                         values.add((match[1], int(match[2]), float(match[3])))
                 else:
-                    values.update(re.findall(r"\b(KT_\w+_READERS)=(\d+)", line))
+                    values.update(re.findall(r"\b(KT_\w+_READERS|KT_MXFP4_CACHE_PIECE_KIB)=(\d+)", line))
+    if any(item[0] == "KT_MXFP4_CACHE_READERS" for item in values):
+        if not any(item[0] == "KT_MXFP4_CACHE_PIECE_KIB" for item in values):
+            values.add(("KT_MXFP4_CACHE_PIECE_KIB", "1024"))  # legacy kt-kernel default
     return sorted(values)
 
 

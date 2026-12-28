@@ -250,9 +250,23 @@ def fill(items, vals):
     return out
 
 
-def io_threads(env: dict, checkpoint: str, cache_dir: str, nodes) -> str:
+def _cache_reads(pieces, expert_bytes):
+    """Estimate one cache miss in waves of parallel reads, including the last partial wave."""
+    import math
+
+    candidates = []
+    for kib, spec in pieces.items():
+        for sample in spec["curve"]:
+            readers, latency = sample["threads"], sample["read_ms"]
+            if expert_bytes > 0 and readers > 0 and latency > 0 and sample["gb_per_s"] > 0:
+                waves = math.ceil(expert_bytes / (int(kib) * 1024 * readers))
+                candidates.append((waves * latency, readers, int(kib)))
+    return min(candidates, default=None)
+
+
+def io_threads(env: dict, checkpoint: str, cache_dir: str, nodes, expert_bytes=0) -> str:
     """The drive's reader pools when a feature reads the checkpoint while serving (kt-kernel's MXFP4 expert cache,
-    the GGUF NVMe streamer): as many readers as reach 90% of the drive's best rate (tools/io-probe.py, measured once
+    the GGUF NVMe streamer). For MXFP4 misses minimize estimated single-expert latency. For streams use as many readers as reach 90% of the drive's best rate (tools/io-probe.py, measured once
     a drive and kept in cache_dir), on the second hardware threads of the serving nodes' cores (KT_IO_CPUS; none
     without SMT). Variables already set stay. Returns the line to print, '' when nothing reads the drive."""
     mxc = env.get("KT_MXFP4_EXPERT_CACHE_GIB", "0") not in ("", "0")
@@ -280,6 +294,22 @@ def io_threads(env: dict, checkpoint: str, cache_dir: str, nodes) -> str:
                         "--piece-kib", "1024,2048"], check=True)
     pieces = json.load(open(out))["pieces"]
     said = []
+    piece_var = "KT_MXFP4_CACHE_PIECE_KIB"
+    reader_var = "KT_MXFP4_CACHE_READERS"
+    if mxc and expert_bytes and piece_var not in env and reader_var not in env:
+        # Keep stream throughput calibration independent from cache miss latency.
+        latency_file = os.path.join(cache_dir, f"io-cache-v1-{key}.json")
+        if not os.path.exists(latency_file):
+            subprocess.run([sys.executable, os.path.join(here, "io-probe.py"), checkpoint, latency_file,
+                            "--piece-kib", "128,256,512,1024,2048", "--seconds", "1"], check=True)
+        with open(latency_file) as f:
+            choice = _cache_reads(json.load(f)["pieces"], expert_bytes)
+        if choice:
+            ms, readers, kib = choice
+            env[piece_var], env[reader_var] = str(kib), str(readers)
+            said.append(f"estimated {ms:.2f} ms per expert miss")
+    if mxc and piece_var in env:
+        said.append(f"{piece_var}={env[piece_var]}")
     for var, kib, on in (
         ("KT_MXFP4_STREAM_READERS", "1024", mxc),
         ("KT_MXFP4_CACHE_READERS", "1024", mxc),
@@ -945,7 +975,8 @@ def main():
             env.setdefault("KT_IQ_REPACK", "1")
         if plan.get("gguf_iq1_repack_extra_bytes") is not None:
             env.setdefault("KT_IQ_REPACK_EXTRA_BYTES", str(int(plan["gguf_iq1_repack_extra_bytes"] // max(1, tp))))
-    io_note = io_threads(env, experts_dir, a.cache_dir, [g["numa_node"] for g in ranks])
+    io_note = io_threads(env, experts_dir, a.cache_dir, [g["numa_node"] for g in ranks],
+                         plan.get("expert_slot_per_rank", 0))
     cmd = [py]
     for arg in fill(prof["command"], vals):
         cmd += arg.split(" ") if arg == vals["numa_nodes"] else [arg]  # "--numa-node 0 1": one placeholder, two values

@@ -205,6 +205,18 @@ class TestPreflightGates(unittest.TestCase):
                     f.write(f"test tp 1: threads 8 on nodes [0]\nKT_MXFP4_CACHE_READERS={count}")
             self.assertIn("readers", audit["_check_topology"](new, old))
 
+    def test_pf6_cache_piece(self):
+        import runpy
+        audit = runpy.run_path(os.path.join(ROOT, "tools", "audit_results.py"))
+        with tempfile.TemporaryDirectory() as root:
+            path = os.path.join(root, "serve.txt")
+            with open(path, "w") as f:
+                f.write("KT_MXFP4_CACHE_READERS=4")
+            legacy = audit["_expert_io"](root)
+            with open(path, "a") as f:
+                f.write(" KT_MXFP4_CACHE_PIECE_KIB=128")
+            self.assertNotEqual(legacy, audit["_expert_io"](root))
+
     def test_pf6_packed_plan_must_match_reference_topology(self):
         import runpy
         audit = runpy.run_path(os.path.join(ROOT, "tools", "audit_results.py"))
