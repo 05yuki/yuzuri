@@ -161,6 +161,21 @@ class TestPreflightGates(unittest.TestCase):
             self.assertEqual(len([x for x in bad_nvfp4 if x.level == "FAIL"]), 1)
             self.assertIn("1/0 -> NaN", bad_nvfp4[0].message)
 
+    def test_pf6_shutdown_and_long_decode(self):
+        import runpy
+        from unittest.mock import patch
+        audit = runpy.run_path(os.path.join(ROOT, "tools", "audit_results.py"))
+        with tempfile.TemporaryDirectory() as root:
+            with open(os.path.join(root, "server.log"), "w") as f:
+                f.write("shutdown\nFatal Python error: Segmentation fault\n")
+            self.assertTrue(audit["_fatal_server_error"](root))
+        check = audit["_check_packed_speed"]
+        row = dict(model="sample", pool=1, errors=0, up=True, decode=10, long_decode=8)
+        with patch.dict(check.__globals__, _check_topology=lambda *_: None,
+                        _packed_row=lambda d: (1, 3, d),
+                        _read_measured_row=lambda d: row if d == 2 else dict(row, decode=11)):
+            self.assertIn("long decode", check(1, 2))
+
     def test_pf6_packed_plan_must_match_reference_topology(self):
         import runpy
         audit = runpy.run_path(os.path.join(ROOT, "tools", "audit_results.py"))

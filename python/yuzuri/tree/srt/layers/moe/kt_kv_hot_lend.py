@@ -50,7 +50,7 @@ placement's 21 a layer catch 3-6% of the routes of code, JSON or math, 10-21):
   is copied into the slot on a side stream from kt-kernel's expert arenas (the
   zero-copy mapping the streamed prefill registered: no host copy) and enters
   the table on the next round, or between forwards for completed single-rank
-  BF16 slot loads after checking their escape stores;
+  direct slot loads after any required BF16 escape checks;
 - the decisions use only the counts, the same on every rank, and the slot counts
   are the smallest over the ranks: the CPU (rank 0's routing) skips exactly the
   routes every rank's slots take;
@@ -2453,6 +2453,7 @@ def res_guard() -> None:
         return
     dev = LAYERS[0].slots[LAYERS[0].names[0][1]].device
     DYN["pending"] = None
+    DYN.pop("direct_swaps", None)
     rtbl = STATE["rtbl"]
     rtbl.fill_(-1)
     for L in LAYERS:
@@ -2566,15 +2567,16 @@ def _publish_pending(dev):
             if table is not None:  # (no resident rows' table without KT_KV_HOT_DYNAMIC_RESIDENT)
                 table[t[:, 0], t[:, 1]] = t[:, 2]
         DYN["pending"] = None
+        DYN.pop("direct_swaps", None)
 
 
 def _publish_ready_slots(dev, driver):
-    """Between forwards, publish completed BF16 swaps on a single rank only.
+    """Between forwards, publish completed direct swaps on a single rank only.
 
     Other ranks may see a different event state. They keep the synchronized
     round boundary, as do staged and resident loads.
     """
-    swaps = DYN.get("p12_swaps")
+    swaps = DYN.get("p12_swaps") or DYN.get("direct_swaps")
     if not swaps or not DYN.get("pending") or not driver["masks"]:
         return
     if DYN.get("res") or DYN.get("pending_swaps") or _world() != 1 or _ep(swaps[0][0]):
@@ -2720,6 +2722,8 @@ def _dyn_round_impl(dev) -> None:
         DYN["pending"] = _pending(swaps, dev)
         if any(getattr(L, "p12_hot", False) for L, _, _, _, _ in swaps):
             DYN["p12_swaps"] = swaps
+        elif not any(_is_gguf(L) for L, *_ in swaps):
+            DYN["direct_swaps"] = swaps
         DYN["swaps"] += len(swaps)
         t_load = time.perf_counter() - t_load
         policy.ema(D, "b", t_load / len(swaps), period, DYN_HALF_LIFE)
@@ -2775,6 +2779,7 @@ def rows_home(why: str) -> None:
     dev = LAYERS[0].slots[LAYERS[0].names[0][1]].device
     torch.cuda.synchronize(dev)  # a round's copies into the rows land first
     DYN["pending"] = None
+    DYN.pop("direct_swaps", None)
     moved = 0
     for L in LAYERS:
         if L.res_t is None:
@@ -3166,6 +3171,7 @@ def _dyn_settle(dev) -> None:
             if table is not None:
                 table[t[:, 0], t[:, 1]] = t[:, 2]
         DYN["pending"] = None
+        DYN.pop("direct_swaps", None)
     DYN["pending_swaps"] = None
 
 
@@ -3348,6 +3354,7 @@ def release(why: str) -> None:
         if STATE["utbl"] is not STATE["tbl"]:
             STATE["utbl"].fill_(-1)
         DYN["pending"] = None
+        DYN.pop("direct_swaps", None)
         # a batch still loading is for slots about to go; its rows land in the
         # staging pool only, and the next lend fills the slots from each layer's held list
         if DYN.get("prep") is not None:

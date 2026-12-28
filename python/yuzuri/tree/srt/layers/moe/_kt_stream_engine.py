@@ -77,6 +77,16 @@ def alloc_graph_inputs(tokens, hidden, topk, device, *, per_chunk=True, extra=No
     return gin
 
 
+def _release_stream_graphs(ref):
+    # Destroy graph executables before interpreter module teardown, while
+    # the CUDA runtime and the streamer's allocations are still live.
+    owner = ref()
+    if owner is not None and owner._graphs:
+        import torch
+        torch.cuda.synchronize(owner.device)
+        owner._graphs.clear()
+
+
 def init_cutlass_runner(owner, layer, *, require_swiglu=False):
     import torch
     from flashinfer.fused_moe import cutlass_fused_moe
@@ -94,7 +104,9 @@ def init_cutlass_runner(owner, layer, *, require_swiglu=False):
     owner._use_fused_finalize = envs.SGLANG_FLASHINFER_MOE_FUSED_FINALIZE.get()
     owner._workspace = None
     owner._workspace_tokens = 0
+    import atexit, weakref
     owner._graphs = {}
+    atexit.register(_release_stream_graphs, weakref.ref(owner))
     owner._graph_use = {}
     owner._gin = {}
     owner._gin_base = {}

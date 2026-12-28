@@ -172,7 +172,7 @@ The feature name `p12-bf16`, parameter names and environment switches remain com
   stream, allowing ~1/3 more BF16 experts to fit in the same lent VRAM. Decode runs the CUDA-graph-safe fused 2-kernel
   MoE GEMV (`p12_moe_hot_fwd_bf16`: `w13` + SwiGLU/GeGLU then `w2` + top-k weighted reduction).
   With one rank and no resident swaps or EP, decode checks the side-stream event between forwards. Completed
-  BF16 swaps can enter the table after escape checks, before the next selection round. A snapshot of route
+  direct slot copies can enter the table before the next selection round. BF16 escape checks still run first. A snapshot of route
   counts excludes earlier CPU routes from GPU hits. Multi-rank updates still use synchronized rounds.
 - **Unified `P12B` CPU expert arenas & streamed prefill** (`kt_stream_prefill_bf16.py`, `kt_kv_hot_lend.py`, `csrc/p12_hot_arena.cu`): when `KT_BF16_P12_ARENA=1` (set in `FORMAT_ENV["BF16"]` by `tools/auto_profile.py`), kt-kernel packs each CPU expert matrix into a 64-byte `P12B` header (`sm`, 32-elem SIMD `ex`, inline escapes) inside its `memfd` arenas (~0.76× host RAM, zero duplicate host cache). Both AVX2 CPU decode and zero-copy GPU DMA (`p12_unpack_arena_mat_bf16`, CUDA-Graph-safe) read the same arena directly; rare experts exceeding the inline escape cap (`HAS_EXTRA_ESC`) are patched bit-exact on GPU via sparse `(idx, val)` diffs (~156–380 KB VRAM).
 - **Standalone GPU BF16 MoE** (`hooks/p12_moe.py`): packs 3D GPU BF16 MoE weights when not managed by `hot-lend`.

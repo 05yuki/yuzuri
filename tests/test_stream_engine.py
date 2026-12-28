@@ -10,6 +10,15 @@ from yuzuri.tree.srt.layers.moe import _kt_stream_engine as engine
 
 
 class EngineTests(unittest.TestCase):
+    def test_exit_releases_live_graphs_once(self):
+        owner = NS(device=1, _graphs={1: object()})
+        with patch.object(torch.cuda, "synchronize") as sync:
+            engine._release_stream_graphs(lambda: None)
+            engine._release_stream_graphs(lambda: owner)
+            engine._release_stream_graphs(lambda: owner)
+            sync.assert_called_once_with(1)
+        self.assertFalse(owner._graphs)
+
     def test_prefetched_and_short_groups(self):
         for depth in (2, 3, 5):
             for last in range(3, 26):

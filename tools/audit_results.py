@@ -363,6 +363,14 @@ def _compare_rate(
     return CellDiff(metric, f"{base_val:.1f}", f"{meas_val:.1f}", f"{pct:+.1f}%", st)
 
 
+def _fatal_server_error(directory):
+    path = os.path.join(directory, "server.log")
+    if not os.path.isfile(path):
+        return False
+    with open(path, "rb") as log:
+        return any(b"Fatal Python error:" in line or b"Segfault encountered" in line for line in log)
+
+
 def _packed_row(directory):
     path = os.path.join(directory, "server.log")
     if not os.path.isfile(path):
@@ -413,6 +421,9 @@ def _check_packed_speed(current, reference):
         a, b = before["decode"], after["decode"]
         if not (a and b and 0 < float(a) < float(b) < float("inf")):
             return f"packed {old[2]} -> {new[2]} MiB without faster decode ({a} -> {b})"
+        a, b = before["long_decode"], after["long_decode"]
+        if a is not None and not (b and 0 < float(a) < float(b) < float("inf")):
+            return f"packed {old[2]} -> {new[2]} MiB without faster long decode ({a} -> {b})"
     return None
 
 
@@ -448,6 +459,8 @@ def audit_pass_rows(
             issue = _check_packed_speed(rdir, _resolve_row_dir(reference_dir, b.slug, row_map))
             if issue:
                 reasons.append(issue)
+        if _fatal_server_error(rdir):
+            reasons.append("fatal server error including shutdown")
         if m["errors"] is not None and m["errors"] > 0:
             reasons.append(f"{m['errors']} server log error(s)")
         if m["first_ok"] is False:

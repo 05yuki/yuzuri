@@ -114,6 +114,15 @@ class TestHotLendRankAgreement(unittest.TestCase):
         hot._publish_pending.assert_called_once()
         self.assertEqual(driver["masks"][0][:2], ("initial", [(0, 7)]))
         self.assertEqual(hot.DYN["saved_steps"], 6)
+        hot.DYN["direct_swaps"] = hot.DYN.pop("p12_swaps")
+        driver["masks"] = ["next"]
+        hot.DYN["pending_swaps"] = [1]
+        hot._publish_ready_slots(None, driver)
+        hot._publish_pending.assert_called_once()
+        hot.DYN["pending_swaps"] = None
+        hot._publish_ready_slots(None, driver)
+        self.assertEqual(hot._publish_pending.call_count, 2)
+        self.assertEqual(driver["masks"][0][:2], ("next", [(0, 7)]))
 
     def test_plan_finishes_current_pass_when_a_layer_is_blocked(self):
         hot = _load_hot()

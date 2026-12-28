@@ -24,18 +24,22 @@ def _load_audit():
 class TestAuditResults(unittest.TestCase):
     def test_packed_speed(self):
         with tempfile.TemporaryDirectory() as old, tempfile.TemporaryDirectory() as new:
-            def row(path, size, speed):
+            def row(path, size, speed, long=None):
                 with open(os.path.join(path, "serve.txt"), "w") as f:
                     f.write("test tp 1: hot 0, threads 8 on nodes [1], context 128")
                 with open(os.path.join(path, "server.log"), "w") as f:
                     f.write(f"p12-linear: 3 layers, 30 MiB bf16 -> {size} MiB p12")
                 with open(os.path.join(path, "check.json"), "w") as f:
-                    json.dump({"model": "test", "pool": 128, "rows": {"decode": speed}}, f)
+                    json.dump({"model": "test", "pool": 128, "rows": {"decode": speed, "decode at 131072": long}}, f)
             row(old, 22, 80)
             for speed in (None, 79, 80, 81):
                 row(new, 21, speed)
                 self.assertEqual(self.ar._check_packed_speed(new, old) is None, speed == 81)
 
+            row(old, 22, 80, 40)
+            for long in (None, 39, 40, 41):
+                row(new, 21, 81, long)
+                self.assertEqual(self.ar._check_packed_speed(new, old) is None, long == 41)
             with open(os.path.join(old, "serve.txt"), "w") as f:
                 f.write("test tp 1: hot 0, threads 8 on nodes [0], context 128")
             self.assertIn("NUMA", self.ar._check_packed_speed(new, old))
