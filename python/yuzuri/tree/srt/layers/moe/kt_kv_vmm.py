@@ -1613,6 +1613,7 @@ def host_in_flight(index: int, why: str, extra: int = 0, limit=None, window: boo
         if need > room:  # the first rows no request reads give way (level 5), and the spots of earlier forwards
             host_yield(index, need - room, why="rows in flight", held_too=False)
             room = room_of() if limit is None else min(room_of(), int(limit))
+        spots = _order_spots(spots, room)
         moved = _spot_place(index, spots, SPOT_GEN[0], int(loc.numel()), why, room)
         return moved
     # every tensor to its target, or with the room short to one shared token count (host_fill: a forward reads
@@ -1865,6 +1866,18 @@ def _spot_want(index: int, loc, gen: int) -> list:
         if new:
             out.append((t, new, chunk_of(t)))
     return out
+
+
+def _order_spots(spots, room, cost=None):
+    """Match host_place's bytes-per-token priority for a partial fit.
+
+    A compact index may cover every token even when only a subset of the
+    larger value tensors fits. Keep the existing order within each class.
+    """
+    if sum(len(ks) * c for _, ks, c in spots) <= room:
+        return spots
+    cost = cost or _bytes_a_token
+    return sorted(spots, key=lambda item: cost(item[0]))
 
 
 def _spot_place(index: int, spots: list, gen: int, tokens: int, why: str, room: int) -> int:

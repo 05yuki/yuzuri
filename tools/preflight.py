@@ -780,6 +780,9 @@ def _pf5_hot_preview(policy):
 
 
 def _pf5_prefix_spots(kv):
+    chunks = [(8, [0], 8), (2, [0], 8)]
+    if kv._order_spots(chunks, 8, cost=int)[0][0] != 2:
+        return [Finding("PF-5", "FAIL", "partial KV placement starved compact rows")]
     if (kv._prefix_spots(13, 2, 8, {0, 3}, 9) != {0: 9, 1: 8, 2: 8, 3: 9}
             or kv._prefix_spots(8, 2, 8, set(), 9) != {0: 8, 1: 8}
             or kv._prefix_spots(8, 2, 8, {0, 1}, 9)):

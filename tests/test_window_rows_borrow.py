@@ -95,6 +95,13 @@ class WindowRowsBorrowTests(unittest.TestCase):
         self.assertEqual(mod._split_idle_prefix([t], np.array([21, 22])), 32)
         self.assertEqual(mod.SPOTS[1234], {0: 8, 1: 8, 2: 8, 3: 8, 5: 9})
 
+    def test_partial_spots_use_token_cost_and_stable_ties(self):
+        mod, _ = _load_vmm()
+        mod._bytes_a_token = lambda t: t[0] / t[1]
+        chunks = [((16, 1), [0, 1], 8), ((32, 8), [3], 8), ((4, 1), [2], 8)]
+        self.assertIs(mod._order_spots(chunks, 32), chunks)
+        self.assertEqual(mod._order_spots(chunks, 16), [chunks[1], chunks[2], chunks[0]])
+
     def test_shared_chunk_in_adjacent_blocks(self):
         mod, _ = _load_vmm()
         t = _FakeTensor(ptr=1234, dev_idx=0)
