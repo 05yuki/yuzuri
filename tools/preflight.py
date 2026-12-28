@@ -769,6 +769,16 @@ def _pf5_lend_agreement(policy):
     return []
 
 
+def _pf5_stream_cache(engine):
+    # An earlier miss cannot reuse a slot whose DMA is still to come.
+    cached = {1, 2}.__contains__
+    choose = engine.cache_replacements
+    if (choose([0, 5, 6], range(2), [0, 1], cached)
+            or choose([0, 1, 6], range(2), [2, 0], cached) != {0: 2}):
+        return [Finding("PF-5", "FAIL", "stream cache replacement violated transfer order")]
+    return []
+
+
 def _pf5_hot_preview(policy):
     import numpy as np
     old = np.array([1., 0.])
@@ -888,6 +898,8 @@ def pf5_gpu_vmm_qsa_p12_smoke(cpu_only: bool = False) -> list[Finding]:
         torch.cuda.set_device(dev)
         _ = torch.zeros(1, device=dev)  # initialize CUDA primary context before libkv_vmm Driver API calls
         from yuzuri.tree.srt.layers.moe import _kt_hot_policy
+        from yuzuri.tree.srt.layers.moe import _kt_stream_engine
+        findings.extend(_pf5_stream_cache(_kt_stream_engine))
         findings.extend(_pf5_lend_agreement(_kt_hot_policy))
         findings.extend(_pf5_hot_preview(_kt_hot_policy))
         findings.extend(_pf5_prefix_spots(kv))

@@ -5,6 +5,36 @@ import time
 import traceback
 
 
+def cache_replacements(bounds, physical, logical, cached):
+    """Pair hot misses with colder hits already staged by the same transfer stream.
+
+    The caller fences the incoming expert's DMA before reusing the victim.
+    No replacement may change the source of a later transfer.
+    """
+    hits, misses = [], []
+    for pos, e in enumerate(physical):
+        lid = int(logical[e])
+        count = bounds[e + 1] - bounds[e]
+        (hits if cached(lid) else misses).append((count, pos, lid))
+    # Keep the highest-demand entries, breaking ties in favor of incumbents.
+    # Prefer a later eligible victim at equal frequency.
+    hits.sort(key=lambda x: (x[0], -x[1]))
+    misses.sort(key=lambda x: (-x[0], x[1]))
+    plan = {}
+    for (low, before, old), (high, after, new) in zip(hits, misses):
+        if low >= high:
+            break
+        if before < after:
+            plan[new] = old
+    return plan
+
+
+def commit_cache_reads(pending, done, promote):
+    """Called only on bounce reuse. Fence the latest transfer on this half first."""
+    done.synchronize()
+    return sum(promote(old, new, data, offsets) for old, new, data, offsets in pending)
+
+
 def block_rows(tokens, row_block):
     return min(tokens, row_block) if row_block > 0 else tokens
 

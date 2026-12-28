@@ -10,6 +10,24 @@ from yuzuri.tree.srt.layers.moe import _kt_stream_engine as engine
 
 
 class EngineTests(unittest.TestCase):
+    def test_cache_replacements(self):
+        # Physical IDs are unrelated to the checkpoint's logical cache keys.
+        ids = [2, 0, 3, 1]
+        cached = {2, 3}.__contains__
+        self.assertEqual(engine.cache_replacements([0, 0, 9, 10, 17], range(4), ids, cached), {0: 2, 1: 3})
+        self.assertFalse(engine.cache_replacements([0, 2, 4, 6, 8], range(4), ids, cached))
+        self.assertFalse(engine.cache_replacements([0, 10, 10], range(2), [0, 2], cached))
+        self.assertFalse(engine.cache_replacements([0, 0, 1], range(2), [2, 0], lambda _: False))
+
+    def test_cache_transfer_fence(self):
+        events = []
+        done = NS(synchronize=lambda: events.append("done"))
+        def promote(old, new, data, offsets):
+            events.append((old, new))
+            return old != 2
+        self.assertEqual(engine.commit_cache_reads([(1, 3, None, []), (2, 4, None, [])], done, promote), 1)
+        self.assertEqual(events, ["done", (1, 3), (2, 4)])
+
     def test_exit_releases_live_graphs_once(self):
         owner = NS(device=1, _graphs={1: object()})
         with patch.object(torch.cuda, "synchronize") as sync:

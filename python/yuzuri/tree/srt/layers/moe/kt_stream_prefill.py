@@ -961,7 +961,7 @@ class KTStreamPrefill:
             f = X["fds"][path] = os.open(path, os.O_RDONLY | os.O_DIRECT)
         return f
 
-    def _mxc_pread(self, fd: int, boff: int, foff: int, n: int) -> int:
+    def _mxc_pread(self, fd: int, boff: int, foff: int, n: int, required: int) -> int:
         mv = memoryview(self._mxc["bmm"])[boff:boff + n]
         got = 0
         while got < n:
@@ -969,6 +969,8 @@ class KTStreamPrefill:
             if r <= 0:
                 break
             got += r
+        if got < required:
+            raise OSError(f"short expert read at {foff}: {got}/{n}")
         return got
 
     def _mxc_read_start(self, half: int, miss, where):
@@ -986,7 +988,7 @@ class KTStreamPrefill:
                 hi = (off + nb + 4095) & ~4095
                 fd = self._mxc_fd(path)
                 for p in range(lo, hi, MXC_PIECE):
-                    jobs.append((fd, o + (p - lo), p, min(MXC_PIECE, hi - p)))
+                    jobs.append((fd, o + (p - lo), p, min(MXC_PIECE, hi - p), min(MXC_PIECE, off + nb - p)))
                 vs.append(X["bounce"][o + (off - lo):o + (off - lo) + nb])
                 need = max(need, o + (off - lo) + nb)
                 o += hi - lo
@@ -1044,10 +1046,24 @@ class KTStreamPrefill:
         if miss:
             # this slot's bounce half is free once the slot's last DMA is done
             if getattr(slot, "bounce_used", False):
-                slot.dma_done.synchronize()
+                pending = stats.pop(("promote", gi % 2), ())
+                if pending:
+                    moved = engine.commit_cache_reads(pending, slot.dma_done, moe.kt_cache_promote)
+                    X["promotions"] = X.get("promotions", 0) + moved
+                else:
+                    slot.dma_done.synchronize()
             views, futs = self._mxc_read_start(gi % 2, miss, where)
             for j, v in views.items():
                 srcs[j] = v
+            plan = stats.get("replacements")
+            if plan:
+                # stats is local to this layer and chunk. The final two
+                # halves expire here rather than adding a stream wait.
+                start = X["bounce"].data_ptr()
+                stats[("promote", gi % 2)] = [
+                    (plan[lid], lid, X["bmm"], [t.data_ptr() - start for t in views[j]])
+                    for j, lid in miss if lid in plan
+                ]
             slot.bounce_used = True
         stats["dma_enq"] += time.perf_counter() - t0
         return slot, n, srcs, futs
@@ -1074,7 +1090,8 @@ class KTStreamPrefill:
         if X is None:
             return ""
         return (f"expert cache: {X['hits']} experts streamed from the cache, {X['reads']} read from the drive "
-                f"({X['read_bytes'] / 1e9:.1f} GB, waited for {X['read_s']:.1f} s)")
+                f"({X['read_bytes'] / 1e9:.1f} GB, waited for {X['read_s']:.1f} s), "
+                f"{X.get('promotions', 0)} misses retained from prefill")
 
     def _stage_zc_slot(self, slot, layer_idx: int, base: int, n: int, stats):
         """Stage experts [base, base + n) of layer_idx into the given device slot."""
@@ -1262,6 +1279,11 @@ class KTStreamPrefill:
             # Already synchronized for MMQ. Keep only this layer's latest
             # physical-expert bounds until the post-window slot refill.
             self._mxc.setdefault("route_bounds", {})[layer_idx] = bl
+            wrapper = self._mxc["layers"][layer_idx]
+            if not self._use_ring and hasattr(wrapper.moe, "kt_cache_promote"):
+                stats["replacements"] = engine.cache_replacements(
+                    bl, (e for group in groups for e in group), wrapper._mxc_p2l,
+                    lambda lid: wrapper.moe.kt_cache_slot(lid) >= 0)
         lim = self.swiglu_limit_value if SWIGLU_CLAMP else None
         if self._use_ring:
             # Ring-buffered zero-copy MMQ with optional inter-layer expert prefetch.

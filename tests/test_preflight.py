@@ -169,6 +169,10 @@ class TestPreflightGates(unittest.TestCase):
         local = types.SimpleNamespace(lend_min_bytes=lambda floor, spare, _: max(1, floor - spare))
         self.assertEqual(self.pf._pf5_lend_agreement(local)[0].level, "FAIL")
 
+    def test_pf5_stream_cache(self):
+        early = types.SimpleNamespace(cache_replacements=lambda *_: {0: 1})
+        self.assertEqual(self.pf._pf5_stream_cache(early)[0].level, "FAIL")
+
     def test_pf5_stale_routes(self):
         stale = types.SimpleNamespace(preview_scores=lambda old, *_: old, regrow_order=lambda *args: args[-1])
         self.assertEqual(self.pf._pf5_hot_preview(stale)[0].level, "FAIL")
