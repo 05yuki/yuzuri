@@ -197,6 +197,7 @@ class TestHotLendRankAgreement(unittest.TestCase):
 
         with (
             mock.patch.dict(sys.modules, _sglang_stubs(fake_prefill)),
+            mock.patch.object(hot, "_world", return_value=2),
             mock.patch.object(hot, "_over_ranks", return_value=[0]),
             mock.patch.object(hot, "_dyn_round", side_effect=lambda dev: round_calls.append(dev)),
         ):

@@ -2292,6 +2292,9 @@ def _dyn_setup(dev) -> None:
         _over_ranks([order], torch.distributed.ReduceOp.MAX)[0]
     DYN["on"] = lo >= 0 and lo == hi
     if DYN["on"]:
+        if getattr(st, "_mxc", None) is not None:
+            DYN["prefill_bounds"] = st._mxc.setdefault("route_bounds", {})
+            DYN["mxc_layers"] = st._mxc["layers"]
         DYN["order"] = order
         DYN["roles"] = {M.idx: _roles(M) for M in LAYERS}
         DYN["stream"] = torch.cuda.Stream(device=dev)
@@ -2928,6 +2931,13 @@ def tick(runner) -> None:
     regrow = False
     if STATE.get("stood") and more:
         now = time.perf_counter()
+        # cnt spans requests. Snapshot before the first post-window forward,
+        # without resetting the normal dynamic policy's history or hit counters.
+        if "stood_t" not in STATE:
+            DYN.pop("regrow_start", None)
+            if (DYNAMIC and DYN["on"] and not DYN.get("res") and _world() == 1
+                    and not _ep(LAYERS[0]) and not any(_is_gguf(L) for L in LAYERS)):
+                DYN["regrow_start"] = (DYN["rounds"], STATE["cnt"].clone())
         ripe = now - STATE.setdefault("stood_t", now) >= STATE.get("fill_s", 0.0)
         regrow = bool(_over_ranks([1 if ripe else 0])[0])
         if not regrow:
@@ -2936,6 +2946,7 @@ def tick(runner) -> None:
             return
     STATE.pop("stood", None)
     STATE.pop("stood_t", None)
+    regrow_start = DYN.pop("regrow_start", None)
     STATE["owed"] = 0
     if more and not regrow and STATE.get("backlog") is not None:
         # a fresh lend's slots are still being filled: no round and no growth until they are
@@ -3072,16 +3083,30 @@ def tick(runner) -> None:
         ev0.record()
     if regrow and DYNAMIC and DYN["on"]:
         _dyn_settle(dev)
-    # If all slots were surrendered the route counters still observed the
-    # new request while regrowth was waiting. Do not refill stale rankings.
-    if (regrow and DYNAMIC and DYN["on"] and not any(base) and any(ks)
+    # While waiting for regrowth, decode can promote experts into surviving
+    # slots. Rank only the returning slots, excluding the surviving experts.
+    if (regrow and DYNAMIC and DYN["on"] and any(k > b for k, b in zip(ks, base))
             and not DYN.get("res") and _world() == 1 and not ep
             and not any(_is_gguf(L) for L in LAYERS)):
-        counts = STATE["cnt"].cpu().numpy()
-        for L, k in zip(LAYERS, ks):
-            L.back = policy.regrow_order(counts[L.idx], L.n, k, getattr(L, "back", None) or [])
+        counts = policy.regrow_counts(STATE["cnt"], DYN["rounds"], regrow_start).cpu().numpy()
+        skipped = vacant = 0
+        for L, k, b in zip(LAYERS, ks, base):
+            if k > b:
+                L.back = policy.regrow_order(counts[L.idx], L.n, k - b,
+                                             getattr(L, "back", None) or [], L.held[:b],
+                                             DYN.get("prefill_bounds", {}).get(L.layer_idx))
+                # _mxc_load on a miss waits for the drive and synchronizes
+                # the stream for bounce reuse. Leave cold experts to routing.
+                wrapper = DYN.get("mxc_layers", {}).get(L.layer_idx)
+                if wrapper is not None:
+                    L.back, misses = policy.cached_regrowth(
+                        L.back, k - b, lambda e: wrapper.moe.kt_cache_slot(wrapper._mxc_p2l[e]) >= 0)
+                    skipped += misses
+                    vacant += k - b - len(L.back)
+        if skipped:
+            _log(f"regrowth skipped {skipped} uncached candidates, {vacant} slots left for swaps")
         DYN.pop("preview_steps", None)
-        _log(f"regrowth ranked by {int(counts.sum())} observed routes")
+        _log(f"regrowth ranked by {int(counts.sum())} observed routes beside {sum(base)} held slots")
     later, spread = [], False
     for L, k, b in zip(LAYERS, ks, base):
         if regrow and DYNAMIC and DYN["on"]:
@@ -3216,6 +3241,7 @@ def settle() -> None:
         return
     dev = LAYERS[0].slots[LAYERS[0].names[0][1]].device
     _dyn_settle(dev)
+    DYN.get("prefill_bounds", {}).clear()
     torch.cuda.synchronize(dev)
 
 

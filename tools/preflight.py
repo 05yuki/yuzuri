@@ -778,6 +778,14 @@ def _pf5_hot_preview(policy):
         return [Finding("PF-5", "FAIL", "route preview modified history or restored a stale expert")]
     if [policy.preview_steps(8, n, 2) for n in range(3)] != [0, 0, 7]:
         return [Finding("PF-5", "FAIL", "route preview lacks unanimous TP readiness")]
+    if policy.regrow_order(np.array([3., 2., 1.]), 0, 1, [2, 0], [0]) != [2, 1]:
+        return [Finding("PF-5", "FAIL", "partial regrowth chose an already held expert")]
+    if policy.regrow_counts(np.array([4., 2.]), 1, (1, np.array([4., 0.]))).tolist() != [0., 2.]:
+        return [Finding("PF-5", "FAIL", "slot regrowth reused earlier request counts")]
+    if policy.regrow_order(np.array([1., 1., 0.]), 0, 1, [], [], [0, 1, 5, 99]) != [1]:
+        return [Finding("PF-5", "FAIL", "slot regrowth ignored prefill ties or lost decode priority")]
+    if policy.cached_regrowth([1, 2], 1, lambda e: e == 1) != ([1], 1):
+        return [Finding("PF-5", "FAIL", "slot regrowth schedules a blocking cache miss")]
     return []
 
 

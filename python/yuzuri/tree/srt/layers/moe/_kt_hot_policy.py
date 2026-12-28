@@ -218,14 +218,51 @@ def preview_scores(scores, counts, elapsed, half_life):
     return scores * (0.5 ** (elapsed / half_life)) + counts
 
 
-def regrow_order(counts, resident, places, previous):
+def regrow_counts(current, rounds, start):
+    """Do not subtract a previous window after the normal round zeroed cnt."""
+    if start is None or start[0] != rounds:
+        return current
+    return current - start[1]
+
+
+def regrow_order(counts, resident, places, previous, held=(), bounds=None):
     """Highest current demand last for _dyn_fill's pop, then old slots as fallback."""
-    if places <= 0 or not np.any(counts[resident:] > 0):
+    if places <= 0:
         return previous
-    order = np.argsort(-counts[resident:], kind="stable") + resident
-    best = [int(e) for e in order[:places] if counts[e] > 0]
+    # A round may have promoted a previous expert into a surviving slot.
+    # Keep the last occurrence since refill pops from the end.
+    occupied = set(held)
+    previous = list(dict.fromkeys(e for e in reversed(previous) if e not in occupied))[::-1]
+    if not np.any(counts[resident:] > 0):
+        return previous
+    if bounds is not None and len(bounds) == len(counts) + 1:
+        # Resolve equal decode counts only. A prefill-only expert cannot
+        # displace an observed decode route.
+        order = np.lexsort((-np.diff(bounds)[resident:], -counts[resident:])) + resident
+    else:
+        order = np.argsort(-counts[resident:], kind="stable") + resident
+    best = []
+    for e in order:
+        if counts[e] <= 0 or len(best) == places:
+            break
+        if e not in occupied:
+            best.append(int(e))
     chosen = set(best)
     return [e for e in previous if e not in chosen] + best[::-1]
+
+
+def cached_regrowth(order, places, cached):
+    """Refill from RAM only. Unfilled slots remain available for dynamic swaps."""
+    ready = []
+    skipped = 0
+    for e in reversed(order):
+        if len(ready) >= places:
+            break
+        if cached(e):
+            ready.append(e)
+        else:
+            skipped += 1
+    return ready[::-1], skipped
 
 
 def lend_min_bytes(minimum, spare, reduce_min):

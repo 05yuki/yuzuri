@@ -1258,6 +1258,10 @@ class KTStreamPrefill:
         e_sorted = key.index_select(0, order).to(torch.int32)
         b32 = bounds.to(torch.int32)
         bl = bounds.tolist()
+        if self._mxc is not None:
+            # Already synchronized for MMQ. Keep only this layer's latest
+            # physical-expert bounds until the post-window slot refill.
+            self._mxc.setdefault("route_bounds", {})[layer_idx] = bl
         lim = self.swiglu_limit_value if SWIGLU_CLAMP else None
         if self._use_ring:
             # Ring-buffered zero-copy MMQ with optional inter-layer expert prefetch.

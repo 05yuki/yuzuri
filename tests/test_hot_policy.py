@@ -39,6 +39,32 @@ class HotPolicyTests(unittest.TestCase):
         self.assertEqual(policy.regrow_order(counts, 1, 2, [2, 3]), [3, 1, 2])
         self.assertEqual(policy.regrow_order(counts * 0, 1, 2, [2, 3]), [2, 3])
 
+    def test_regrow_counts_exclude_previous_request(self):
+        start = (3, np.array([500., 1.]))
+        now = np.array([501., 4.])
+        self.assertEqual(policy.regrow_counts(now, 3, start).tolist(), [1., 3.])
+        self.assertEqual(now.tolist(), [501., 4.])
+        self.assertEqual(policy.regrow_counts(np.array([0., 5.]), 4, start).tolist(), [0., 5.])
+
+    def test_cached_regrowth_keeps_pop_priority(self):
+        order = [1, 2, 3, 4]
+        self.assertEqual(policy.cached_regrowth(order, 2, {1, 3}.__contains__), ([1, 3], 2))
+        self.assertEqual(policy.cached_regrowth(order, 3, lambda _: False), ([], 4))
+        self.assertEqual(policy.cached_regrowth(order, 1, lambda _: True), ([4], 0))
+
+    def test_regrow_prefill_breaks_only_ties(self):
+        counts = np.array([1., 1., 0., 2.])
+        bounds = [0, 1, 11, 99, 99]
+        self.assertEqual(policy.regrow_order(counts, 0, 2, [], [], bounds), [1, 3])
+        self.assertEqual(policy.regrow_order(counts, 0, 2, [], [3], bounds), [0, 1])
+
+    def test_partial_regrowth_avoids_surviving_experts(self):
+        counts = np.array([99., 5., 9., 3., 1.])
+        old = [3, 4, 2, 3]
+        self.assertEqual(policy.regrow_order(counts, 1, 2, old, [2, -1]), [4, 3, 1])
+        self.assertEqual(policy.regrow_order(counts * 0, 1, 2, old, [2]), [4, 3])
+        self.assertEqual(old, [3, 4, 2, 3])
+
     def test_mid_window_publication(self):
         held = np.array([[False, True], [False, False]])
         seen = np.array([[9, 8], [4, 1]])
