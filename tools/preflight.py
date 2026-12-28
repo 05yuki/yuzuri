@@ -756,6 +756,13 @@ def _pf5_check_ex_storage(ex):
     return []
 
 
+def _pf5_lend_agreement(policy):
+    minima = [policy.lend_min_bytes(8, spare, lambda v: [min(v[0], 3)]) for spare in (3, 9)]
+    if minima != [5, 5]:
+        return [Finding("PF-5", "FAIL", "unequal TP spare can skip a KV page collective")]
+    return []
+
+
 def _pf5_hot_preview(policy):
     import numpy as np
     old = np.array([1., 0.])
@@ -862,6 +869,7 @@ def pf5_gpu_vmm_qsa_p12_smoke(cpu_only: bool = False) -> list[Finding]:
         torch.cuda.set_device(dev)
         _ = torch.zeros(1, device=dev)  # initialize CUDA primary context before libkv_vmm Driver API calls
         from yuzuri.tree.srt.layers.moe import _kt_hot_policy
+        findings.extend(_pf5_lend_agreement(_kt_hot_policy))
         findings.extend(_pf5_hot_preview(_kt_hot_policy))
         findings.extend(_pf5_prefix_spots(kv))
         old_host = kv.HOST

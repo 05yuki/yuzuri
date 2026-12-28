@@ -16,6 +16,13 @@ def layer(idx, held, *, gguf=False, ep=False):
 
 
 class HotPolicyTests(unittest.TestCase):
+    def test_unequal_spare_agrees_before_lending(self):
+        for pair, expected in [((-1, 12), 8), ((6, 12), 2), ((12, 15), 1)]:
+            for i, spare in enumerate(pair):
+                def reduce_min(v):
+                    return [min(v[0], max(0, pair[1-i]))]
+                self.assertEqual(policy.lend_min_bytes(8, spare, reduce_min), expected)
+
     def test_read_only_preview_and_regrow(self):
         scores = np.array([[4., 2.]])
         seen = np.array([[0., 4.]])

@@ -2980,7 +2980,9 @@ def tick(runner) -> None:
         torch.cuda.empty_cache()
         spare_now = kt_kv_vmm.card_free(dev.index if dev.index is not None else torch.cuda.current_device()) \
             - (SPARE_FLOOR_MB << 20)
-        min_bytes = max(1, min_bytes - max(0, spare_now))
+        # A local spare-only decision can pair one rank's device-page
+        # reduction with its peer's final participation vote.
+        min_bytes = policy.lend_min_bytes(min_bytes, spare_now, _over_ranks)
     ph("spare")
     got = m.decode_lend_more(runner, RESERVE, min_bytes) if more else m.decode_lend(runner, RESERVE + GROW_HOLD, min_bytes)
     ph("KV pages out")

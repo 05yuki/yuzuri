@@ -221,3 +221,9 @@ def regrow_order(counts, resident, places, previous):
     best = [int(e) for e in order[:places] if counts[e] > 0]
     chosen = set(best)
     return [e for e in previous if e not in chosen] + best[::-1]
+
+
+def lend_min_bytes(minimum, spare, reduce_min):
+    """Agree before decode_lend can skip the collective in _release_free."""
+    shared = reduce_min([max(0, spare)])[0]
+    return max(1, minimum - shared)
