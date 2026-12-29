@@ -235,6 +235,25 @@ class TestAuditResults(unittest.TestCase):
             self.assertIn("hot-lend round latency regressed", joined)
             self.assertIn("hot-lend GPU hit dropped", joined)
 
+    def test_e2e_internals_allow_paying_off_slot_reclaim(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ref = os.path.join(tmp, "ref")
+            cur = os.path.join(tmp, "cur")
+            os.makedirs(ref)
+            os.makedirs(cur)
+            with open(os.path.join(ref, "server.log"), "w", encoding="utf-8") as f:
+                f.write("[kt-kv-hot 00:00:00] lend 2 after a window it stood through (1): 777 slots mapped and filled again beside 0 in 972.6 ms\n")
+            with open(os.path.join(cur, "server.log"), "w", encoding="utf-8") as f:
+                f.write("[kt-kv-hot 00:00:00] lend 2 after a window it stood through (1): 1049 slots mapped and filled again beside 0 in 1718.4 ms\n")
+            # Paid off: +35% slots and faster long decode -> allowed
+            self.assertEqual(
+                self.ar._check_e2e_internals(cur, ref, before={"long_decode": 51.7}, after={"long_decode": 56.6}),
+                [],
+            )
+            # Did NOT pay off: slower long decode -> still fails
+            issues = self.ar._check_e2e_internals(cur, ref, before={"long_decode": 51.7}, after={"long_decode": 51.0})
+            self.assertTrue(any("regrow stall regressed" in x for x in issues))
+
 
 if __name__ == "__main__":
     unittest.main()
