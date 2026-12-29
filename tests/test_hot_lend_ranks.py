@@ -93,9 +93,22 @@ class TestHotLendRankAgreement(unittest.TestCase):
         hot._ep = lambda _: False
         hot._publish_pending = mock.Mock()
         hot.torch.empty_like = mock.Mock()
+        hot.STATE["cnt"] = 1
         driver = dict(masks=["initial"], period=8, since=2)
+        event.query.return_value = True
+        hot._over_ranks = mock.Mock(return_value=[0])
         hot._publish_ready_slots(None, driver)
-        event.query.assert_not_called()
+        event.query.assert_called_once()
+        hot._over_ranks.assert_called_once_with([1], hot.torch.distributed.ReduceOp.MIN)
+        hot._publish_pending.assert_not_called()
+        hot._over_ranks = mock.Mock(return_value=[1])
+        hot._publish_ready_slots(None, driver)
+        hot._publish_pending.assert_called_once()
+        self.assertEqual(driver["masks"][0][:2], ("initial", [(0, 7)]))
+        self.assertEqual(hot.DYN["saved_steps"], 6)
+        hot._publish_pending.reset_mock()
+        driver["masks"] = ["initial"]
+        hot.DYN["saved_steps"] = 0
         hot._world.return_value = 1
         event.query.return_value = False
         hot._publish_ready_slots(None, driver)
@@ -109,7 +122,6 @@ class TestHotLendRankAgreement(unittest.TestCase):
         hot._publish_ready_slots(None, driver)
         hot._publish_pending.assert_not_called()
         hot._ep = lambda _: False
-        hot.STATE["cnt"] = 1
         hot._publish_ready_slots(None, driver)
         hot._publish_pending.assert_called_once()
         self.assertEqual(driver["masks"][0][:2], ("initial", [(0, 7)]))

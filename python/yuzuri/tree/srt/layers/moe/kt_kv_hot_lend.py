@@ -2580,19 +2580,22 @@ def _publish_pending(dev):
 
 
 def _publish_ready_slots(dev, driver):
-    """Between forwards, publish completed direct swaps on a single rank only.
+    """Between forwards, publish completed direct swaps once every TP rank is ready.
 
-    Other ranks may see a different event state. They keep the synchronized
-    round boundary, as do staged and resident loads.
+    Staged and resident loads and EP keep the synchronized round boundary.
     """
     swaps = DYN.get("p12_swaps") or DYN.get("direct_swaps")
     if not swaps or not DYN.get("pending") or not driver["masks"]:
         return
-    if DYN.get("res") or DYN.get("pending_swaps") or _world() != 1 or _ep(swaps[0][0]):
+    if DYN.get("res") or DYN.get("pending_swaps") or _ep(swaps[0][0]):
         return
-    if not DYN["ev_copy"].query():
-        return
-    if not all(w == 0 and i < L.k and L.held[i] == e for L, w, i, _, e in swaps):
+    ready = bool(
+        DYN["ev_copy"].query()
+        and all(w == 0 and i < L.k and L.held[i] == e for L, w, i, _, e in swaps)
+    )
+    if _world() > 1:
+        ready = bool(_over_ranks([int(ready)], torch.distributed.ReduceOp.MIN)[0])
+    if not ready:
         return
     # Counts before publication were CPU routes. The normal ev_cnt fence
     # covers this snapshot too, and the mask retains it until consumption.
@@ -2935,7 +2938,7 @@ def tick(runner) -> None:
         # without resetting the normal dynamic policy's history or hit counters.
         if "stood_t" not in STATE:
             DYN.pop("regrow_start", None)
-            if (DYNAMIC and DYN["on"] and not DYN.get("res") and _world() == 1
+            if (DYNAMIC and DYN["on"] and not DYN.get("res")
                     and not _ep(LAYERS[0]) and not any(_is_gguf(L) for L in LAYERS)):
                 DYN["regrow_start"] = (DYN["rounds"], STATE["cnt"].clone())
         ripe = now - STATE.setdefault("stood_t", now) >= STATE.get("fill_s", 0.0)
@@ -3086,7 +3089,7 @@ def tick(runner) -> None:
     # While waiting for regrowth, decode can promote experts into surviving
     # slots. Rank only the returning slots, excluding the surviving experts.
     if (regrow and DYNAMIC and DYN["on"] and any(k > b for k, b in zip(ks, base))
-            and not DYN.get("res") and _world() == 1 and not ep
+            and not DYN.get("res") and not ep
             and not any(_is_gguf(L) for L in LAYERS)):
         counts = policy.regrow_counts(STATE["cnt"], DYN["rounds"], regrow_start).cpu().numpy()
         skipped = vacant = 0
@@ -3097,7 +3100,7 @@ def tick(runner) -> None:
                                              DYN.get("prefill_bounds", {}).get(L.layer_idx))
                 # _mxc_load on a miss waits for the drive and synchronizes
                 # the stream for bounce reuse. Leave cold experts to routing.
-                wrapper = DYN.get("mxc_layers", {}).get(L.layer_idx)
+                wrapper = DYN.get("mxc_layers", {}).get(L.layer_idx) if _world() == 1 else None
                 if wrapper is not None:
                     L.back, misses = policy.cached_regrowth(
                         L.back, k - b, lambda e: wrapper.moe.kt_cache_slot(wrapper._mxc_p2l[e]) >= 0)
