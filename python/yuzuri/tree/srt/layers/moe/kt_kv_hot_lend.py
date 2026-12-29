@@ -2484,7 +2484,7 @@ def _drv_settle(period: int) -> int:
     hold the same experts (a slot another rank lacked leaves its share of that route uncomputed) and their rounds
     fall on the same forward, so the values are the ranks' mean, as whole numbers."""
     D = _DRV
-    ok, P, T, bar = policy.proposal(D, LAYERS, DYN.get("res"), DYN_HALF_LIFE, _EVERY_ENV)
+    ok, P, T, bar = policy.proposal(D, LAYERS, DYN.get("res"), DYN_HALF_LIFE, _EVERY_ENV, DYN_EVERY)
     world = _world()
     # TP replicates routed IDs, but the async D2H event can be ready on
     # just one GPU. Include readiness in the existing period vote.
@@ -3182,6 +3182,10 @@ def tick(runner) -> None:
         # enter it when they land)
         _dyn_table(dev)
         _union()
+    if regrow and DYNAMIC and DYN["on"]:
+        policy.reset_after_regrow(_DRV, DYN_EVERY, bool(_EVERY_ENV))
+        if DYN.get("scores") is not None:
+            _DRV["masks"].append(policy.held_mask(LAYERS, DYN["scores"].shape, bool(DYN.get("res")), set()))
     ph("tables")
     kd = _k_dev(dev)
     kd.copy_(torch.tensor(ks, dtype=torch.int64), non_blocking=True)
@@ -3410,6 +3414,8 @@ def shrink(need: int, why: str, exact: bool = False, slots=None, keep: bool = Fa
     if keep:
         STATE["owed"] = int(STATE.get("owed", 0) or 0) + freed
     if removed:
+        if DYNAMIC and DYN["on"]:
+            policy.invalidate_window(_DRV)
         STATE["shrinks"] = STATE.get("shrinks", 0) + 1
         if STATE["shrinks"] in (1, 2, 3, 10, 100, 1000, 10000) or CHECK or PHASES:
             _log(f"shrink {STATE['shrinks']} ({why}): {removed} of {sum(old)} slots out for "
