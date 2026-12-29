@@ -204,7 +204,10 @@ def select_swaps(D, Ls, S, budget, *, resident, hysteresis, cap, early=False):
             swaps.append((L, 0, j, old, e))
         else:
             swaps.append((L, 1, j - L.k, old, e))
-        moved += (se - so) / 2.0 if early else (se - so) / 2.0 + se
+        # Keep the same swap-gain scale regardless of early publication:
+        # dropping `+ se` shrinks `q` by 3-6x and stretches `period` ~2.6x
+        # on slot-tight TP=1 models (gemma1-on, fn1-on), hurting GPU hit%.
+        moved += (se - so) / 2.0 + se
     return swaps, moved
 
 

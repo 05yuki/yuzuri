@@ -108,3 +108,27 @@ class HotPolicyTests(unittest.TestCase):
             1, resident=False, hysteresis=1, cap=1,
         )
         self.assertEqual([s[0].idx for s in swaps], [1, 2])
+
+    def test_early_publication_keeps_period_gain_scale(self):
+        # Regression test (BUG-49): early=True must not shrink `moved` and
+        # stretch proposal() period by 2-3x on slot-tight TP=1 models.
+        L0 = layer(0, [0], ep=False)
+        L1 = layer(0, [0], ep=False)
+        scores = np.array([[2.0, 5.0, 0.5]])
+        _, moved_std = policy.select_swaps(
+            policy.new_driver(16), [L0], scores, 1,
+            resident=False, hysteresis=1.5, cap=0, early=False,
+        )
+        _, moved_early = policy.select_swaps(
+            policy.new_driver(16), [L1], scores, 1,
+            resident=False, hysteresis=1.5, cap=0, early=True,
+        )
+        self.assertEqual(moved_early, moved_std)
+        d_std = policy.new_driver(16)
+        d_early = policy.new_driver(16)
+        for d, mv in ((d_std, moved_std), (d_early, moved_early)):
+            d.update(g=3e-5, r0=3e-3, b=2e-4)
+            policy.observe_swaps(d, mv, 1, 16, 256)
+        p_std = policy.proposal(d_std, [L0], False, 256, False)[1]
+        p_early = policy.proposal(d_early, [L1], False, 256, False)[1]
+        self.assertEqual(p_early, p_std)

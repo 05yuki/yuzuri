@@ -254,6 +254,19 @@ class TestAuditResults(unittest.TestCase):
             issues = self.ar._check_e2e_internals(cur, ref, before={"long_decode": 51.7}, after={"long_decode": 51.0})
             self.assertTrue(any("regrow stall regressed" in x for x in issues))
 
+    def test_e2e_internals_catch_period_stretch_with_hit_drop(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ref = os.path.join(tmp, "ref")
+            cur = os.path.join(tmp, "cur")
+            os.makedirs(ref)
+            os.makedirs(cur)
+            with open(os.path.join(ref, "server.log"), "w", encoding="utf-8") as f:
+                f.write("[kt-kv-hot 00:00:00] dynamic round 212: the GPU took 46.9% of the routes; period 20, bar 4.6; a round 3.50 ms, a swap 0.36 ms\n")
+            with open(os.path.join(cur, "server.log"), "w", encoding="utf-8") as f:
+                f.write("[kt-kv-hot 00:00:00] dynamic round 165: the GPU took 44.2% of the routes; period 52, bar 2.6; a round 3.24 ms, a swap 0.24 ms\n")
+            issues = self.ar._check_e2e_internals(cur, ref)
+            self.assertTrue(any("hot-lend period stretched" in x for x in issues))
+
 
 if __name__ == "__main__":
     unittest.main()

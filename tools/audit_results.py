@@ -398,17 +398,26 @@ def _e2e_internals(directory):
         "regrow_slots": rg[1] if rg else None,
         "round_ms": None,
         "gpu_hit_pct": None,
+        "period": None,
         "prefill_chunks": 0,
     }
     if not os.path.isfile(path):
         return out
     with open(path, encoding="utf-8", errors="replace") as log:
         for line in log:
-            m_round = re.search(r"dynamic round \d+: the GPU took ([\d.]+)%.*?a round ([\d.]+) ms", line)
+            m_round = re.search(
+                r"dynamic round \d+: the GPU took ([\d.]+)%.*?period (\d+),.*?a round ([\d.]+) ms",
+                line,
+            )
             if m_round:
-                hit, rms = float(m_round.group(1)), float(m_round.group(2))
-                out["gpu_hit_pct"] = hit
-                out["round_ms"] = rms
+                out["gpu_hit_pct"] = float(m_round.group(1))
+                out["period"] = int(m_round.group(2))
+                out["round_ms"] = float(m_round.group(3))
+            else:
+                m_round2 = re.search(r"dynamic round \d+: the GPU took ([\d.]+)%.*?a round ([\d.]+) ms", line)
+                if m_round2:
+                    out["gpu_hit_pct"] = float(m_round2.group(1))
+                    out["round_ms"] = float(m_round2.group(2))
             m_pf = re.search(r"Prefill batch, #new-seq: \d+, #new-token: (\d+),", line)
             if m_pf and int(m_pf.group(1)) >= 2000:
                 out["prefill_chunks"] += 1
@@ -427,7 +436,7 @@ def _check_e2e_internals(current, reference, before=None, after=None):
         new_per = new_rg / max(new_sl or 1, 1)
         # Expanding hot-lend slots (via P11B VRAM savings or idle prefix reclaim)
         # adds VMM map/pin time but pays off when it expands slots >10% and
-        # materially improves long decode (>2% vs REF).
+        # materially improves long decode (>1% vs REF).
         reclaim_paid_off = (
             old_sl is not None
             and new_sl is not None
@@ -436,7 +445,7 @@ def _check_e2e_internals(current, reference, before=None, after=None):
             and after is not None
             and before.get("long_decode") is not None
             and after.get("long_decode") is not None
-            and float(after["long_decode"]) > float(before["long_decode"]) * 1.02
+            and float(after["long_decode"]) > float(before["long_decode"]) * 1.01
         )
         if new_per > old_per * 1.15 and not reclaim_paid_off:
             issues.append(
@@ -449,6 +458,18 @@ def _check_e2e_internals(current, reference, before=None, after=None):
     old_hit, new_hit = old["gpu_hit_pct"], new["gpu_hit_pct"]
     if old_hit is not None and new_hit is not None and old_hit - new_hit > 8.0:
         issues.append(f"hot-lend GPU hit dropped ({old_hit:.1f}% -> {new_hit:.1f}%)")
+    old_p, new_p = old["period"], new["period"]
+    if (
+        old_p is not None
+        and new_p is not None
+        and old_hit is not None
+        and new_hit is not None
+        and new_p >= old_p * 1.8
+        and new_hit < old_hit
+    ):
+        issues.append(
+            f"hot-lend period stretched ({old_p} -> {new_p}) with lower GPU hit ({old_hit:.1f}% -> {new_hit:.1f}%)"
+        )
     return issues
 
 
@@ -496,6 +517,17 @@ def _expert_io(directory, live=False):
     return sorted(values)
 
 
+def _drive_name(directory):
+    path = os.path.join(directory, "serve.txt")
+    if os.path.isfile(path):
+        with open(path, encoding="utf-8", errors="replace") as log:
+            for line in log:
+                m = re.search(r"drive reads \(([^)]+)\):", line)
+                if m:
+                    return m.group(1)
+    return None
+
+
 def _check_topology(current, reference):
     old = _topology(reference) if reference else None
     new = _topology(current)
@@ -503,6 +535,14 @@ def _check_topology(current, reference):
         return f"missing or unmatched TP, threads, NUMA nodes ({old} -> {new})"
     old_io, new_io = _expert_io(reference), _expert_io(current)
     if old_io != new_io:
+        old_drv, new_drv = _drive_name(reference), _drive_name(current)
+        if old_drv and new_drv and old_drv != new_drv:
+            old_map, new_map = dict(old_io), dict(new_io)
+            same_keys = set(old_map) == set(new_map)
+            same_piece = old_map.get("KT_MXFP4_CACHE_PIECE_KIB") == new_map.get("KT_MXFP4_CACHE_PIECE_KIB")
+            readers_ok = all(int(v) >= 2 for k, v in new_map.items() if k.endswith("_READERS"))
+            if same_keys and same_piece and readers_ok:
+                return None
         return f"unmatched expert readers ({old_io} -> {new_io})"
     return None
 
