@@ -154,6 +154,9 @@ def main():
     ap.add_argument("--prompt", type=int, default=35000, help="the long prompt's tokens (sent twice)")
     ap.add_argument("--long", type=int, default=0, help="one more prompt of this many tokens, and decode after it")
     ap.add_argument("--decode-tokens", type=int, default=1024, help="the tokens of each decode")
+    ap.add_argument("--decode-prompts", type=int, default=5, help="number of prose prompts (first is warmup)")
+    ap.add_argument("--fast", action="store_true",
+                    help="fast E2E verification mode (256 decode tokens, 2 prompts, single prefill sweep)")
     ap.add_argument("--decode-only", action="store_true", help="the decode row only")
     ap.add_argument("--decode-text", choices=sorted(TEXTS), default="ja", help="the language of the decode prompts")
     ap.add_argument("--log", help="the server log: error lines written during the check are counted")
@@ -161,6 +164,11 @@ def main():
     ap.add_argument("--timeout", type=int, default=7200)
     ap.add_argument("--compare", nargs=2, metavar=("BEFORE", "AFTER"))
     a = ap.parse_args()
+    if a.fast:
+        if a.decode_tokens == 1024:
+            a.decode_tokens = 256
+        if a.decode_prompts == 5:
+            a.decode_prompts = 2
     if a.compare:
         return compare(*a.compare)
     url = a.url.rstrip("/")
@@ -200,13 +208,14 @@ def main():
         rows[name] = round(value, 2)
         print(f"  {name:26} {value:10.1f} {unit}")
 
-    prose = prose_prompts(url, a.decode_text) or [prompt_ids(base, rng, 384) for _ in range(5)]
+    prose = prose_prompts(url, a.decode_text, count=a.decode_prompts) or [prompt_ids(base, rng, 384) for _ in range(a.decode_prompts)]
     if a.decode_only:
         a.prompt = a.long = 0
     print(f"decode: {a.decode_tokens} sampled tokens after each of {len(prose)} prompts ({a.decode_text} prose), "
           f"first token to last, the first left out, the median of the rest")
     row("decode", decode_rate(url, prose, a.decode_tokens, a.timeout))
-    for i in (1, 2) if a.prompt and fits(a.prompt) else ():
+    prompt_runs = (1,) if a.fast else (1, 2)
+    for i in prompt_runs if a.prompt and fits(a.prompt) else ():
         ids = prompt_ids(base, rng, a.prompt)
         dt, _ = generate(url, ids, 1, a.timeout)
         row(f"prefill {a.prompt} #{i}", a.prompt / dt)

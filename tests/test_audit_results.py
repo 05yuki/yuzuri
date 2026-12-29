@@ -220,6 +220,21 @@ class TestAuditResults(unittest.TestCase):
             self.assertIsNotNone(issue)
             self.assertIn("regrow stall regressed", issue)
 
+    def test_e2e_internals_catch_round_latency_and_hit_drop(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ref = os.path.join(tmp, "ref")
+            cur = os.path.join(tmp, "cur")
+            os.makedirs(ref)
+            os.makedirs(cur)
+            with open(os.path.join(ref, "server.log"), "w", encoding="utf-8") as f:
+                f.write("[kt-kv-hot 00:00:00] dynamic round 80: the GPU took 94.0% of the routes; period 48, bar 0.6; a round 2.20 ms, a swap 0.15 ms\n")
+            with open(os.path.join(cur, "server.log"), "w", encoding="utf-8") as f:
+                f.write("[kt-kv-hot 00:00:00] dynamic round 80: the GPU took 82.0% of the routes; period 97, bar 1.5; a round 6.80 ms, a swap 0.15 ms\n")
+            issues = self.ar._check_e2e_internals(cur, ref)
+            joined = "; ".join(issues)
+            self.assertIn("hot-lend round latency regressed", joined)
+            self.assertIn("hot-lend GPU hit dropped", joined)
+
 
 if __name__ == "__main__":
     unittest.main()

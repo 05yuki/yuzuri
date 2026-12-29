@@ -388,6 +388,42 @@ def _regrow_ms(directory):
     return worst
 
 
+def _e2e_internals(directory):
+    """Extract key E2E internal health metrics from server.log for fast regression checks."""
+    path = os.path.join(directory, "server.log")
+    out = {"regrow_ms": _regrow_ms(directory), "round_ms": None, "gpu_hit_pct": None, "prefill_chunks": 0}
+    if not os.path.isfile(path):
+        return out
+    with open(path, encoding="utf-8", errors="replace") as log:
+        for line in log:
+            m_round = re.search(r"dynamic round \d+: the GPU took ([\d.]+)%.*?a round ([\d.]+) ms", line)
+            if m_round:
+                hit, rms = float(m_round.group(1)), float(m_round.group(2))
+                out["gpu_hit_pct"] = hit
+                out["round_ms"] = rms if out["round_ms"] is None else max(out["round_ms"], rms)
+            m_pf = re.search(r"Prefill batch, #new-seq: \d+, #new-token: (\d+),", line)
+            if m_pf and int(m_pf.group(1)) >= 2000:
+                out["prefill_chunks"] += 1
+    return out
+
+
+def _check_e2e_internals(current, reference):
+    """Compare internal E2E health metrics (regrow stall, round latency, GPU hit%) against REF."""
+    old = _e2e_internals(reference)
+    new = _e2e_internals(current)
+    issues = []
+    old_rg, new_rg = old["regrow_ms"], new["regrow_ms"]
+    if old_rg is not None and new_rg is not None and new_rg - old_rg > 400.0 and new_rg > old_rg * 1.15:
+        issues.append(f"regrow stall regressed ({old_rg:.0f} -> {new_rg:.0f} ms)")
+    old_rm, new_rm = old["round_ms"], new["round_ms"]
+    if old_rm is not None and new_rm is not None and new_rm - old_rm > 2.0 and new_rm > old_rm * 1.50:
+        issues.append(f"hot-lend round latency regressed ({old_rm:.2f} -> {new_rm:.2f} ms)")
+    old_hit, new_hit = old["gpu_hit_pct"], new["gpu_hit_pct"]
+    if old_hit is not None and new_hit is not None and old_hit - new_hit > 8.0:
+        issues.append(f"hot-lend GPU hit dropped ({old_hit:.1f}% -> {new_hit:.1f}%)")
+    return issues
+
+
 def _packed_row(directory):
     path = os.path.join(directory, "server.log")
     if not os.path.isfile(path):
@@ -466,9 +502,7 @@ def _check_packed_speed(current, reference):
         a, b = before["long_decode"], after["long_decode"]
         if a is not None and not (b and 0 < float(a) < float(b) < float("inf")):
             issues.append(f"packed {old[2]} -> {new[2]} MiB without faster long decode ({a} -> {b})")
-    old_rg, new_rg = _regrow_ms(reference), _regrow_ms(current)
-    if old_rg is not None and new_rg is not None and new_rg - old_rg > 400.0 and new_rg > old_rg * 1.15:
-        issues.append(f"regrow stall regressed ({old_rg:.0f} -> {new_rg:.0f} ms)")
+    issues.extend(_check_e2e_internals(current, reference))
     return "; ".join(issues) or None
 
 
