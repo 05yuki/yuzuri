@@ -421,7 +421,7 @@ def _p12_put(L, j: int) -> None:
         _p12_load_from_bank(L, j)
 
 
-def _p12_settle(loads, k=None) -> None:
+def _p12_settle(loads, k=None, read_stream=None) -> None:
     """After loads [(layer, slot)] were issued on this stream (or the stream waits for them), before any of them
     enters the table: the cursors of their layers in one read. A layer whose store filled up under the loads (their
     rows then point at no escapes) is compacted without them and takes them again; one that still does not fit
@@ -433,7 +433,12 @@ def _p12_settle(loads, k=None) -> None:
     if not by:
         return
     groups = list(by.values())
-    for (L, js), (cur, ovf) in zip(groups, _p12_read([L for L, _ in groups])):
+    if read_stream is not None:
+        with torch.cuda.stream(read_stream):
+            vals = _p12_read([L for L, _ in groups])
+    else:
+        vals = _p12_read([L for L, _ in groups])
+    for (L, js), (cur, ovf) in zip(groups, vals):
         kk = L.k if k is None else k
         if not ovf:
             if _p12_stale(L, int(cur)):
@@ -474,7 +479,10 @@ def _p12_pending_settle(dev) -> None:
     if not swaps:
         return
     torch.cuda.current_stream(dev).wait_event(DYN["ev_copy"])
-    _p12_settle([(L, i) for L, w, i, _, e in swaps if w == 0 and i < L.k and L.held[i] == e])
+    _p12_settle(
+        [(L, i) for L, w, i, _, e in swaps if w == 0 and i < L.k and L.held[i] == e],
+        read_stream=DYN.get("stream"),
+    )
 
 
 def _p12_stage(L, dev):
