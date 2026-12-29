@@ -202,9 +202,9 @@ class TestAuditResults(unittest.TestCase):
             cur = os.path.join(tmp, "cur")
             os.makedirs(ref)
             os.makedirs(cur)
-            for d, dec, ldec, p12, rg in (
-                (ref, 130.0, 91.4, 1508.5, 2349.0),
-                (cur, 138.0, 91.7, 1429.5, 2950.0),
+            for d, dec, ldec, p12, sl, rg in (
+                (ref, 130.0, 91.4, 1508.5, 4185, 2349.0),
+                (cur, 138.0, 91.7, 1429.5, 4499, 3034.0),
             ):
                 with open(os.path.join(d, "check.json"), "w", encoding="utf-8") as f:
                     json.dump(
@@ -215,7 +215,7 @@ class TestAuditResults(unittest.TestCase):
                     f.write("tp 2: threads 60 on nodes [0, 1]\n")
                 with open(os.path.join(d, "server.log"), "w", encoding="utf-8") as f:
                     f.write(f"[yuzuri] p12-linear: 100 layers, 2000.0 MiB bf16 -> {p12} MiB p12\n")
-                    f.write(f"[kt-kv-hot 00:00:00] lend 3 after a window it stood through (1): 4499 slots mapped and filled again beside 0 in {rg} ms\n")
+                    f.write(f"[kt-kv-hot 00:00:00] lend 3 after a window it stood through (1): {sl} slots mapped and filled again beside 0 in {rg} ms\n")
             issue = self.ar._check_packed_speed(cur, ref)
             self.assertIsNotNone(issue)
             self.assertIn("regrow stall regressed", issue)

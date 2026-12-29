@@ -371,7 +371,7 @@ def _fatal_server_error(directory):
         return any(b"Fatal Python error:" in line or b"Segfault encountered" in line for line in log)
 
 
-def _regrow_ms(directory):
+def _regrow_stat(directory):
     path = os.path.join(directory, "server.log")
     if not os.path.isfile(path):
         return None
@@ -379,19 +379,27 @@ def _regrow_ms(directory):
     with open(path, encoding="utf-8", errors="replace") as log:
         for line in log:
             match = re.search(
-                r"lend \d+ after a window it stood through \(\d+\): \d+ slots mapped and filled again beside \d+ in ([\d.]+) ms",
+                r"lend \d+ after a window it stood through \(\d+\): (\d+) slots mapped and filled again beside \d+ in ([\d.]+) ms",
                 line,
             )
             if match:
-                ms = float(match.group(1))
-                worst = ms if worst is None else max(worst, ms)
+                slots, ms = int(match.group(1)), float(match.group(2))
+                if worst is None or ms > worst[0]:
+                    worst = (ms, slots)
     return worst
 
 
 def _e2e_internals(directory):
     """Extract key E2E internal health metrics from server.log for fast regression checks."""
     path = os.path.join(directory, "server.log")
-    out = {"regrow_ms": _regrow_ms(directory), "round_ms": None, "gpu_hit_pct": None, "prefill_chunks": 0}
+    rg = _regrow_stat(directory)
+    out = {
+        "regrow_ms": rg[0] if rg else None,
+        "regrow_slots": rg[1] if rg else None,
+        "round_ms": None,
+        "gpu_hit_pct": None,
+        "prefill_chunks": 0,
+    }
     if not os.path.isfile(path):
         return out
     with open(path, encoding="utf-8", errors="replace") as log:
@@ -413,8 +421,15 @@ def _check_e2e_internals(current, reference):
     new = _e2e_internals(current)
     issues = []
     old_rg, new_rg = old["regrow_ms"], new["regrow_ms"]
-    if old_rg is not None and new_rg is not None and new_rg - old_rg > 400.0 and new_rg > old_rg * 1.15:
-        issues.append(f"regrow stall regressed ({old_rg:.0f} -> {new_rg:.0f} ms)")
+    old_sl, new_sl = old["regrow_slots"], new["regrow_slots"]
+    if old_rg is not None and new_rg is not None and new_rg - old_rg > 400.0:
+        old_per = old_rg / max(old_sl or 1, 1)
+        new_per = new_rg / max(new_sl or 1, 1)
+        if new_per > old_per * 1.15:
+            issues.append(
+                f"regrow stall regressed ({old_rg:.0f} ms/{old_sl} -> {new_rg:.0f} ms/{new_sl}, "
+                f"{old_per:.3f} -> {new_per:.3f} ms/slot)"
+            )
     old_rm, new_rm = old["round_ms"], new["round_ms"]
     if old_rm is not None and new_rm is not None and new_rm - old_rm > 2.0 and new_rm > old_rm * 1.50:
         issues.append(f"hot-lend round latency regressed ({old_rm:.2f} -> {new_rm:.2f} ms)")
