@@ -2718,9 +2718,10 @@ def _dyn_round_impl(dev) -> None:
     if elapsed:
         scores = policy.preview_scores(scores, DYN["preview"].numpy(), elapsed, DYN_HALF_LIFE)
         DYN["previews"] = DYN.get("previews", 0) + 1
+    early = bool(active) and not resident and not _ep(active[0]) and not any(_is_gguf(L) for L in active)
     swaps, moved = policy.select_swaps(
         D, active, scores, budget, resident=resident,
-        hysteresis=DYN_HYST, cap=cap,
+        hysteresis=DYN_HYST, cap=cap, early=early,
     )
     for L, which, j, _, e in swaps:
         held = L.res_held if which else L.held

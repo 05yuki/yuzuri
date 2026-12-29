@@ -150,7 +150,7 @@ def _eligible(D, Ls, res, shape):
     return D["may"]
 
 
-def select_swaps(D, Ls, S, budget, *, resident, hysteresis, cap):
+def select_swaps(D, Ls, S, budget, *, resident, hysteresis, cap, early=False):
     """Rank candidate swaps without changing the layers or submitting copies."""
     swaps = []  # (layer, 0: slot / 1: resident row, its index, expert out, expert in)
     moved = 0.0  # the scores the swaps move, as in q
@@ -204,7 +204,7 @@ def select_swaps(D, Ls, S, budget, *, resident, hysteresis, cap):
             swaps.append((L, 0, j, old, e))
         else:
             swaps.append((L, 1, j - L.k, old, e))
-        moved += (se - so) / 2.0 + se
+        moved += (se - so) / 2.0 if early else (se - so) / 2.0 + se
     return swaps, moved
 
 
