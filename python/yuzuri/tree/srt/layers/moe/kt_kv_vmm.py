@@ -1918,11 +1918,23 @@ def _spots_out(index: int, before=None, keep=None) -> int:
             continue
         c = chunk_of(t)
         read = set(_spot_chunks(t, keep)) if keep is not None else ()
-        for k in [k for k, g in s.items() if (before is None or g < before) and k not in read]:
+        evict = sorted(k for k, g in s.items() if (before is None or g < before) and k not in read)
+        move = []
+        for k in evict:
             if not _prefix_chunk(t, k, c):
-                n = lib.kv_vmm_place_range(ctypes.c_void_p(t.data_ptr()), ctypes.c_size_t(k * c), ctypes.c_size_t(c), 0)
-                got += max(0, n)
+                move.append(k)
             del s[k]
+        r0 = 0
+        while r0 < len(move):
+            r1 = r0 + 1
+            while r1 < len(move) and move[r1] == move[r1 - 1] + 1:
+                r1 += 1
+            start, count = move[r0], r1 - r0
+            n = lib.kv_vmm_place_range(
+                ctypes.c_void_p(t.data_ptr()), ctypes.c_size_t(start * c), ctypes.c_size_t(count * c), 0
+            )
+            got += max(0, n)
+            r0 = r1
     if got:
         torch.cuda.synchronize(index)
         print(f"[kt-host-kv] cuda:{index} spots: {got / (1 << 20):.0f} MiB back to host memory", flush=True)

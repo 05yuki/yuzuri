@@ -804,9 +804,19 @@ static long long place_range_impl(void* ptr, size_t off, size_t len, int to_devi
   int failed = 0;
   dev_ctx_t dc = {0};
   int entered = 0, pre_synced = 0;
-  for (int i = i0; i < i1; i++) {
-    if (a->hostm[i] == !to_device) continue;
-    if (!to_device && live_only && !a->h[i]) continue;
+  enum { PLACE_BATCH = 32 };
+  int b_idx[PLACE_BATCH];
+  CUmemGenericAllocationHandle b_h[PLACE_BATCH];
+  int i = i0;
+  while (i < i1 && !failed) {
+    int cnt = 0;
+    while (i < i1 && cnt < PLACE_BATCH) {
+      if (a->hostm[i] != !to_device && (to_device || !live_only || a->h[i])) {
+        b_idx[cnt++] = i;
+      }
+      i++;
+    }
+    if (!cnt) break;
     if (!entered) {
       if (!enter_dev(a->device, &dc)) {
         failed = 1;
@@ -826,49 +836,87 @@ static long long place_range_impl(void* ptr, size_t off, size_t len, int to_devi
       p.location.type = CU_MEM_LOCATION_TYPE_HOST_NUMA;
       p.location.id = a->numa;
     }
-    CUdeviceptr at = a->va + (size_t)i * a->chunk;
-    CUmemGenericAllocationHandle h;
-    CUdeviceptr tmp;
-    if (!ok(cuMemCreate(&h, a->chunk, &p, 0), "cuMemCreate (place range)")) {
+    size_t res_len = (size_t)cnt * a->chunk;
+    CUdeviceptr tmp_base = 0;
+    if (!ok(cuMemAddressReserve(&tmp_base, res_len, a->chunk, 0, 0), "cuMemAddressReserve (place range)")) {
       failed = 1;
       break;
     }
-    if (!ok(cuMemAddressReserve(&tmp, a->chunk, a->chunk, 0, 0), "cuMemAddressReserve (place range)")) {
-      cuMemRelease(h);
-      failed = 1;
+    int made = 0;
+    for (int m = 0; m < cnt; m++) {
+      if (!ok(cuMemCreate(&b_h[m], a->chunk, &p, 0), "cuMemCreate (place range)")) {
+        failed = 1;
+        break;
+      }
+      if (!ok(cuMemMap(tmp_base + (size_t)m * a->chunk, a->chunk, 0, b_h[m], 0), "cuMemMap (place range tmp)")) {
+        cuMemRelease(b_h[m]);
+        failed = 1;
+        break;
+      }
+      made++;
+    }
+    if (!made) {
+      cuMemAddressFree(tmp_base, res_len);
       break;
     }
-    int good = map_handle(tmp, a->chunk, h, a->device);
-    if (good && a->h[i])
-      good = ok(cuMemcpyDtoD(tmp, at, a->chunk), "cuMemcpyDtoD (place range)") && ok(cuCtxSynchronize(), "sync");
-    else if (good)
-      good = ok(cuMemsetD8(tmp, 0, a->chunk), "cuMemsetD8 (place range)") && ok(cuCtxSynchronize(), "sync");
-    cuMemUnmap(tmp, a->chunk);
-    cuMemAddressFree(tmp, a->chunk);
+    CUmemAccessDesc desc = {0};
+    desc.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    desc.location.id = a->device;
+    desc.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+    int good = ok(cuMemSetAccess(tmp_base, (size_t)made * a->chunk, &desc, 1), "cuMemSetAccess (place range tmp)");
+    for (int m = 0; good && m < made; m++) {
+      CUdeviceptr at = a->va + (size_t)b_idx[m] * a->chunk;
+      CUdeviceptr dst = tmp_base + (size_t)m * a->chunk;
+      if (a->h[b_idx[m]])
+        good = ok(cuMemcpyDtoDAsync(dst, at, a->chunk, NULL), "cuMemcpyDtoDAsync (place range)");
+      else
+        good = ok(cuMemsetD8Async(dst, 0, a->chunk, NULL), "cuMemsetD8Async (place range)");
+    }
+    if (good) good = ok(cuCtxSynchronize(), "sync (place range batch)");
+    cuMemUnmap(tmp_base, (size_t)made * a->chunk);
+    cuMemAddressFree(tmp_base, res_len);
     if (!good) {
-      cuMemRelease(h);
+      for (int m = 0; m < made; m++) cuMemRelease(b_h[m]);
       failed = 1;
       break;
     }
-    if (a->h[i]) {
-      cuMemUnmap(at, a->chunk);
-      cuMemRelease(a->h[i]);
-      a->h[i] = 0;
-    } else {
-      if (a->zero) zero_unmap(a, at);
-      if (!is_host(a, i)) released[a->device] -= a->chunk;
+    for (int m = 0; m < made; m++) {
+      int ci = b_idx[m];
+      CUdeviceptr at = a->va + (size_t)ci * a->chunk;
+      if (a->h[ci]) {
+        cuMemUnmap(at, a->chunk);
+        cuMemRelease(a->h[ci]);
+        a->h[ci] = 0;
+      } else {
+        if (a->zero) zero_unmap(a, at);
+        if (!is_host(a, ci)) released[a->device] -= a->chunk;
+      }
+      if (!ok(cuMemMap(at, a->chunk, 0, b_h[m], 0), "cuMemMap (place range dst)")) {
+        cuMemRelease(b_h[m]);
+        if (a->zero) zero_map(a, at);
+        released[a->device] += a->chunk;
+        for (int r = m + 1; r < made; r++) cuMemRelease(b_h[r]);
+        leave_dev(&dc);
+        pthread_mutex_unlock(&mu);
+        return -1;
+      }
+      a->h[ci] = b_h[m];
+      a->hostm[ci] = !to_device;
+      n += a->chunk;
     }
-    if (!map_handle(at, a->chunk, h, a->device)) {
-      cuMemRelease(h);
-      if (a->zero) zero_map(a, at);
-      released[a->device] += a->chunk;
-      leave_dev(&dc);
-      pthread_mutex_unlock(&mu);
-      return -1;
+    int r0 = 0;
+    while (r0 < made) {
+      int r1 = r0 + 1;
+      while (r1 < made && b_idx[r1] == b_idx[r1 - 1] + 1) r1++;
+      CUdeviceptr run_at = a->va + (size_t)b_idx[r0] * a->chunk;
+      size_t run_len = (size_t)(r1 - r0) * a->chunk;
+      if (!ok(cuMemSetAccess(run_at, run_len, &desc, 1), "cuMemSetAccess (place range dst)")) {
+        leave_dev(&dc);
+        pthread_mutex_unlock(&mu);
+        return -1;
+      }
+      r0 = r1;
     }
-    a->h[i] = h;
-    a->hostm[i] = !to_device;
-    n += a->chunk;
   }
   leave_dev(&dc);
   pthread_mutex_unlock(&mu);
