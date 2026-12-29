@@ -185,8 +185,8 @@ def _install(m):
                 pass
             if cg_avail is not None and cg_avail < avail:
                 # Inside a tighter cgroup limit, host-wide node watermark_high does not apply;
-                # keep 3 GiB cgroup headroom for kernel slabs + page-cache churn + clients.
-                wmark = min(wmark, 3 * (1 << 30))
+                # keep 4 GiB cgroup headroom for kernel slabs + page-cache churn + clients.
+                wmark = min(wmark, 4 * (1 << 30))
                 avail = cg_avail
             # 1.03 accounts for kernel memfd/slab + cudaHostRegister IOMMU/page-table overhead (~3%).
             live_gib = max(1, int((avail - wmark - post_load) / 1.03 // (1 << 30)))
