@@ -399,6 +399,7 @@ def _e2e_internals(directory):
         "round_ms": None,
         "gpu_hit_pct": None,
         "period": None,
+        "rounds": {},
         "prefill_chunks": 0,
     }
     if not os.path.isfile(path):
@@ -406,18 +407,27 @@ def _e2e_internals(directory):
     with open(path, encoding="utf-8", errors="replace") as log:
         for line in log:
             m_round = re.search(
-                r"dynamic round \d+: the GPU took ([\d.]+)%.*?period (\d+),.*?a round ([\d.]+) ms",
+                r"dynamic round (\d+): the GPU took ([\d.]+)%.*?period (\d+),.*?a round ([\d.]+) ms",
                 line,
             )
             if m_round:
-                out["gpu_hit_pct"] = float(m_round.group(1))
-                out["period"] = int(m_round.group(2))
-                out["round_ms"] = float(m_round.group(3))
+                rnum = int(m_round.group(1))
+                hit = float(m_round.group(2))
+                per = int(m_round.group(3))
+                rms = float(m_round.group(4))
+                out["gpu_hit_pct"] = hit
+                out["period"] = per
+                out["round_ms"] = rms
+                out["rounds"][rnum] = (hit, per, rms)
             else:
-                m_round2 = re.search(r"dynamic round \d+: the GPU took ([\d.]+)%.*?a round ([\d.]+) ms", line)
+                m_round2 = re.search(r"dynamic round (\d+): the GPU took ([\d.]+)%.*?a round ([\d.]+) ms", line)
                 if m_round2:
-                    out["gpu_hit_pct"] = float(m_round2.group(1))
-                    out["round_ms"] = float(m_round2.group(2))
+                    rnum = int(m_round2.group(1))
+                    hit = float(m_round2.group(2))
+                    rms = float(m_round2.group(3))
+                    out["gpu_hit_pct"] = hit
+                    out["round_ms"] = rms
+                    out["rounds"][rnum] = (hit, None, rms)
             m_pf = re.search(r"Prefill batch, #new-seq: \d+, #new-token: (\d+),", line)
             if m_pf and int(m_pf.group(1)) >= 2000:
                 out["prefill_chunks"] += 1
@@ -452,13 +462,19 @@ def _check_e2e_internals(current, reference, before=None, after=None):
                 f"regrow stall regressed ({old_rg:.0f} ms/{old_sl} -> {new_rg:.0f} ms/{new_sl}, "
                 f"{old_per:.3f} -> {new_per:.3f} ms/slot)"
             )
-    old_rm, new_rm = old["round_ms"], new["round_ms"]
+    common_rounds = set(old["rounds"]) & set(new["rounds"])
+    if common_rounds:
+        r = max(common_rounds)
+        old_hit, old_p, old_rm = old["rounds"][r]
+        new_hit, new_p, new_rm = new["rounds"][r]
+    else:
+        old_rm, new_rm = old["round_ms"], new["round_ms"]
+        old_hit, new_hit = old["gpu_hit_pct"], new["gpu_hit_pct"]
+        old_p, new_p = old["period"], new["period"]
     if old_rm is not None and new_rm is not None and new_rm - old_rm > 2.0 and new_rm > old_rm * 1.50:
         issues.append(f"hot-lend round latency regressed ({old_rm:.2f} -> {new_rm:.2f} ms)")
-    old_hit, new_hit = old["gpu_hit_pct"], new["gpu_hit_pct"]
     if old_hit is not None and new_hit is not None and old_hit - new_hit > 8.0:
         issues.append(f"hot-lend GPU hit dropped ({old_hit:.1f}% -> {new_hit:.1f}%)")
-    old_p, new_p = old["period"], new["period"]
     if (
         old_p is not None
         and new_p is not None

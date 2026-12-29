@@ -267,6 +267,21 @@ class TestAuditResults(unittest.TestCase):
             issues = self.ar._check_e2e_internals(cur, ref)
             self.assertTrue(any("hot-lend period stretched" in x for x in issues))
 
+    def test_e2e_internals_compare_highest_common_round(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ref = os.path.join(tmp, "ref")
+            cur = os.path.join(tmp, "cur")
+            os.makedirs(ref)
+            os.makedirs(cur)
+            with open(os.path.join(ref, "server.log"), "w", encoding="utf-8") as f:
+                f.write("[kt-kv-hot 00:00:00] dynamic round 256: the GPU took 61.5% of the routes; period 32, bar 1.0; a round 4.00 ms, a swap 0.00 ms\n")
+                f.write("[kt-kv-hot 00:00:01] dynamic round 384: the GPU took 55.4% of the routes; period 32, bar 1.0; a round 4.78 ms, a swap 0.00 ms\n")
+            with open(os.path.join(cur, "server.log"), "w", encoding="utf-8") as f:
+                f.write("[kt-kv-hot 00:00:00] dynamic round 256: the GPU took 61.9% of the routes; period 32, bar 1.0; a round 3.76 ms, a swap 0.00 ms\n")
+                f.write("[kt-kv-hot 00:00:01] dynamic round 384: the GPU took 60.7% of the routes; period 32, bar 1.0; a round 4.06 ms, a swap 0.00 ms\n")
+                f.write("[kt-kv-hot 00:00:02] dynamic round 512: the GPU took 35.8% of the routes; period 32, bar 1.0; a round 5.06 ms, a swap 0.00 ms\n")
+            self.assertEqual(self.ar._check_e2e_internals(cur, ref), [])
+
 
 if __name__ == "__main__":
     unittest.main()
