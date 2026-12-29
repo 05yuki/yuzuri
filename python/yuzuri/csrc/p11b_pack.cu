@@ -188,7 +188,27 @@ extern "C" cudaError_t yuzuri_gemv_m1_tiles(
         ROW(1); REUSE(2); ROW(3); REUSE(4);
         ROW(5); ROW(6); ROW(7); REUSE(8);
         ROW(9); ROW(10); ROW(11); ROW(12);
-        REUSE(16); REUSE(20); REUSE(24);
+        case 16:
+            if (cols % 512) LAUNCH(16, 1, true);
+            else if (rows * 16 <= resident_warps) LAUNCH(16, 1, false);
+            else if (rows * 8 <= resident_warps) LAUNCH(8, 2, false);
+            else if (rows * 4 <= resident_warps) LAUNCH(4, 4, false);
+            else LAUNCH(1, 16, false);
+            break;
+        case 20:
+            if (cols % 512) LAUNCH(20, 1, true);
+            else if (rows * 20 <= resident_warps) LAUNCH(20, 1, false);
+            else if (rows * 10 <= resident_warps) LAUNCH(10, 2, false);
+            else if (rows * 4 <= resident_warps) LAUNCH(4, 5, false);
+            else LAUNCH(1, 20, false);
+            break;
+        case 24:
+            if (cols % 512) LAUNCH(24, 1, true);
+            else if (rows * 12 <= resident_warps) LAUNCH(12, 2, false);
+            else if (rows * 6 <= resident_warps) LAUNCH(6, 4, false);
+            else if (rows * 4 <= resident_warps) LAUNCH(4, 6, false);
+            else LAUNCH(1, 24, false);
+            break;
         default: return cudaErrorInvalidValue;
     }
     #undef REUSE
