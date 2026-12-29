@@ -425,18 +425,18 @@ def _check_e2e_internals(current, reference, before=None, after=None):
     if old_rg is not None and new_rg is not None and new_rg - old_rg > 400.0:
         old_per = old_rg / max(old_sl or 1, 1)
         new_per = new_rg / max(new_sl or 1, 1)
-        # Reclaiming idle prefix KV chunks on slot-starved models costs host-NUMA
-        # pinning time (~1.6 GB/s) but pays off when it expands slots >15% and
-        # makes long decode strictly faster.
+        # Expanding hot-lend slots (via P11B VRAM savings or idle prefix reclaim)
+        # adds VMM map/pin time but pays off when it expands slots >10% and
+        # materially improves long decode (>2% vs REF).
         reclaim_paid_off = (
             old_sl is not None
             and new_sl is not None
-            and new_sl > old_sl * 1.15
+            and new_sl > old_sl * 1.10
             and before is not None
             and after is not None
             and before.get("long_decode") is not None
             and after.get("long_decode") is not None
-            and float(after["long_decode"]) > float(before["long_decode"])
+            and float(after["long_decode"]) > float(before["long_decode"]) * 1.02
         )
         if new_per > old_per * 1.15 and not reclaim_paid_off:
             issues.append(
