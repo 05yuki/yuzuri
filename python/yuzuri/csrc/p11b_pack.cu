@@ -188,6 +188,7 @@ extern "C" cudaError_t yuzuri_gemv_m1_tiles(
         ROW(1); REUSE(2); ROW(3); REUSE(4);
         ROW(5); ROW(6); ROW(7); REUSE(8);
         ROW(9); ROW(10); ROW(11); ROW(12);
+        REUSE(16); REUSE(20); REUSE(24);
         default: return cudaErrorInvalidValue;
     }
     #undef REUSE

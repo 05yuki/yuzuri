@@ -2368,7 +2368,7 @@ def _dyn_setup(dev) -> None:
              f"the slots hold the placement's experts")
 
 
-def _dyn_fill(L: _Layer, k: int, lo=None) -> None:
+def _dyn_fill(L: _Layer, k: int, lo=None, defer_p12: list = None) -> None:
     """A lend's copy into a layer's k slots: what each held before the window, from
     its bank when it is still the placement's expert, else from the arenas.
     lo (a lend that stood through a window, tick): slots 0..lo-1 stand as they are, and the slots mapped again
@@ -2421,7 +2421,11 @@ def _dyn_fill(L: _Layer, k: int, lo=None) -> None:
         for j, e in loads:
             _arena_load(L, e, {key: L.slots[nm][j] for key, nm in DYN["roles"][L.idx].items()}, DYN["order"])
     if getattr(L, "p12_hot", False):
-        _p12_settle([(L, j) for j in range(lo, k) if L.held[j] >= 0], k)
+        p12_loads = [(L, j) for j in range(lo, k) if L.held[j] >= 0]
+        if defer_p12 is not None:
+            defer_p12.extend(p12_loads)
+        else:
+            _p12_settle(p12_loads, k)
     for j in range(k, L.x):
         L.held[j] = -1  # unmapped: what it held is gone
     _p12_clear_esc_from(L, k)
@@ -3123,10 +3127,10 @@ def tick(runner) -> None:
             _log(f"regrowth skipped {skipped} uncached candidates, {vacant} slots left for swaps")
         DYN.pop("preview_steps", None)
         _log(f"regrowth ranked by {int(counts.sum())} observed routes beside {sum(base)} held slots")
-    later, spread = [], False
+    later, spread, p12_defer = [], False, []
     for L, k, b in zip(LAYERS, ks, base):
         if regrow and DYNAMIC and DYN["on"]:
-            _dyn_fill(L, k, lo=b)
+            _dyn_fill(L, k, lo=b, defer_p12=p12_defer)
         elif more and DYNAMIC and DYN["on"]:
             pass  # the new slots are empty (held -1): the rounds fill them, as they fill a slot left empty
         elif more and DYNAMIC:
@@ -3146,7 +3150,7 @@ def tick(runner) -> None:
             if FILL_SPREAD and DYN["on"]:
                 later += _spread_hold(L, k)
                 spread = True
-            _dyn_fill(L, k)
+            _dyn_fill(L, k, defer_p12=p12_defer)
         elif k > b:
             if getattr(L, "p12_hot", False):
                 if b == 0:
@@ -3161,6 +3165,8 @@ def tick(runner) -> None:
                 for _, nm in L.names:
                     L.slots[nm][b:k].copy_(L.banks[nm][b:k], non_blocking=True)
         L.k = k
+    if p12_defer:
+        _p12_settle(p12_defer)
     if _ep(LAYERS[0]) and _world() > 1:
         spread = bool(_over_ranks([1 if spread else 0], torch.distributed.ReduceOp.MAX)[0])
     if spread:  # also with nothing waiting on this rank: under EP another rank's share may wait

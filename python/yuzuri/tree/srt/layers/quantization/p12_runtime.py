@@ -463,7 +463,9 @@ def linear_forward(
         # Whole tiles can split work across warps for multiple waves or
         # reuse L2. Keep large streaming projections on Koyori.
         warps, l2 = _decode_limits(dev)
-        if (m == 1 and is_bf16 and 512 <= cols <= 12 * 512
+        tiles = (cols + 511) // 512
+        if (m == 1 and is_bf16 and (1 <= tiles <= 12 or tiles in (16, 20, 24))
+                and cols >= 512
                 and (rows <= warps or (cols % 512 == 0 and
                      (need + ex.numel() <= l2 or rows <= warps * (cols // 512))))
                 and x2.data_ptr() % 16 == 0):
