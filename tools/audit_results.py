@@ -408,7 +408,7 @@ def _e2e_internals(directory):
             if m_round:
                 hit, rms = float(m_round.group(1)), float(m_round.group(2))
                 out["gpu_hit_pct"] = hit
-                out["round_ms"] = rms if out["round_ms"] is None else max(out["round_ms"], rms)
+                out["round_ms"] = rms
             m_pf = re.search(r"Prefill batch, #new-seq: \d+, #new-token: (\d+),", line)
             if m_pf and int(m_pf.group(1)) >= 2000:
                 out["prefill_chunks"] += 1
