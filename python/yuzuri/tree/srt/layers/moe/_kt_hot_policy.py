@@ -110,11 +110,11 @@ def invalidate_window(D) -> None:
 
 
 def reset_after_regrow(D, default_period: int, fixed_period: bool) -> None:
-    """Re-anchor workload-dependent policy state after post-prefill slot regrowth.
+    """Re-anchor boundary state after post-prefill slot regrowth.
 
-    Hardware timings (g, r0, b) remain valid; stale pre-shrink masks, elapsed
-    gaps, and low-turnover EMAs from a larger slot budget must not delay
-    adaptation in the new context.
+    Keep hardware timings (g, r0, b) and smooth turnover EMAs (q, s) so the
+    first post-regrowth burst does not spike bar or collapse period; only clear
+    stale pre-shrink masks/gaps and cap the first wait at default_period.
     """
     D["masks"].clear()
     D["win"] = None
@@ -124,8 +124,6 @@ def reset_after_regrow(D, default_period: int, fixed_period: bool) -> None:
     D["gap_max"] = 0.0
     D["gaps"] = 0
     D["since"] = 0
-    D["q"] = None
-    D["s"] = None
     if not fixed_period:
         D["period"] = min(D["period"], default_period)
 
