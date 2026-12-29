@@ -464,10 +464,9 @@ def linear_forward(
         # reuse L2. Keep large streaming projections on Koyori.
         warps, l2 = _decode_limits(dev)
         tiles = (cols + 511) // 512
-        if (m == 1 and is_bf16 and (1 <= tiles <= 12 or tiles in (16, 20, 24))
-                and cols >= 512
-                and (rows <= warps or (cols % 512 == 0 and
-                     (need + ex.numel() <= l2 or rows <= warps * (cols // 512))))
+        if (m == 1 and is_bf16 and (1 <= tiles <= 12 or tiles in (14, 16, 20, 24))
+                and cols % 16 == 0
+                and (rows <= warps or need + ex.numel() <= l2 or (cols % 512 == 0 and rows <= warps * (cols // 512)))
                 and x2.data_ptr() % 16 == 0):
             _check_cuda(lib.yuzuri_gemv_m1_tiles(
                 sm_addr, ex_addr, rowptr.data_ptr(), ecol.data_ptr(), ev.data_ptr(),

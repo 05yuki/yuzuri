@@ -188,6 +188,13 @@ extern "C" cudaError_t yuzuri_gemv_m1_tiles(
         ROW(1); REUSE(2); ROW(3); REUSE(4);
         ROW(5); ROW(6); ROW(7); REUSE(8);
         ROW(9); ROW(10); ROW(11); ROW(12);
+        case 14:
+            if (cols % 512) LAUNCH(14, 1, true);
+            else if (rows * 14 <= resident_warps) LAUNCH(14, 1, false);
+            else if (rows * 7 <= resident_warps) LAUNCH(7, 2, false);
+            else if (rows * 2 <= resident_warps) LAUNCH(2, 7, false);
+            else LAUNCH(1, 14, false);
+            break;
         case 16:
             if (cols % 512) LAUNCH(16, 1, true);
             else if (rows * 16 <= resident_warps) LAUNCH(16, 1, false);
