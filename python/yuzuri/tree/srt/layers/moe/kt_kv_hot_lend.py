@@ -3011,8 +3011,13 @@ def tick(runner) -> None:
         index = dev.index if dev.index is not None else torch.cuda.current_device()
         # (after a window the lend stood through, the slots that stand are not asked for again)
         short = sum(_cost(L, L.x) for L in LAYERS) - have + (SPARE_FLOOR_MB << 20) - kt_kv_vmm.card_free(index)
+        avail = max(0, kt_kv_vmm.card_free(index) - (SPARE_FLOOR_MB << 20))
+        peak = STATE.get("peak_slot_bytes", 0)
+        # Reclaiming sparse idle prefix chunks incurs expensive host-NUMA page pinning;
+        # only trigger it when free room cannot already restore at least half of prior slots.
+        reclaim = bool(regrow and (not peak or avail + have < peak // 2))
         if short > 0:
-            kt_kv_vmm.host_yield(index, short, why="the hot slots", held_too=False, reclaim_idle=regrow)
+            kt_kv_vmm.host_yield(index, short, why="the hot slots", held_too=False, reclaim_idle=reclaim)
     if SPARE_FLOOR_MB >= 0 and not more:
         torch.cuda.empty_cache()
         spare_now = kt_kv_vmm.card_free(dev.index if dev.index is not None else torch.cuda.current_device()) \
@@ -3190,11 +3195,13 @@ def tick(runner) -> None:
     if PHASES:
         ph.parts.append(("fill on the GPU", ev0.elapsed_time(ev1)))
     STATE["lent_slots"] = sum(ks)
+    slot_bytes = sum(_cost(L, k) for L, k in zip(LAYERS, ks))
+    STATE["peak_slot_bytes"] = max(STATE.get("peak_slot_bytes", 0), slot_bytes)
     has_lent = int(bool(STATE["lent_slots"]))
     STATE["any_lent"] = bool(_over_ranks([has_lent], torch.distributed.ReduceOp.MAX)[0]) if _world() > 1 else bool(has_lent)
     # what the slots hold beyond the KV pages: back at the window's start, so the
     # prefill plan counts it as free
-    STATE["spare_held"] = max(0, sum(_cost(L, k) for L, k in zip(LAYERS, ks)) - int(m.STATE["bytes"]))
+    STATE["spare_held"] = max(0, slot_bytes - int(m.STATE["bytes"]))
     _host_fill(dev)  # the pool's rows past those in flight take what the slots left
     ph("host rows")
     if regrow or not more:

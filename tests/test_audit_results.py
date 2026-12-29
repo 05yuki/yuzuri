@@ -196,6 +196,30 @@ class TestAuditResults(unittest.TestCase):
             self.assertEqual(by_slug["glm-on"].state, "REGR")
             self.assertIn("Pool", by_slug["glm-on"].reason)
 
+    def test_regrow_stall_regression_caught_even_when_decode_passes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ref = os.path.join(tmp, "ref")
+            cur = os.path.join(tmp, "cur")
+            os.makedirs(ref)
+            os.makedirs(cur)
+            for d, dec, ldec, p12, rg in (
+                (ref, 130.0, 91.4, 1508.5, 2349.0),
+                (cur, 138.0, 91.7, 1429.5, 2950.0),
+            ):
+                with open(os.path.join(d, "check.json"), "w", encoding="utf-8") as f:
+                    json.dump(
+                        {"model": "/m", "pool": 1048576, "errors": 0, "rows": {"decode": dec, "decode at 131072": ldec}},
+                        f,
+                    )
+                with open(os.path.join(d, "serve.txt"), "w", encoding="utf-8") as f:
+                    f.write("tp 2: threads 60 on nodes [0, 1]\n")
+                with open(os.path.join(d, "server.log"), "w", encoding="utf-8") as f:
+                    f.write(f"[yuzuri] p12-linear: 100 layers, 2000.0 MiB bf16 -> {p12} MiB p12\n")
+                    f.write(f"[kt-kv-hot 00:00:00] lend 3 after a window it stood through (1): 4499 slots mapped and filled again beside 0 in {rg} ms\n")
+            issue = self.ar._check_packed_speed(cur, ref)
+            self.assertIsNotNone(issue)
+            self.assertIn("regrow stall regressed", issue)
+
 
 if __name__ == "__main__":
     unittest.main()

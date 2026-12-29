@@ -371,6 +371,23 @@ def _fatal_server_error(directory):
         return any(b"Fatal Python error:" in line or b"Segfault encountered" in line for line in log)
 
 
+def _regrow_ms(directory):
+    path = os.path.join(directory, "server.log")
+    if not os.path.isfile(path):
+        return None
+    worst = None
+    with open(path, encoding="utf-8", errors="replace") as log:
+        for line in log:
+            match = re.search(
+                r"lend \d+ after a window it stood through \(\d+\): \d+ slots mapped and filled again beside \d+ in ([\d.]+) ms",
+                line,
+            )
+            if match:
+                ms = float(match.group(1))
+                worst = ms if worst is None else max(worst, ms)
+    return worst
+
+
 def _packed_row(directory):
     path = os.path.join(directory, "server.log")
     if not os.path.isfile(path):
@@ -449,6 +466,9 @@ def _check_packed_speed(current, reference):
         a, b = before["long_decode"], after["long_decode"]
         if a is not None and not (b and 0 < float(a) < float(b) < float("inf")):
             issues.append(f"packed {old[2]} -> {new[2]} MiB without faster long decode ({a} -> {b})")
+    old_rg, new_rg = _regrow_ms(reference), _regrow_ms(current)
+    if old_rg is not None and new_rg is not None and new_rg - old_rg > 400.0 and new_rg > old_rg * 1.15:
+        issues.append(f"regrow stall regressed ({old_rg:.0f} -> {new_rg:.0f} ms)")
     return "; ".join(issues) or None
 
 
