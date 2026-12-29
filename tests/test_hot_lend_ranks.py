@@ -106,6 +106,8 @@ class TestHotLendRankAgreement(unittest.TestCase):
         hot._publish_pending.assert_called_once()
         self.assertEqual(driver["masks"][0][:2], ("initial", [(0, 7)]))
         self.assertEqual(hot.DYN["saved_steps"], 6)
+        self.assertIn("early_t", driver)
+        self.assertIn("t_call", driver)
         hot._publish_pending.reset_mock()
         driver["masks"] = ["initial"]
         hot.DYN["saved_steps"] = 0
@@ -126,6 +128,8 @@ class TestHotLendRankAgreement(unittest.TestCase):
         hot._publish_pending.assert_called_once()
         self.assertEqual(driver["masks"][0][:2], ("initial", [(0, 7)]))
         self.assertEqual(hot.DYN["saved_steps"], 6)
+        self.assertIn("early_t", driver)
+        self.assertIn("t_call", driver)
         hot.DYN["direct_swaps"] = hot.DYN.pop("p12_swaps")
         driver["masks"] = ["next"]
         hot.DYN["pending_swaps"] = [1]

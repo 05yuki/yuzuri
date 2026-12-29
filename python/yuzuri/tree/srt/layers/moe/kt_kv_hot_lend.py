@@ -2597,6 +2597,7 @@ def _publish_ready_slots(dev, driver):
         ready = bool(_over_ranks([int(ready)], torch.distributed.ReduceOp.MIN)[0])
     if not ready:
         return
+    t_pub = time.perf_counter()
     # Counts before publication were CPU routes. The normal ev_cnt fence
     # covers this snapshot too, and the mask retains it until consumption.
     prefix = torch.empty_like(DYN["buf"], pin_memory=True)
@@ -2606,6 +2607,9 @@ def _publish_ready_slots(dev, driver):
     driver["masks"][-1] = (driver["masks"][-1], ids, prefix)
     DYN["early_slots"] = DYN.get("early_slots", 0) + len(ids)
     DYN["saved_steps"] = DYN.get("saved_steps", 0) + len(ids) * (driver["period"] - driver["since"])
+    t_done = time.perf_counter()
+    driver["early_t"] = driver.get("early_t", 0.0) + (t_done - t_pub)
+    driver["t_call"] = t_done
 
 
 def _dyn_round_impl(dev) -> None:
@@ -2778,7 +2782,8 @@ def _dyn_round_impl(dev) -> None:
     _union()
     _ck("unmap, submit, log")
     t_out = time.perf_counter()
-    policy.ema(D, "r0", t_out - t_in - t_load, period, DYN_HALF_LIFE)
+    early_t = D.pop("early_t", 0.0)
+    policy.ema(D, "r0", t_out - t_in - t_load + early_t, period, DYN_HALF_LIFE)
     D["t_call"] = t_out  # (the round is not a forward's time)
 
 
