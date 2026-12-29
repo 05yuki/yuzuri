@@ -1090,11 +1090,10 @@ def _window_chunk(req, rem: int, done: int, cap: int, scheduler=None) -> int:
         c = base
         while c + ALIGN <= cap and c < rem and cost(c + ALIGN) + rows(c + ALIGN) <= limit:
             c += ALIGN
-        if live is not None and cost(c) > limit:
-            # live room is smaller than the plan's base chunk itself (e.g. an extend's rows
-            # moved spots before the window opened): shrink below base only when the smaller
-            # chunk leaves room for the remaining prompt's KV rows (avoids a shrink feedback
-            # loop when a prompt's total KV exceeds the card regardless of chunk size)
+        if live is not None and cost(c) > limit + _margin():
+            # live room breached even the safety margin below the plan's base chunk:
+            # shrink below base only to prevent OOM when the smaller chunk still leaves
+            # room for the remaining prompt's KV rows (normal adjustments stay expansion-only).
             c_try = c
             while c_try - ALIGN >= ALIGN and cost(c_try) > limit:
                 c_try -= ALIGN
