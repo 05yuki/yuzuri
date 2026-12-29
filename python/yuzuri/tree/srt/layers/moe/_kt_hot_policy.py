@@ -81,7 +81,7 @@ def observe_swaps(D, moved, count, period, half_life):
     ema(D, "s", count / period, period, half_life)
 
 
-def proposal(D, layers, resident, half_life, fixed_period, default_period=None):
+def proposal(D, layers, resident, half_life, fixed_period):
     """Local measurements in the integer units used by the rank reduction."""
     g = D["g"]
     ok = bool(g) and D["r0"] is not None and D["b"] is not None
@@ -89,43 +89,11 @@ def proposal(D, layers, resident, half_life, fixed_period, default_period=None):
     if ok:
         if not fixed_period:
             top = max(4, int(half_life / 2))
-            if default_period is not None and D["g_se"] is not None and D["g_se"] * 6.0 >= g:
-                top = min(top, default_period)
-            if D["q"] is None:
-                P = min(top, default_period) if default_period is not None else top
-            elif not D["q"]:
-                P = top
-            else:
-                P = int(min(top, max(4, round((D["r0"] / (g * D["q"])) ** 0.5))))
+            P = top if not D["q"] else int(min(top, max(4, round((D["r0"] / (g * D["q"])) ** 0.5))))
         places = sum(L.k + (L.n if resident and L.res_t is not None else 0) for L in layers)
         T = int(min(1 << 30, max(2 * P, places / D["s"]))) if D["s"] else 1 << 30
         bar = int(D["b"] * half_life / (g * _LN2 * T) * 1e6)
     return ok, P, T, bar
-
-
-def invalidate_window(D) -> None:
-    """Drop in-flight hit masks and window slope delta after slots are evicted."""
-    D["masks"].clear()
-    D["last_xy"] = None
-
-
-def reset_after_regrow(D, default_period: int, fixed_period: bool) -> None:
-    """Re-anchor boundary state after post-prefill slot regrowth.
-
-    Keep hardware timings (g, r0, b) and smooth turnover EMAs (q, s) so the
-    first post-regrowth burst does not spike bar or collapse period; only clear
-    stale pre-shrink masks/gaps and cap the first wait at default_period.
-    """
-    D["masks"].clear()
-    D["win"] = None
-    D["last_xy"] = None
-    D["t_call"] = None
-    D["gap_sum"] = 0.0
-    D["gap_max"] = 0.0
-    D["gaps"] = 0
-    D["since"] = 0
-    if not fixed_period:
-        D["period"] = min(D["period"], default_period)
 
 
 def held_mask(layers, shape, res, new):

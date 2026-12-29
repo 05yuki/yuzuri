@@ -108,37 +108,3 @@ class HotPolicyTests(unittest.TestCase):
             1, resident=False, hysteresis=1, cap=1,
         )
         self.assertEqual([s[0].idx for s in swaps], [1, 2])
-
-    def test_proposal_caps_period_while_g_is_noisy(self):
-        d = policy.new_driver(32)
-        d.update(g=20e-6, g_se=5e-6, r0=2.5e-3, b=1.5e-4, q=1e-4, s=1e-2)
-        ok, P, _, _ = policy.proposal(d, [], False, 256, False, default_period=32)
-        self.assertTrue(ok)
-        self.assertEqual(P, 32)
-        d["g_se"] = 2e-6
-        ok, P, _, _ = policy.proposal(d, [], False, 256, False, default_period=32)
-        self.assertTrue(ok)
-        self.assertEqual(P, 128)
-
-    def test_reset_after_regrow_and_invalidate_window(self):
-        d = policy.new_driver(32)
-        d.update(
-            period=118, since=45, t_call=12.0, gap_sum=1.0, gap_max=0.5, gaps=10,
-            win=(0.01, 118), last_xy=(5.0, 0.01), masks=["stale1", "stale2"],
-            g=37e-6, g_se=2e-6, r0=2.3e-3, b=1.5e-4, q=1e-4, s=1e-2,
-        )
-        policy.invalidate_window(d)
-        self.assertEqual(d["masks"], [])
-        self.assertIsNone(d["last_xy"])
-
-        d["masks"] = ["stale"]
-        d["last_xy"] = (4.0, 0.02)
-        policy.reset_after_regrow(d, 32, False)
-        self.assertEqual(d["period"], 32)
-        self.assertEqual(d["since"], 0)
-        self.assertEqual(d["masks"], [])
-        self.assertIsNone(d["win"])
-        self.assertIsNone(d["last_xy"])
-        self.assertIsNone(d["t_call"])
-        self.assertEqual((d["q"], d["s"]), (1e-4, 1e-2))
-        self.assertEqual((d["g"], d["r0"], d["b"]), (37e-6, 2.3e-3, 1.5e-4))
