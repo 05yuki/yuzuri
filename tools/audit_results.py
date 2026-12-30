@@ -391,17 +391,21 @@ def _regrow_stat(directory):
 
 def _e2e_internals(directory):
     """Extract key E2E internal health metrics from server.log for fast regression checks."""
-    path = os.path.join(directory, "server.log")
-    rg = _regrow_stat(directory)
     out = {
-        "regrow_ms": rg[0] if rg else None,
-        "regrow_slots": rg[1] if rg else None,
+        "regrow_ms": None,
+        "regrow_slots": None,
         "round_ms": None,
         "gpu_hit_pct": None,
         "period": None,
         "rounds": {},
         "prefill_chunks": 0,
     }
+    if not isinstance(directory, (str, bytes, os.PathLike)):
+        return out
+    path = os.path.join(directory, "server.log")
+    rg = _regrow_stat(directory)
+    out["regrow_ms"] = rg[0] if rg else None
+    out["regrow_slots"] = rg[1] if rg else None
     if not os.path.isfile(path):
         return out
     with open(path, encoding="utf-8", errors="replace") as log:
@@ -586,7 +590,7 @@ def _check_packed_speed(current, reference):
         a, b = before["long_decode"], after["long_decode"]
         if a is not None and not (b and 0 < float(a) < float(b) < float("inf")):
             issues.append(f"packed {old[2]} -> {new[2]} MiB without faster long decode ({a} -> {b})")
-    if before["nll"] is not None and after["nll"] is not None:
+    if before.get("nll") is not None and after.get("nll") is not None:
         if float(after["nll"]) - float(before["nll"]) > 0.05:
             issues.append(f"NLL degraded from reference ({float(before['nll']):.4f} -> {float(after['nll']):.4f})")
     issues.extend(_check_e2e_internals(current, reference, before=before, after=after))

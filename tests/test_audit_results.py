@@ -77,7 +77,7 @@ class TestAuditResults(unittest.TestCase):
             self.assertIn(expected, slugs)
         nemo422 = next(r for r in rows if r.slug == "nemo422-tp2")
         self.assertEqual(nemo422.pool, 1048576)
-        self.assertIsNone(nemo422.prefill_131k)  # '—' in README
+        self.assertIsNotNone(nemo422.prefill_131k)
 
     def test_parses_dsv41_style_before_after_decode_and_nll_table(self):
         sample_md = """

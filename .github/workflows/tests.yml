@@ -64,11 +64,11 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq cuda-nvcc-12-8 cuda-cudart-dev-12-8 cuda-driver-dev-12-8
           echo "/usr/local/cuda-12.8/bin" >> "$GITHUB_PATH"
-      - name: Checkout pinned Koyori core for p12 CUDA build
+      - name: Checkout pinned Koyori core for P11B CUDA build
         uses: actions/checkout@v4
         with:
           repository: 05yuki/koyori
-          ref: 2f72977c950ed16c79248ddaa35c1bbb4b07d174
+          ref: d0892d6c140bf3d9ddb3996566412e64f1636f90
           path: third_party/koyori
       - name: Compile C helpers and CUDA kernels across sm_80..sm_120
         run: |
@@ -81,17 +81,20 @@ jobs:
           gcc -O3 -mavx2 -fopenmp -Wall -shared -fPIC python/yuzuri/csrc/mxfp4_bounce_copy.c \
             -o /tmp/libyuzuri_mxfp4_bounce.so
           for arch in sm_80 sm_89 sm_90 sm_120; do
-            echo "=== Compiling p12 & hc_mix for ${arch} ==="
+            echo "=== Compiling p11b & hc_mix for ${arch} ==="
             nvcc -O3 -arch="${arch}" --shared -Xcompiler -fPIC \
               -Ithird_party/koyori/csrc \
-              third_party/koyori/csrc/p12_v2.cu \
-              third_party/koyori/csrc/p12_moe.cu \
-              third_party/koyori/csrc/p12_lora.cu \
+              third_party/koyori/csrc/p11b_v2.cu \
+              third_party/koyori/csrc/p11b_moe.cu \
+              third_party/koyori/csrc/p11b_lora.cu \
+              third_party/koyori/csrc/p11b.cu \
               python/yuzuri/csrc/p12_hot_arena.cu \
-              -o "/tmp/libyuzuri_p12_${arch}.so"
+              python/yuzuri/csrc/p11b_pack.cu \
+              -o "/tmp/libyuzuri_p11b_${arch}.so"
             nvcc -O3 -arch="${arch}" --shared -Xcompiler -fPIC \
+              -Ithird_party/koyori/csrc \
               python/yuzuri/csrc/hc_mix_p12.cu \
-              -o "/tmp/libyuzuri_hc_mix_p12_${arch}.so"
+              -o "/tmp/libyuzuri_hc_mix_p11b_${arch}.so"
           done
           echo "=== Compiling sm120_decode.cu & pcie_fp4_hybrid.cu (sm_120) ==="
           nvcc -O3 --use_fast_math -arch=sm_120 --shared -Xcompiler -fPIC \
