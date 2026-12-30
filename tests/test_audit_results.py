@@ -282,6 +282,25 @@ class TestAuditResults(unittest.TestCase):
                 f.write("[kt-kv-hot 00:00:02] dynamic round 512: the GPU took 35.8% of the routes; period 32, bar 1.0; a round 5.06 ms, a swap 0.00 ms\n")
             self.assertEqual(self.ar._check_e2e_internals(cur, ref), [])
 
+    def test_ref_nll_drift_caught_even_without_readme_nll_column(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ref = os.path.join(tmp, "ref")
+            cur = os.path.join(tmp, "cur")
+            os.makedirs(ref)
+            os.makedirs(cur)
+            for d, dec, nll in ((ref, 33.0, 1.3978), (cur, 35.0, 2.3801)):
+                with open(os.path.join(d, "check.json"), "w", encoding="utf-8") as f:
+                    json.dump({"model": "/m", "pool": 1048576, "errors": 0, "rows": {"decode": dec}}, f)
+                with open(os.path.join(d, "nll.out"), "w", encoding="utf-8") as f:
+                    f.write(f"scored 11496 tokens in 24 pieces, mean NLL {nll}\n")
+                with open(os.path.join(d, "serve.txt"), "w", encoding="utf-8") as f:
+                    f.write("tp 2: threads 60 on nodes [0, 1]\n")
+                with open(os.path.join(d, "server.log"), "w", encoding="utf-8") as f:
+                    f.write("[yuzuri] p12-linear: 100 layers, 2000.0 MiB bf16 -> 1400.0 MiB p12\n")
+            issue = self.ar._check_packed_speed(cur, ref)
+            self.assertIsNotNone(issue)
+            self.assertIn("NLL degraded from reference", issue)
+
 
 if __name__ == "__main__":
     unittest.main()

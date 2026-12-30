@@ -526,9 +526,12 @@ class CutileNvfp4Method:
         else:
             out = None
         if out is not None:
-            rsf = getattr(self.moe_runner_config, "routed_scaling_factor", None)
-            if rsf is not None and float(rsf) != 1.0:
-                out.mul_(float(rsf))
+            qm = getattr(layer, "quant_method", None)
+            if (not hasattr(qm, "_yuzuri_scale_in_topk")
+                    and not getattr(layer, "should_fuse_routed_scaling_factor_in_topk", True)):
+                rsf = getattr(self.moe_runner_config, "routed_scaling_factor", None)
+                if rsf is not None and float(rsf) != 1.0:
+                    out.mul_(float(rsf))
             return StandardCombineInput(hidden_states=out)
         moe, ceiling = _moe(int(ts[0].shape[0]), int(x.shape[1]), int(ts[3].shape[2]) * 2, int(ids.shape[1]),
                             self.activation, a4, x.device)
@@ -542,9 +545,12 @@ class CutileNvfp4Method:
                 outs.append(moe(act, wp))
             _release(moe, hi - lo, ceiling)
         out = outs[0] if len(outs) == 1 else torch.cat(outs)
-        rsf = getattr(self.moe_runner_config, "routed_scaling_factor", None)
-        if rsf is not None and float(rsf) != 1.0:
-            out.mul_(float(rsf))  # where the Marlin runner applies it
+        qm = getattr(layer, "quant_method", None)
+        if (not hasattr(qm, "_yuzuri_scale_in_topk")
+                and not getattr(layer, "should_fuse_routed_scaling_factor_in_topk", True)):
+            rsf = getattr(self.moe_runner_config, "routed_scaling_factor", None)
+            if rsf is not None and float(rsf) != 1.0:
+                out.mul_(float(rsf))  # where the Marlin runner applies it
         return StandardCombineInput(hidden_states=out)
 
 

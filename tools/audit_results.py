@@ -586,6 +586,9 @@ def _check_packed_speed(current, reference):
         a, b = before["long_decode"], after["long_decode"]
         if a is not None and not (b and 0 < float(a) < float(b) < float("inf")):
             issues.append(f"packed {old[2]} -> {new[2]} MiB without faster long decode ({a} -> {b})")
+    if before["nll"] is not None and after["nll"] is not None:
+        if float(after["nll"]) - float(before["nll"]) > 0.05:
+            issues.append(f"NLL degraded from reference ({float(before['nll']):.4f} -> {float(after['nll']):.4f})")
     issues.extend(_check_e2e_internals(current, reference, before=before, after=after))
     return "; ".join(issues) or None
 
